@@ -1,5 +1,11 @@
 # 变更记录
 
+## [1.8.3] - 2026-11-30
+
+### 修复
+
+- **Windows 检出下的 drift 误报**：`scripts/build-graphify-core.mjs` 的 `sourceHash()` 先做行尾规范化（`\r\n` → `\n`）再哈希。本仓 `core.autocrlf=true`，windows-latest 检出为 CRLF、Linux 为 LF，同一份源算出两个哈希，`npm run build:codex`（validate）在 Windows runner 上误报「源变了没重新生成」（实测 CRLF 原文 `165898c…` vs 规范化 `9fa945…`）。规范化后两端一致，已入库的 `graphify-core.mjs` banner 无需重写。
+
 ## [1.8.2] - 2026-11-30
 
 ### 修复
