@@ -21,7 +21,7 @@ codex plugin marketplace add .
 codex plugin add oh-my-codex-cohub@cohub
 ```
 
-marketplace 位于仓库根 `.agents/plugins/marketplace.json`，插件源指向 `./packages/oh-my-codex-cohub`。安装完成后新开会话；桌面端若未发现新 marketplace，重启应用。源码或技能补齐后不会自动更新已安装副本，需重新运行 `npm run install:codex` 并在新会话加载新版本。用户配置文件无需重新安装；每次派发子代理时都会读取最新配置。
+marketplace 位于仓库根 `.agents/plugins/marketplace.json`，插件源指向 `./packages/oh-my-codex-cohub`。安装完成后新开会话；桌面端若未发现新 marketplace，重启应用。源码或技能补齐后不会自动更新已安装副本，需重新运行 `npm run install:codex` 并在新会话加载新版本。安装脚本随后自动补 Graphify 标准 MCP 注册（只转发配置文件路径，不设 `cwd` / 静态 workspace，见下文「Graphify 代码图（MCP）」）。用户配置文件无需重新安装；每次派发子代理时都会读取最新配置。
 
 ## 默认编排入口
 
@@ -246,3 +246,124 @@ assets/logo.png            插件图标
 技能使用 Codex 当前工作区和权限。Council 将问题及显式附加上下文发送到用户配置的模型供应商；本插件不另设遥测服务。MIT，见 `LICENSE`。
 
 打包方式参考 [OpenAI 官方插件文档](https://developers.openai.com/plugins/build/plugins)，保留受支持的 `.codex-plugin/plugin.json` 兼容格式。
+
+## Graphify 代码图（MCP）
+
+`.mcp.json` 注册第二个零依赖 MCP 服务 `cohub-graphify`（`node ./mcp/graphify_server.mjs`），只暴露两个**只读**工具：
+
+- `cohub_graph_query(query, budget?)`：查符号 / 引用 / 调用链 / 改动影响范围。首次查询缺图时自动做一次本地 AST 初建
+  （`extract . --code-only --no-cluster --max-workers 1`，无 LLM），只写工程内 `graphify-out/`；同一工程并发首查共享这一次建图
+  （single-flight）。图旧 / 失败 / 无命中 → 直接回退 `grep` + `read`。
+- `cohub_graph_status()`：只看索引状态（是否已建、大小、mtime、CLI 可用性），不建图、不写盘。
+
+### 核心复用与安装者自含
+
+`mcp/graphify-core.mjs` 是 **生成文件**，由 `npm run build:graphify` 用 bun 从
+`packages/dsh-cohub/src/graphify.ts`（DSH 版 GraphifyManager 唯一真源）打包成自包含 ESM：
+只保留 `node:` 内置导入，不含 monorepo 兄弟包、不含第三方依赖、不含 TS 源引用。生成文件入库并在头部写入源文件
+sha256；`npm run build` 会做 **drift 检测**（源改了没重新生成即失败）。安装者只需要 **Node ≥ 20**——不需要 bun、
+不需要 clone monorepo 兄弟包、不需要 `npm install`。
+
+### 可信 workspace（不接受模型自报路径）
+
+工具参数里**没有** `workspace` / `project_path`。工程根只来自宿主侧：
+
+1. **标准 MCP roots 握手**：`initialize` 只读客户端的 `capabilities.roots`（能力声明）；
+   `notifications/initialized` 之后由**服务器**发 `roots/list` 请求（服务器自己的请求 id），
+   响应按 id 关联生效；收到 `notifications/roots/list_changed` 时重新 `roots/list`。
+   **不认** `initialize.params.roots` 这类自定义字段——真实客户端不会发，把它当「支持 roots」等于自欺。
+2. 环境变量 `COHUB_GRAPHIFY_WORKSPACE`（`.mcp.json` 已白名单；可含多个，按 `path.delimiter` 分隔）；
+3. 宿主启动 cwd——**仅当它不是插件包本身**时可用。
+
+三条都必须 绝对路径 + 真实目录 + realpath 成功，并且**不能**落在插件安装缓存目录里。插件根由
+**loader 绝对路径**（`import.meta.url`）反推，零猜测、不依赖任何环境变量：Codex 若用 `cwd:"."` 把进程钉在
+插件包根，该 cwd 会被精确判等过滤，不会当成用户工程。全部候选都不可用时 **fail closed**：工具明确报
+「无法确定可信工程根」并提示配置 `COHUB_GRAPHIFY_WORKSPACE`，不会乱扫、也不会把插件目录当成项目根。
+
+### 真实 Codex 0.172.0 实测结论（2026-11-29，隔离 CODEX_HOME + 本地 stub provider）
+
+用 `codex-cli 0.172.0`（`codex-mcp-client` 0.172.0）在**两个不同最小 TS 项目**上启动 MCP 子进程，stdio tee 记录到：
+
+| 观测项 | 真实结果 | 含义 |
+| --- | --- | --- |
+| `initialize.params.capabilities` | `{ experimental: { "codex/auth-change": {} }, elicitation: { form, url } }` | **没有 `roots`**；服务器按规范不发 `roots/list`（0.172.0 不提供宿主工程根的 MCP 通道） |
+| 子进程启动 cwd | `proj-a` / `proj-b` 各自的会话 workdir | 宿主**继承项目 cwd**；两个项目分别解析出各自的根（`source=startup-cwd`），模型无法传 `project_path` |
+| `cohub_graph_status` 返回值 | `project=<该项目绝对路径> source=startup-cwd` | 自动适配在「cwd 继承项目根」这条通道上成立 |
+| 插件安装形态 | `%CODEX_HOME%\plugins\cache\cohub\oh-my-codex-cohub\1.8.0`，`.mcp.json` 原样复制（相对 args + `cwd:"."`） | 插件缓存路径含 `plugins\cache\`，被 `isPluginCachePath` 判定为**非用户工程** |
+| 插件 MCP 是否被 0.172.0 exec 会话加载 | `mcp_server_count=0`、`mcp_servers=""`（`codex mcp list` 亦为 “No MCP servers configured”） | **插件内置 `.mcp.json` 通道未加载**（同轮 curated plugin sync 报 403 / 文件名过长），因此不能当作“默认自动”路径宣传 |
+
+**安装器自动补标准 MCP（本机可靠通道）**：`npm run install:local` 在 `codex plugin add` 之后自动调用
+`scripts/install-graphify-mcp.mjs`，按真实安装缓存补一条**标准用户级 MCP**：
+`codex mcp add cohub-graphify -- node <CODEX_HOME>/plugins/cache/<marketplace>/oh-my-codex-cohub/<version>/mcp/graphify_server.mjs`。
+不设 `cwd`、不设静态 workspace：会话启动时宿主以**项目根**为 cwd 拉起子进程（实测两个不同项目各自解析出各自的根）。
+
+- **已装缓存定位**：`CODEX_HOME`（缺省 `~/.codex`）→ `<CODEX_HOME>/plugins/cache/*/oh-my-codex-cohub/<version>`，
+  以**插件清单版本** + `mcp/graphify_server.mjs` 与 `mcp/graphify-core.mjs` 双存在校验；不硬编码用户路径，
+  也不注册指向仓库 / TEMP 源码目录的服务器。
+- **配置转发（实测必需）**：Codex 拉起 MCP 子进程时环境是裁剪过的（把 `graphify.cli` 只放在
+  `<CODEX_HOME>/oh-my-codex-cohub/config.json` 里，server 读不到，会报 `state=missing-cli`），所以安装器在存在
+  CoHub 配置文件时加 `--env COHUB_CONFIG=<绝对路径>`；**只转发配置路径**，工程根仍由会话 cwd 决定。
+- **幂等与归属**：已指向当前版本 → 跳过（不发任何命令）；仍指向旧版本 → 判为本包自有，`mcp remove` 后重加；
+  同名但不像本 server → 判为用户自定义，**拒绝覆盖**并非零退出；其它 MCP 条目（含 `cohub-council`）一律不动。
+- **CLI 视图是合并视图**（实测）：用户级条目与插件声明同名时，`codex mcp get/list` 返回用户级那条。
+  因此统一用**同名** `cohub-graphify` 注册——只有一份条目生效；插件 `.mcp.json` 保留给未来客户端，
+  即便将来被加载，它的 `cwd:"."` 落在安装缓存内仍会被 fail closed，不会双开建图。
+- **失败诊断**：缓存里没有对应版本、`CODEX_HOME` 不可写（沙箱 / LowIL 拒绝写）、`add` 后复核不一致，
+  都以非零退出并给出下一步；不谎称已注册。`--check` 只诊断不写。
+- 宿主差异（**记录事实，不是默认不可用**）：0.172.0 的 `initialize` 不含 `capabilities.roots`；
+  插件内置 `.mcp.json` 在该环境实测未被 exec 会话加载。`${CLAUDE_PLUGIN_ROOT}` 一类变量展开仍未实测，
+  代码与文档都不依赖它。
+- 兜底：若工具列表里没有 `cohub_graph_query`（未注册 / 注册失败），工具 fail closed 并点名缺失；
+  先 `node scripts/install-graphify-mcp.mjs --check` 看诊断，期间用 `grep` + `read` 照常工作。
+
+传输层并发：stdio 上每条消息**独立异步分派**，没有全局队列——长 query / 首建在跑时 ping、status 与其他 query
+立即返回；同一请求 id 重复到达归并为一次响应；`initialize` 与 roots 通知作为控制面单独串行；同工程首建仍由
+核心层 single-flight 协调（并发首查只建一次，失败可重试）。
+
+### 权限差异（Codex 特有，务必知道）
+
+Codex 的 MCP 服务器**不携带可信 agent 身份**：同一次会话里主代理与子代理共用同一套 MCP 工具，服务器无法知道调用者
+是 co-explorer 还是 co-fixer。因此本插件**不**声称「按 role 阻止 refresh」——那只是基于模型自填参数，等于没有闸门。
+实际分层放在**进程边界**：
+
+- MCP = 只读 query / status（所有角色可见，含只读角色）；
+- 建图 / 增量更新 = 显式维护 CLI，由有 shell 写权限的角色或维护者手工执行：
+  `node scripts/graphify-refresh.mjs --status` / `--refresh [--mode auto|build|incremental] [--workspace PATH]`
+  （也可用 `npm run graphify:status` / `npm run graphify:refresh`）。
+
+DSH 版按预设反查档位（ro 只 query、rw/rw-shell 可 refresh），Codex 版没有这个身份通道，故退化为「MCP 只读 + CLI 显式维护」，
+这是两平台唯一的实质差异。
+
+### 配置
+
+沿用同一份 config（`$COHUB_CONFIG` → `~/.codex/oh-my-codex-cohub/config.json` → `~/.config/oh-my-codex-cohub/config.json`），
+新增 `graphify` 段，**不影响** 既有 `council` 配置：
+
+```json
+{ "graphify": { "enabled": true, "cli": "graphify" } }
+```
+
+- `enabled`：缺省 `true`；`false` 时工具统一返回「未启用」并提示改用 grep/read。
+- `cli`：graphify 可执行文件（缺省 PATH 里的 `graphify`；Windows 可填绝对 `.exe`，例如
+  `C:\\Users\\<you>\\.dsh\\cohub\\graphify-runtime\\venv\\Scripts\\graphify.exe`）。源码里不硬编码任何用户路径。
+
+### 角色提示
+
+六个角色技能（co-explorer / co-fixer / co-oracle / co-designer / co-planner / co-council）统一引用
+[`skills/cohub/references/graphify.md`](skills/cohub/references/graphify.md) 的短规则（集中一份、不重复长模板）；
+`co-orchestrator` 保持纯调度，不加载图规则。
+
+### 验证
+
+`npm run build`（= `node scripts/validate.mjs`）分两种验收模式，安装者不需要 bun、不需要兄弟包：
+
+- **仓库验收**（`packages/dsh-cohub/src/graphify.ts` 与 `.agents/plugins/marketplace.json` 都在）：额外做
+  marketplace 入口校验与 `graphify-core.mjs` 的 **drift 检测**（源改了没重新生成即失败）。
+- **独立包验收**（把本包单独复制出去、没有 siblings / 没有 bun / 没有 `node_modules`）：只校验本包自含内容——
+  清单版本一致、技能结构与链接、config、MCP 注册、核心自包含（仅 `node:` 导入）+ 生成物 banner 哈希、只读断言；
+  marketplace 与 drift 检查打印 `[skip]` 原因而不是 ENOENT。`build:graphify`（bun）只给维护者用。
+
+`npm test`：JSON-RPC `tools/list` / `tools/call`、**标准 roots 握手与 `roots/list_changed`**、无 roots 客户端走启动 cwd、
+插件包目录 fail closed、临时 root 隔离、无 refresh 工具、首查并发只建一次、同 id 响应归并、失败可重试、CLI 缺失诊断、
+输出上限、dispose；**真实子进程 stdio 并发**（长 query 挂住时 ping / status 先返回、两 query 并发）；真实 CLI 用
+`graphify --version` 探测（缺失自动跳过），不跑全仓索引、不调 LLM。

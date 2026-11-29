@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.21.0
+> 本文对应 v1.22.0
 
 ## 特性
 

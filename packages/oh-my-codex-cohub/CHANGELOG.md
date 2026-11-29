@@ -1,5 +1,19 @@
 # 变更记录
 
+## [1.8.0] - 2026-11-30
+
+### 新增
+
+- **`cohub-graphify` MCP 服务**：`.mcp.json` 注册第二个零依赖服务（`node ./mcp/graphify_server.mjs`），只暴露两个只读工具 `cohub_graph_query`（查符号/关系）与 `cohub_graph_status`（看索引状态与新鲜度），不提供写/刷新工具。
+- **共享 Graphify 核心**：`mcp/graphify-core.mjs` 由 `npm run build:graphify` 用 bun 从唯一真源 `packages/dsh-cohub/src/graphify.ts` 打包成自包含 ESM，只依赖 `node:` 内置模块；安装者只需 Node ≥ 20，不需要 bun、不需要 `npm install`。生成文件**必须入库**（Codex marketplace 直接读仓库），文件头写入源文件 sha256。
+- **首次缺图自动建图**：目标工程没有图时自动跑一次本地 AST 派生索引（`extract . --code-only --no-cluster --max-workers 1`，不含语义 LLM），只写工程内 `graphify-out/`；同一工程并发首查只建一次。
+- **查询不限并发，但仍有遍历预算与字符上限**：按符号/关系返回小结果（`budget` 控制节点/边遍历量，超出返回 TRUNCATED；输出另有字符上限），不读整图；同一工程并发首查由 single-flight 合并为一次建图（刷新走 CLI，不在 MCP 内）。图不保证最新或完整，初建失败/过期/无结果时回退 grep。
+
+### 变更
+
+- **维护走 CLI，不走 MCP**：刷新用 `npm run graphify:refresh`（或 `scripts/graphify-refresh.mjs --status/--refresh`）；MCP 侧只有 `graphify_query` / `graphify_status`，不提供 refresh 工具。角色引导与写类角色手刷权限属宿主差异，本宿主由 CLI 承担。
+- **drift 门禁**：`npm run build`（`scripts/validate.mjs`）校验 `mcp/graphify-core.mjs` 的 source-sha256 与源文件一致，并断言其自包含（无相对路径、无兄弟包、无 `@deepseek-ai/*` 引用）；源变了没重新生成即构建失败。
+
 ## 1.7.0（2026-11-06）
 
 ### 新增

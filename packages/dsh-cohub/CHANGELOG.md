@@ -2,6 +2,24 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.27] - 2026-11-30
+
+### 新增
+
+- **Graphify 代码图查询**：新增 `cohub_graph_query`（查询符号/关系）与 `cohub_graph_refresh`（刷新索引）两个工具，核心 `src/graphify.ts`（GraphifyManager + 纯函数）、工具注册 `src/graphify-tools.ts`、角色引导文案 `src/graphify-guidance.ts`。
+- **首次缺图自动建图**：目标工程还没有图时，宿主自动跑一次本地 AST 派生索引（`--code-only`，不含语义 LLM），单 worker、`--no-cluster`；只写工程内 `graphify-out/`，不碰源码。同一 workspace 的并发首查合并为一次建图。
+- **查询不限并发，但仍有遍历预算与字符上限**：`cohub_graph_query` 按符号/关系输出**小结果**（`budget` 控制节点/边遍历量，超出返回 TRUNCATED 诊断；输出另有字符上限），不读整图；同一 workspace 的并发查询不设全局闸门，只有建图/刷新受控。`mode=status` 只报索引状态与新鲜度、不建图。
+- 图不保证最新或完整：初建失败 / 过期 / 无结果时回退 `grep` / `read`，不阻塞任务。
+
+### 变更
+
+- **角色引导**：按「写类角色 / 只读角色」分别注入一段集中短文案，同一工程共享一份索引、不重复建图。
+- **刷新权限分档**：`cohub_graph_refresh` 仅写类 / Cordis 子代理可调用，主代理与只读代理无权调用；同一工程并发刷新被合并且不同工程串行。
+
+### 可验证性
+
+- 新增 `test/graphify.ts`、`test/graphify-tools.ts`、`test/graphify-guidance.ts`（`test:all` 覆盖）。
+
 ## [0.13.26] - 2026-11-29
 
 ### 新增

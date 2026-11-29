@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [1.22.0] - 2026-11-30
+
+### 新增
+- **共享 Graphify 核心**：`build` 第一步 `scripts/sync-graphify-core.ts` 把 `packages/dsh-cohub/src/graphify.ts`（DSH 侧已单测覆盖的唯一真源）原样生成到 `src/graphify/core.ts`，加生成头并校验**自包含**（只允许 `node:` 内置 import），发布产物因此不含兄弟包路径、也不泄漏未发布的 sibling 类型。
+- **角色引导短文案**：写类与只读角色各注入一段集中引导，同一工程共享一份索引。
+- **查询不限并发，但仍有遍历预算与字符上限**：`query` 按符号/关系返回小结果（`budget` 控制节点/边遍历量，超出返回 TRUNCATED；输出另有字符上限），不读整图；只有建图/刷新受控（首建 single-flight 合并、refresh 同工程串行）。首次缺图自动本地 AST 建图（`--code-only`、单 worker、`--no-cluster`，不含语义 LLM），只写工程内 `graphify-out/`。
+
+### 变更
+- `src/graphify/core.ts` 是**生成物**（已被 `.gitignore` 排除），禁止手改；改核心一律改 DSH 侧源文件后重新构建。
+- 核心漂移与自包含由构建期闸门拦截：核心引入非 `node:` 依赖时 `build` 直接失败。
+
 ## [1.21.0] - 2026-11-06
 
 ### 新增

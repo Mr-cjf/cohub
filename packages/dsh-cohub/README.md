@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.26**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.27**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -305,6 +305,49 @@ skills:
   不支持则丢弃该强度并告警（委派照常进行，按模型默认档跑）；查询不可用/抛错时放行不拦截。
 - 空串与纯空白视为「未配置」（官方设置页清空文本字段会写回 `""`）。
 - 本字段可选、无默认值：不配置时解析结果不含该键，官方表单也不会把默认档写回每条路由。
+
+### Graphify 代码图（可选，默认关闭）
+
+把代码库建成可查询的图，让子代理先按语义定位入口再读文件，而不是从头 grep。**默认关闭**（`enabled: false`）——关闭时不 spawn 子进程、不建图、不 watch、不装依赖，行为与未接入时逐字一致。
+
+**前置（本机自备，插件不代装）**：Python 包 `graphifyy==0.9.123`（已在 Python 3.12 上实测可用），装出来的可执行文件叫 `graphify`——它是 **Python CLI，不是 npm 包**。
+
+**启用**（profile 的 `cordis.patch.yml`，`cohub` 行内）：
+
+```yaml
+graphify:
+  enabled: true
+  cli: graphify        # 默认值；装在非 PATH 目录时填绝对路径
+```
+
+**工具与权限**（按子代理 preset 分发，主代理与 lead 两个工具都拿不到）：
+
+| 子代理档位 | `cohub_graph_query` | `cohub_graph_refresh` |
+|---|---|---|
+| `ro` / `ro-net`（readonly、readonly-net） | ✓ | — |
+| `rw` / `rw-shell` / `cordis`（write、write-shell、cohub-cordis） | ✓ | ✓ |
+
+- **缺图不必人工建**：`query` 发现确实没有图时，会在授权范围内自动跑一次 AST 首次建图（`extract --code-only --no-cluster --max-workers 1`：单 worker、不做 community 聚类），**同一 workspace 的并发请求共用这一次首建并一起等待**；首建失败 / 超时 / 查询无结果再回退 `grep` / `read`，不阻塞任务。
+- **已有图不会每次查询重建**：集成**不装 watch、不装 git hooks**，也**不跑文档多模态 LLM**，所以图不会自动跟着源码走——源码确实变化、需要新事实时由**写类角色显式 `refresh`**（有图走增量 `update`，无图才首建）。「图存在」不等于「内容最新」。
+- **查询默认不限制并发**：`query` 不设全局并发闸门，多个只读子代理可以同时查；只有建图/刷新受控——同一条 query 触发的首建合并等待，`refresh` 之间互斥（同工程串行、不同工程排队），避免把机器打满。
+- 查询带遍历预算与输出字符上限（`budget` 缺省 800、上限 100000，超出由 CLI 标 TRUNCATED）；查询失败一律回退 grep / read。
+- 图按 `git rev-parse --show-toplevel` 归一后的工程根共享，同一仓库的多个子代理/会话读同一份图（结果里 `coalesced=true` 表示复用了同一次建图）——**不要为每个子代理各建一次图**。
+
+**角色建议与使用策略**（仅 `enabled: true` 时注入；关闭时子代理 prompt 与未接入时逐字节一致）：
+
+| 角色 | 是否注入 | 能力与口径 |
+|---|---|---|
+| `co-explorer` / `co-oracle` / `co-planner`（只读） | ✓ 短提示 | 仅 `cohub_graph_query`；不手动 refresh，缺图首建由插件侧授权完成（query 可触发已授权初始化） |
+| `co-fixer` / `co-designer` / `co-cordis`（读写） | ✓ 短提示 | query + refresh；仅源码确实变化、需要新事实时才显式 refresh |
+| `co-orchestrator` / `co-team-lead` | — | 纯调度不查图（需要图事实请委派子代理） |
+| `co-rule-*` / `co-librarian` / `co-observer` | — | 读规则文件 / 外部研究 / 视觉观察，不查代码图 |
+
+- 上表是**内置默认档位**；若 `roleOverrides` / `customRoles` 改了某角色档位，提示按**委派实际最终档位**（`ResolvedRole.tier`）生成——把写类覆盖成 `ro` 后不会再提示 refresh。档位未知时宁可不注入。
+- 提示是**一段集中短文案**（当前实测写类 209 字符、只读 222 字符，都落在 180–260 字口径内），由 `src/graphify-guidance.ts` 生成；单发 `delegate` 与批发 `delegate_batch` 都经 `buildDelegatePrompt` 注入（同一拼接点），不存在按角色维护的第二份模板。
+- 策略口径是「**优先**用 query 拿小结果」，不是「所有任务都先查图 / 读整图」——后者反而更费 token：已知文件的精确行内容直接 `read`；图命中**不等于**源码最新或完整；索引缺失 / 未建图 / 过期 / 无结果时用 `grep` / `read` 回退。
+- 工具权限仍由子代理 preset 决定（见上表档位），提示本身不扩大任何权限。
+- 实测口径：本仓真实 887 个代码文件首次建图 107.6 秒——**只代表这一仓样本**，换仓库规模不同；**尚无 CPU 占用率与 token 节省的对照实测**，这两个数不要当性能宣传。
+- 交付验证在隔离构建里跑：全量 `npm run build` 会重新生成 `src/skills.ts`、`src/client/role-catalog.data.js` 等既有生成物，覆盖掉当前未入库的修改，因此不需要你为此执行额外命令。
 
 ## 升级与卸载
 
