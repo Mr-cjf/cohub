@@ -147,10 +147,17 @@ function textOf(msg: any): string {
     const branchBody = src.slice(jobBranchAt, nudgeAt);
     assert.ok(/return\s/.test(branchBody), "jobId 分支内必须有 return 提前返回，后台任务才不会被注入");
   });
-  check("delegate_batch.ts：仅在批量结果成型后注入 1 次（无后台分支）", () => {
+  check("delegate_batch.ts：前台注入 1 次；后台批量分支在其之前 return（仅提交不注入）", () => {
     const src = readFileSync(new URL("../src/delegate_batch.ts", import.meta.url), "utf8");
     assert.equal(src.split("maybeDeferTodoNudge(exec)").length - 1, 1, "delegate_batch.ts 应只有 1 处注入调用点");
-    assert.ok(!/jobId|background/.test(src), "delegate_batch 无后台模式，不应出现 jobId/background 分支");
+    // 后台批量（顶层 background:true）只提交、不等结果 → 不能注入「立刻回写 todo」提醒；
+    // 该分支必须位于唯一注入点之前，并在分支体内 return 提前离开。
+    const bgAt = src.indexOf("if (args.background === true) {");
+    assert.ok(bgAt > -1, "未找到 delegate_batch 后台批量分支（代码结构已变）");
+    const nudgeAt = src.indexOf("maybeDeferTodoNudge(exec)");
+    assert.ok(bgAt < nudgeAt, "后台批量分支必须位于 nudge 注入点之前");
+    const branchBody = src.slice(bgAt, nudgeAt);
+    assert.ok(/return\s/.test(branchBody), "后台批量分支内必须有 return 提前返回，仅提交成功不注入");
   });
 }
 

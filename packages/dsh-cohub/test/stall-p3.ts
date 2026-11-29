@@ -442,7 +442,7 @@ function makeAdvisoryHarness(adv: string[]) {
 function runAdvisoryDelegate(tool: any) {
   const errBox: { err: any } = { err: undefined };
   const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec())
-    .then(() => { errBox.err = null; }, (e) => { errBox.err = e; });
+    .then(() => { errBox.err = null; }, (e: any) => { errBox.err = e; });
   return { p, errBox };
 }
 
