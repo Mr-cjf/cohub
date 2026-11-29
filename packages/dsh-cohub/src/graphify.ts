@@ -708,6 +708,18 @@ export function createDefaultRunner(envOptions: GraphifyRunnerEnvOptions = {}): 
           }
           return;
         }
+        // 非 Windows：先按**进程组**终止。spawn 时 detached=true 让子进程自成一组，
+        // 负 pid 一次性覆盖它派生的孙进程（AST worker）；只 kill 直接子进程时父进程退出、
+        // 孙进程仍在跑——这条在 Linux CI 上真实发生过。
+        const pid = child.pid;
+        if (typeof pid === "number" && pid > 0) {
+          try {
+            process.kill(-pid, force ? "SIGKILL" : "SIGTERM");
+            return;
+          } catch {
+            /* 组不存在或已退出：回退到单进程终止（幂等，不报错） */
+          }
+        }
         try {
           child.kill(force ? "SIGKILL" : "SIGTERM");
         } catch {
@@ -761,6 +773,9 @@ export function createDefaultRunner(envOptions: GraphifyRunnerEnvOptions = {}): 
           env,
           shell: false,
           windowsHide: true,
+          // 非 Windows 建立独立进程组（setsid）：超时/取消时能整组终止派生出的孙进程，
+          // 见 killTree 里的 `process.kill(-pid)`。Windows 走 taskkill /T，不需要 detached。
+          detached: process.platform !== "win32",
           // 固定非交互：不给任何提示留 stdin。
           stdio: ["ignore", "pipe", "pipe"],
         });

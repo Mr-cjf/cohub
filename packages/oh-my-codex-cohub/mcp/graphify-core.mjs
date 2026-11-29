@@ -1,6 +1,6 @@
 // @cohub-graphify-core GENERATED FILE — do not edit.
 // source: packages/dsh-cohub/src/graphify.ts
-// source-sha256: 5d4d1d40644d2e28cc7cc47223debae7427c9730dbc80545fdb3ca838a7c9481
+// source-sha256: 9fa94574546925023025f9c6c1e02ca74ad52bff834403b0ac435aec0aac891f
 // regenerate: node scripts/build-graphify-core.mjs (bun build --target=node --format=esm)
 // packages/dsh-cohub/src/graphify.ts
 import { spawn } from "node:child_process";
@@ -253,6 +253,13 @@ function createDefaultRunner(envOptions = {}) {
         } catch {}
         return;
       }
+      const pid = child.pid;
+      if (typeof pid === "number" && pid > 0) {
+        try {
+          process.kill(-pid, force ? "SIGKILL" : "SIGTERM");
+          return;
+        } catch {}
+      }
       try {
         child.kill(force ? "SIGKILL" : "SIGTERM");
       } catch {}
@@ -300,6 +307,7 @@ function createDefaultRunner(envOptions = {}) {
         env,
         shell: false,
         windowsHide: true,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"]
       });
     } catch (error) {

@@ -217,12 +217,24 @@ export function describeExisting(entry) {
   };
 }
 
+/**
+ * 与平台无关的文件名：POSIX 主机上必须也能识别 Windows 反斜杠路径。
+ *
+ * 用 `node:path` 的 `basename` 直接比会在 Linux 上把 `C:\...\graphify_server.mjs`
+ * 当成一整个文件名（反斜杠不是 POSIX 分隔符），于是本插件自己的条目被误判成
+ * 用户自定义配置而 refuse（Linux CI 实测）。这里先统一分隔符再取 basename。
+ */
+function baseNameOf(value) {
+  const text = String(value ?? "");
+  return basename(text.includes("\\") ? text.replaceAll("\\", "/") : text);
+}
+
 /** 是不是本插件的 Graphify server（命令 node + args 里有 graphify_server.mjs）。 */
 export function isOwnGraphifyServer(existing) {
   const described = describeExisting(existing);
   if (!described || described.type !== "stdio") return false;
-  if (lower(basename(described.command ?? "")) !== "node" && lower(basename(described.command ?? "")) !== "node.exe") return false;
-  return described.args.some((arg) => lower(basename(arg)) === lower(SERVER_ENTRY));
+  if (lower(baseNameOf(described.command)) !== "node" && lower(baseNameOf(described.command)) !== "node.exe") return false;
+  return described.args.some((arg) => lower(baseNameOf(arg)) === lower(SERVER_ENTRY));
 }
 
 /**
@@ -245,7 +257,7 @@ export function planRegistration({ existing, serverPath, cacheRoot, expectedEnv 
         + "）。判定为用户自定义配置，保持不动；如需本插件通道，请与用户确认后改名或先自行移除该条目。",
     };
   }
-  const ownArg = described.args.find((arg) => lower(basename(arg)) === lower(SERVER_ENTRY));
+  const ownArg = described.args.find((arg) => lower(baseNameOf(arg)) === lower(SERVER_ENTRY));
   const cwdInCache = described.cwd !== undefined && typeof cacheRoot === "string" && isInside(cacheRoot, described.cwd);
   if (!isAbsolute(ownArg) || cwdInCache) {
     return {
@@ -409,7 +421,7 @@ export function installGraphifyMcp(options = {}) {
       + "（配置可能未落盘）。请检查 " + join(codexHome, "config.toml") + " 是否可写，不要当作已可用。");
   }
   const described = describeExisting(verified);
-  const actual = described?.args.find((arg) => lower(basename(arg)) === lower(SERVER_ENTRY));
+  const actual = described?.args.find((arg) => lower(baseNameOf(arg)) === lower(SERVER_ENTRY));
   const envMissing = envDiff(described?.env, expectedEnv);
   if (!samePath(actual, serverPath) || described?.cwd !== undefined || envMissing.length > 0) {
     throw new GraphifyInstallError("注册后复核失败：期望 node " + serverPath + "、无 cwd、env 含 "
