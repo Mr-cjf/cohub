@@ -36,6 +36,12 @@ import {
 } from "./result-budget.ts";
 
 import { DEFAULT_ERROR_CATEGORIES } from "./env-signatures";
+// Graphify 集成（第二包）：只接线，不建图策略。默认 enabled=false，关闭时两个工具仅 when 隐藏。
+import { installGraphifyTools } from "./graphify-tools.ts";
+import {
+  resetGraphifyGuidanceEnabledSource,
+  setGraphifyGuidanceEnabledSource,
+} from "./graphify-guidance.ts";
 
 /**
  * 安全地标记为 volatile（配置热更新）。
@@ -386,6 +392,21 @@ const DelegateSubagentPresetConfig = z.object({
   enabled: z.boolean().default(true),
 }).default({});
 
+/** Graphify 图查询工具集成（第二包）：**默认关闭**，关闭时不 spawn、不建图、不 watch、不装依赖。
+ *  启用后只给「已知子代理 preset」两个工具（见 src/graphify-tools.ts 的权限矩阵）：
+ *    · cohub-subagent-readonly / readonly-net（ro / ro-net）→ 仅 cohub_graph_query；
+ *    · cohub-subagent-write / write-shell / cohub-cordis（rw / rw-shell / cordis）→ query + refresh；
+ *    · 主代理、lead、未知 preset → 一律不暴露（主代理纯调度，不加载图查询）。
+ *  权限判定走 `agentPresets.composedPreset(agent.ctx)` → roles.ts TIER_TO_PRESET 反查，
+ *  不用 role.kind（kind 只表示「能否当团队队长」，与写权限无关）。 */
+const GraphifyConfig = z.object({
+  /** 总开关；缺省 false（默认关闭 = 现有行为逐字不变） */
+  enabled: z.boolean().default(false),
+  /** CLI 名或绝对路径；缺省 graphify（npm 包 graphifyy 装出的可执行文件）。
+   *  仅在 Graphify 装在非 PATH 目录时才需要配；本插件不会自行下载或安装依赖。 */
+  cli: z.string().description("graphify 可执行文件（名或绝对路径）；留空 = 默认 graphify"),
+}).default({});
+
 export const name = "cohub";
 export const inject = ["systemPrompt", "skills", "tools", "sessionProjections", "llm", "subagents"];
 
@@ -436,6 +457,9 @@ export const Config = z.object({
   /** 子代理独立精简 preset：按 skill 映射 readonly / write preset，默认开启。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateSubagentPreset: volatileSchema(DelegateSubagentPresetConfig),
+  /** Graphify 图查询集成：默认关闭；启用后按子代理 preset 分权（见 GraphifyConfig 注释）。
+   *  volatile：设置页可改、热生效（when 每次 step 重读，故不需要重挂载）。 */
+  graphify: volatileSchema(GraphifyConfig),
   /** 是否把内置 agent preset 安装/升级到用户 preset root（~/.dsh/.agent-presets/）。
    *  默认 true。设为 false 后本插件不再动该目录（已安装的 preset 不会自动删除，
    *  需要时手动清理 ~/.dsh/.agent-presets/ 下对应目录）。 */
@@ -741,6 +765,25 @@ export function apply(ctx: any, config: any) {
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
   }, () => currentSettings()));
+
+  // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
+  //    · 定义**始终注册**，能力由 when 决定：默认关闭/无权限只是「本步不可见」，
+  //      不会变成「工具名不存在」——否则任何静态 deny 列表引用该名字都会让 tools.restrict 抛错，
+  //      把整条委派打炸。
+  //    · 传入 getter：GraphifyConfig 是 volatile，设置页改 enabled 后下一次工具判定即生效。
+  //    · manager 懒创建、随插件 dispose 释放（kill 在途进程、清缓存）；关闭时永不创建。
+  //    · 不接收模型自报路径：workspace 由 workingDirectory 服务 / 会话 header 的可信 cwd 决定。
+  ctx.effect(() => {
+    // ⑤ Graphify「查代码优先」短提示的开关来源：与工具共用同一份 volatile 配置，
+    //   单发（delegate）与批发（delegate_batch）经 buildDelegatePrompt 共用同一条拼接路径，
+    //   故不需要在批发工具里再判定一次（见 src/graphify-guidance.ts）。
+    setGraphifyGuidanceEnabledSource(() => readVolatile(config.graphify).enabled === true);
+    const graphTools = installGraphifyTools(ctx, () => readVolatile(config.graphify));
+    return () => {
+      resetGraphifyGuidanceEnabledSource();
+      graphTools.dispose();
+    };
+  }, "cohub.graphifyTools()");
 
 // ④b 调度参数注入：已移除（2026-09-01）。
   //    之前通过 systemPrompt.section("cohub:schedule") 全局注入，但子代理不需要调度参数。

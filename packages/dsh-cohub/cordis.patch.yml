@@ -136,6 +136,23 @@
         #   schedule:
         #     maxParallelBatch: 5        # 单批并行委派上限（本环境观测值，部署可调）
         #     wallClockBudgetMs: 600000  # 单次执行单元墙钟预算（10 分钟）
+        # graphify（Graphify 图查询集成）：**默认关闭**（enabled: false），关闭时不 spawn、
+        # 不建图、不 watch、不装依赖，行为与未接入时逐字一致。启用后按**子代理 preset** 分权：
+        #   · cohub-subagent-readonly / readonly-net（ro / ro-net）→ 只有 cohub_graph_query（只读）；
+        #   · cohub-subagent-write / write-shell / cohub-cordis（rw / rw-shell / cordis）
+        #     → cohub_graph_query + cohub_graph_refresh；
+        #   · 主代理、lead、未知 preset → 两个工具都不暴露（主代理纯调度，不加载图查询）。
+        # 身份取 agentPresets.composedPreset(agent.ctx) 反查 roles.ts TIER_TO_PRESET，不用 role.kind。
+        # 工作目录只由宿主 workingDirectory 服务 / 会话 header 的可信 cwd 决定（**不接受模型自报路径**），
+        # 并用只读 `git rev-parse --show-toplevel` 把同一 worktree 的子目录归一到同一工程根。
+        # 前置条件：本机已装 Python 包 graphifyy（CLI 名 graphify），本插件不会自行下载；
+        # 未安装时工具返回 missing-cli 诊断并提示改用 grep/read 回退。
+        # 示例（启用，CLI 在 PATH 时可省略 cli）：
+        #   graphify:
+        #     enabled: true
+        #     cli: graphify            # 或绝对路径，如 C:\Users\me\AppData\Roaming\npm\graphify.cmd
+        graphify:
+          enabled: false
 
 # ── tool-cordis：本文件【刻意不挂】────────────────────────────────────────────
 # @deepseek-ai/dsh-tool-cordis 会把一组 Host 级 inspect provider（Service /

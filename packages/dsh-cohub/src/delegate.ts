@@ -31,6 +31,7 @@ import {
   type SkillSnapshot,
   type TeamConfig,
   type TeamFilterConfig,
+  type Tier,
 } from "./roles.ts";
 import { EnvSignatureLearner, envFingerprint, normalizeErrorSignature, pickEnvContractText, readEnvSignatures, writeEnvSignatures, type EnvContractFacts, type EnvFingerprint, type EnvSignaturesConfig } from "./env-signatures.ts";
 import { contentText } from "./text-utils.ts";
@@ -53,6 +54,7 @@ import {
   type OutputContractLevel,
   type OutputContractSchema,
 } from "./output-contract.ts";
+import { buildGraphifyGuidanceBlock } from "./graphify-guidance.ts";
 
 /** 单个 skill 的路由配置（来自组合层 cordis.patch.yml 或 DSH settings 的 cohub.skills） */
 export interface SkillRouteConfig {
@@ -2090,10 +2092,25 @@ export function buildDelegatePrompt(params: {
   retryNote?: string;
   /** 波3：输出契约段（缺省 ""/undefined = 不拼接，与旧版逐字节一致） */
   outputContractText?: string;
+  /**
+   * 委派实际最终档位（`ResolvedRole.tier`，已合并 customRoles / roleOverrides）：
+   * Graphify 提示按它决定「只读 / 可 refresh」。缺省 undefined → 由提示层按内置档位推断
+   * （批发路径与未接线调用方保持旧行为）。
+   */
+  tier?: Tier | null;
 }): string {
   const custom = (params.customPrompt ?? "").trim();
   const roleText = custom.length > 0 ? params.customPrompt! : (params.skill.brief || params.skill.content);
-  return roleText + params.contractText + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "");
+  // Graphify 短提示（集中一处）：单发 delegate 与批发 delegate_batch 都经本函数拼接，
+  // 因此不需要在批发路径再写一份模板。仅当 Config.graphify.enabled=true 且该角色有图工具时
+  // 非空（见 src/graphify-guidance.ts）；空串时下面拼接结果与接入前逐字节一致。
+  // 档位**必须**用调用方给的实际最终档位（含 customRoles / roleOverrides 覆盖），否则把
+  // co-fixer 覆盖成只读后仍会提示 refresh —— 提示与真实权限不一致。
+  const graphifyHint = buildGraphifyGuidanceBlock(
+    params.skill.name,
+    params.tier === undefined ? {} : { tier: params.tier },
+  );
+  return roleText + params.contractText + graphifyHint + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "");
 }
 
 /**
@@ -2391,6 +2408,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             : "";
           const promptText = buildDelegatePrompt({
             skill,
+            // Graphify 短提示按**实际最终档位**定权限：skillRole.tier 已合并 customRoles /
+            // roleOverrides（resolveSkillSnapshot），故把 co-fixer 覆盖成 ro 后不会仍提示 refresh。
+            // skillRole 缺失时省略该键 → 提示层回退内置档位，行为与接线前一致。
+            ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
             // 自定义角色：注入其 prompt 作为角色指令（brief）；内置角色不传 → 逐字不变
             ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
               ? { customPrompt: skillRole.skill.brief }

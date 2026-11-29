@@ -15,6 +15,11 @@ lib/
 .DS_Store
 desktop.ini
 
+# Graphify 代码图产物（graphify CLI 默认输出目录，含大体积 graph.json）与本地验证临时脚本/日志
+# 用通用目录模式而非根限定 /graphify-out/：本仓是多包 monorepo，子包或以本仓为子目录的场景都可能生成同名产物
+graphify-out/
+.graphify-verify/
+
 # IDE 配置
 .idea/
 

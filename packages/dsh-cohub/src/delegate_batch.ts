@@ -757,6 +757,9 @@ export function createDelegateBatchTool(
         // rewriteNote 仅在 strict 重写时传入，正常路径为 undefined → 拼接结果不变。
         const buildPrompt = (rewriteNote?: string): string => buildDelegatePrompt({
           skill,
+          // Graphify 短提示按**实际最终档位**定权限（skillRole.tier 已合并 roleOverrides）；
+          // 缺失时省略该键 → 回退内置档位，与接线前一致。
+          ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
           ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
             ? { customPrompt: skillRole.skill.brief }
             : {}),
@@ -1299,6 +1302,9 @@ export function createDelegateBatchTool(
           // rewriteNote 仅在 strict 重写时传入，正常路径为 undefined → 拼接结果不变。
           const buildPrompt = (rewriteNote?: string): string => buildDelegatePrompt({
             skill,
+            // Graphify 短提示按**实际最终档位**定权限（skillRole.tier 已合并 roleOverrides）；
+            // 缺失时省略该键 → 回退内置档位，与接线前一致。
+            ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
             // 自定义角色：注入其 prompt 作为角色指令（brief）；内置角色不传 → 逐字不变
             ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
               ? { customPrompt: skillRole.skill.brief }
