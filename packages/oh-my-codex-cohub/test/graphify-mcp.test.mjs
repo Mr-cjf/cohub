@@ -133,8 +133,16 @@ test("模型硬塞 workspace / project_path 会被忽略，仍用可信根", asy
     project_path: decoy,
   });
   assert.equal(response.isError, false);
-  for (const entry of scoped.calls) assert.equal(entry.cwd, workspace, "runner cwd 必须停在可信根");
-  assert.match(response.content[0].text, new RegExp("project=" + workspace.replace(/\\/g, "\\\\")));
+  // 路径比较必须先规范化：Windows runner 的 tempdir() 是 8.3 短名（`C:\Users\RUNNER~1\...`），
+  // 而 runner cwd 与结果里的 project= 都经 realpath 变成长名（`C:\Users\runneradmin\...`）。
+  // 直接比字符串会误报「cwd 没停在可信根」——两者其实是同一目录。
+  const realWorkspace = real(workspace);
+  for (const entry of scoped.calls) assert.equal(real(entry.cwd), realWorkspace, "runner cwd 必须停在可信根");
+  const resultText = response.content[0].text;
+  assert.ok(
+    resultText.includes("project=" + realWorkspace) || resultText.includes("project=" + workspace),
+    "结果必须点明可信根（长名或短名均可）：" + resultText,
+  );
   scoped.server.dispose();
 });
 
