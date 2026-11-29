@@ -1,6 +1,6 @@
 {
   "name": "oh-my-codex-cohub",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "private": true,
   "description": "CoHub Codex plugin: Chinese orchestration skills, Council MCP and Graphify MCP",
   "type": "module",
