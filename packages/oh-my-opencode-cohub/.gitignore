@@ -33,3 +33,4 @@ recovery/**/*.zip
 opencode-patches/
 opencode-patch-kit/
 recovery/
+src/graphify/core.ts

@@ -146,15 +146,21 @@ export function applyAgentDefinition(
 
   const permissions = toV2Permissions(config.permission);
   if (permissions.length > 0) {
-    // v2 的 permissions 是规则数组；与宿主既有规则合并时保留既有项，
-    // 同 action/resource 以插件声明为准（插件表达的是 cohub 的强制约束）。
+    // v2 的 permissions 是规则数组；与宿主既有规则合并：
+    // - `cohub_graph_refresh`：**宿主既有规则优先**（用户的显式 deny / 只读覆盖必须保留，
+    //   否则插件默认会把用户的拒绝改写回 allow）；
+    // - 其它 action：同 action/resource 以插件声明为准（插件表达的是 cohub 的强制约束）。
     const existing = Array.isArray(target.permissions)
       ? (target.permissions as V2PermissionRule[])
       : [];
     const key = (r: V2PermissionRule) => `${r.action}\u0000${r.resource}`;
-    const incoming = new Map(permissions.map((r) => [key(r), r]));
+    const existingRefresh = existing.some((r) => r?.action === 'cohub_graph_refresh');
+    const incomingRules = existingRefresh
+      ? permissions.filter((r) => r.action !== 'cohub_graph_refresh')
+      : permissions;
+    const incoming = new Map(incomingRules.map((r) => [key(r), r]));
     const kept = existing.filter((r) => !incoming.has(key(r)));
-    target.permissions = [...kept, ...permissions];
+    target.permissions = [...kept, ...incomingRules];
   }
 }
 

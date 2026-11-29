@@ -36,6 +36,15 @@ import { classifyRateLimit } from './orchestration/rate-limit';
 import { stripExistingContracts } from './orchestration/contract';
 import { enforcePromptBudget } from './context/extractor';
 import type { PortableToolDefinition } from './tools/portable';
+import { createGraphifyTools, GRAPHIFY_TOOL_NAMES } from './tools/graphify';
+import {
+  GRAPHIFY_WRITE_AGENTS,
+  defaultRefreshPermissionFor,
+  getEffectiveRefreshPermission,
+  setEffectiveRefreshPermission,
+} from './graphify/roles';
+import { currentGraphifyGeneration, disposeGraphify } from './graphify/manager';
+import { guidanceForAgent, GRAPHIFY_READONLY_GUIDANCE } from './graphify/guidance';
 
 /** 默认 prompt 最大 token 数（超过此值的 CoHub 注入将被整体降级为裸用户 prompt） */
 const DEFAULT_PROMPT_MAX_TOKENS = 12_000;
@@ -199,6 +208,28 @@ async function loadV1Tool(): Promise<((input: unknown) => unknown) | undefined> 
   }
 }
 
+/**
+ * Graphify 引导文本解析（集中注入，不在 prompts/*.md 里写静态图查询段）。
+ *
+ * 身份来源优先级：宿主直接给出的 `agent`（v2 会传）→ sessionID 记录（v1 的
+ * `chat.message` / `chat.params` 提供 agent）→ 无法核实则**零注入**。
+ * 写角色若最终权限是 deny（用户只读覆盖），降级为只读措辞，不暗示可以 refresh。
+ */
+function graphifyGuidanceFor(
+  input: unknown,
+  sessionAgents: Map<string, string>,
+): string | undefined {
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const direct = typeof raw.agent === 'string' ? raw.agent.trim() : '';
+  const sid = typeof raw.sessionID === 'string' ? raw.sessionID : '';
+  const name = direct || (sid.length > 0 ? sessionAgents.get(sid) ?? '' : '');
+  if (name.length === 0) return undefined;
+  const base = guidanceForAgent(name);
+  if (!base) return undefined;
+  if (!GRAPHIFY_WRITE_AGENTS.includes(name)) return base;
+  return getEffectiveRefreshPermission(name) === 'deny' ? GRAPHIFY_READONLY_GUIDANCE : base;
+}
+
 const CoHubPlugin: Plugin = async (input, options) => {
   // 插件级 client 闭包：event hook 的参数（{ event: Event }）会遮蔽插件外层 input，
   // 后台终态证据验证（verifyChildTerminal）必须用本闭包引用，避免 undefined 导致读取失败。
@@ -341,6 +372,22 @@ const CoHubPlugin: Plugin = async (input, options) => {
    * （见 idle 分支），避免映射无界增长；dispose 时整体清空（尊重插件生命周期）。
    */
   const samplingSeq = new Map<string, number>();
+  /**
+   * sessionID → 最近一次请求的 agent。v1 的 `experimental.chat.system.transform`
+   * 入参不带 agent（SDK 1.17.15 只有 sessionID/model），只能从 chat.message /
+   * chat.params 记录下来，再在注入引导时复用；核实不到就零注入。
+   */
+  const sessionGraphifyAgents = new Map<string, string>();
+  const rememberSessionAgent = (sessionID: unknown, agent: unknown): void => {
+    const sid = typeof sessionID === 'string' ? sessionID : '';
+    const name = typeof agent === 'string' ? agent.trim() : '';
+    if (sid.length === 0 || name.length === 0) return;
+    sessionGraphifyAgents.set(sid, name);
+    if (sessionGraphifyAgents.size > 512) {
+      const oldest = sessionGraphifyAgents.keys().next();
+      if (!oldest.done) sessionGraphifyAgents.delete(oldest.value);
+    }
+  };
   // 诊断开关（缺省关闭）：在初始化时求值一次，热路径只读常量
   const ctxDiag = resolveCtxDiagSettings(userConfig.diag);
   if (userConfig.agents) {
@@ -385,6 +432,25 @@ const CoHubPlugin: Plugin = async (input, options) => {
   const councilConfig = userConfig.council ?? DEFAULT_COUNCIL_CONFIG;
   const councilManager = new CouncilManager(input.client, input.directory, councilConfig);
   const councilTools = createCouncilTool(input, councilManager);
+  // ===== 工具：Graphify（只读图查询 + 显式建图） =====
+  // 可信根：v1 取宿主传入的 directory/worktree；v2 由 compat 暴露 `graphifyRoot`
+  // （v2 缺 location 时为 null = 没有可信根：不回退 process.cwd()，直接零图操作）。
+  // 不接受模型自报路径。
+  const graphifyRootField = (input as unknown as { graphifyRoot?: string | null }).graphifyRoot;
+  const graphifyRoot =
+    graphifyRootField === null
+      ? undefined
+      : typeof graphifyRootField === 'string' && graphifyRootField.trim().length > 0
+        ? graphifyRootField
+        : input.directory;
+  const graphifyTools = createGraphifyTools({
+    directory: graphifyRoot,
+    worktree: graphifyRootField === null ? undefined : input.worktree,
+    options,
+    // 最终权限来源：v1 config hook / v2 setup 合并后的 permission.cohub_graph_refresh
+    resolveRefreshPermission: (agent) => getEffectiveRefreshPermission(agent),
+  });
+  const graphifyGeneration = currentGraphifyGeneration();
   // close_job 真实取消落地（底层保证第4回调仅首次真实取消时调用一次）：
   // alias → getJobByAlias → engine 镜像 cancelled + 按 job.parentSessionId 精确刷新（不用 currentParentSessionId 回退）
   const jobTools = createCloseJobTool(
@@ -766,6 +832,14 @@ const CoHubPlugin: Plugin = async (input, options) => {
       // co-orchestrator / co-orchestrator-gpt 显式写回 allow：不依赖"无条目默认放行"，防未来全局权限策略收紧时误拦
       base.permission = { ...(base.permission as Record<string, unknown>), close_job: 'allow' as const };
     }
+    // Graphify 手动刷新：仅写角色默认 allow，其余显式 deny（工具层另有身份 + 最终权限硬拦）
+    base.permission = {
+      ...(base.permission as Record<string, unknown>),
+      [GRAPHIFY_TOOL_NAMES.refresh]: GRAPHIFY_WRITE_AGENTS.includes(agent.name) ? ('allow' as const) : ('deny' as const),
+    };
+    // 登记插件默认值：config hook 拿到宿主合并结果后会以**最终值**覆盖这里；
+    // v2 入口在 agent.transform 之后同样回写最终值（见 src/v2/index.ts）。
+    setEffectiveRefreshPermission(agent.name, defaultRefreshPermissionFor(agent.name));
     agentConfigs[agent.name] = base;
   }
 
@@ -776,10 +850,10 @@ const CoHubPlugin: Plugin = async (input, options) => {
     agent: agentConfigs,
 
     // 工具：council_session（多模型并行共识）+ close_job（中止卡住子任务）
-    tool: await wrapPortableTools({ ...councilTools, ...jobTools }),
+    tool: await wrapPortableTools({ ...councilTools, ...jobTools, ...graphifyTools }),
 
     // v2 入口用：中立形状的原始定义（不依赖任何宿主包，见 src/tools/portable.ts）
-    portableTools: { ...councilTools, ...jobTools },
+    portableTools: { ...councilTools, ...jobTools, ...graphifyTools },
 
     // 方式二：config hook 再次写入（确保兼容所有模式）
     config: async (cfg: Record<string, unknown>) => {
@@ -820,6 +894,24 @@ const CoHubPlugin: Plugin = async (input, options) => {
           };
         } else {
           merged.permission = { ...existingPerm0, ...COUNCIL_ONLY_TOOLS, ...ORCHESTRATOR_ONLY_TOOLS };
+        }
+        // Graphify 刷新权限：只读角色强制 deny（安全方向收紧）；写角色**保留用户显式值**
+        // （deny / ask），仅在未设置时补插件默认 allow——绝不把用户的显式 deny 改写回 allow。
+        {
+          const refreshKey = GRAPHIFY_TOOL_NAMES.refresh;
+          const declared = (merged.permission as Record<string, unknown>)[refreshKey];
+          const declaredEffect =
+            declared === 'allow' || declared === 'deny' || declared === 'ask' ? declared : undefined;
+          const finalEffect =
+            GRAPHIFY_WRITE_AGENTS.includes(name)
+              ? (declaredEffect ?? defaultRefreshPermissionFor(name))
+              : ('deny' as const);
+          merged.permission = {
+            ...(merged.permission as Record<string, unknown>),
+            [refreshKey]: finalEffect,
+          };
+          // 登记最终值：工具层 refresh 判定 = 可信身份 + 最终权限（见 graphify/roles.ts）
+          setEffectiveRefreshPermission(name, finalEffect);
         }
         c.agent[name] = merged;
       }
@@ -1430,14 +1522,29 @@ const CoHubPlugin: Plugin = async (input, options) => {
     },
 
     'experimental.chat.system.transform': async (input, output) => {
-      // 将中文语言指令和并行工具调用指令注入到系统提示词中
+      // 将中文语言指令、并行工具调用指令与 Graphify 角色引导注入到系统提示词中
       try {
         if (output?.system && Array.isArray(output.system)) {
           output.system.push(CHINESE_LANGUAGE_INSTRUCTION);
           output.system.push(PARALLEL_TOOL_INSTRUCTION);
+          // Graphify 引导集中一处注入：只在能核实 agent 时注入（disabled 时工具集为空，
+          // 这里也不会命中引导表；写角色被用户只读覆盖时降级为只读措辞）。
+          const guide = graphifyGuidanceFor(input, sessionGraphifyAgents);
+          if (guide) output.system.push(guide);
         }
       } catch (err) {
         appendLog('system.transform', 'hook 失败', err);
+      }
+    },
+
+    // 记录 sessionID → agent：system.transform 拿不到 agent，只能在这里取
+    // （v1 SDK 的 chat.message input 带可选 agent；v2 入口另有直接传参）。
+    'chat.message': async (input) => {
+      try {
+        const raw = (input ?? {}) as Record<string, unknown>;
+        rememberSessionAgent(raw.sessionID, raw.agent);
+      } catch (err) {
+        appendLog('chat.message', '记录 session/agent 失败', err);
       }
     },
 
@@ -1445,6 +1552,9 @@ const CoHubPlugin: Plugin = async (input, options) => {
       clearInterval(cleanupTimer);
       clearInterval(contextCleanupTimer);
       samplingSeq.clear(); // 采样代次守卫随插件生命周期释放
+      // Graphify：kill 在途子进程 + 清空缓存（无 watch / 定时器 / LLM）。
+      // 只释放自己那一代：旧插件实例的 dispose 不得杀掉新代次的共享实例。
+      disposeGraphify(graphifyGeneration);
     },
   };
 };

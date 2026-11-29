@@ -27,6 +27,7 @@ import {
   type V1AgentLike,
 } from './adapt';
 import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
+import { setEffectiveRefreshPermission } from '../graphify/roles';
 import type { PortableToolDefinition } from '../tools/portable';
 import { z } from 'zod';
 import * as fs from 'node:fs';
@@ -285,7 +286,19 @@ export function createV2Plugin(): V2PluginDefinition {
         await ctx.agent.transform((editor) => {
           for (const def of agentDefs) {
             editor.update(def.name, (target) => {
-              applyAgentDefinition(target as Record<string, unknown>, def);
+              const t = target as Record<string, unknown>;
+              applyAgentDefinition(t, def);
+              // 最终权限：以宿主上合并后的规则数组为准（applyAgentDefinition 已并入插件默认，
+              // 但 cohub_graph_refresh 上用户显式规则优先），登记给工具层做 refresh 判定。
+              const rules = Array.isArray(t.permissions)
+                ? (t.permissions as Array<{ action?: unknown; effect?: unknown }>)
+                : [];
+              const rule = rules.find((r) => r && r.action === 'cohub_graph_refresh');
+              const effect = rule?.effect;
+              setEffectiveRefreshPermission(
+                def.name,
+                effect === 'allow' || effect === 'deny' || effect === 'ask' ? effect : undefined,
+              );
             });
           }
           // co-orchestrator 是 cohub 的默认主代理；v1 通过 config hook 写 default_agent，
@@ -388,7 +401,8 @@ export function createV2Plugin(): V2PluginDefinition {
             const texts = systemPartsToText(e.system);
             const beforeLen = texts.length;
             await systemTransform(
-              { sessionID: e.sessionID, model: e.model },
+              // v1 的 system.transform 入参不含 agent；这里补上，引导注入才能按角色分支
+              { sessionID: e.sessionID, model: e.model, agent: e.agent },
               { system: texts },
             );
             e.system = textToSystemParts(texts);

@@ -9,10 +9,14 @@ on:
   push:
     paths:
       - 'packages/oh-my-opencode-cohub/**'
+      # build 第一步 sync-graphify-core 从 DSH 源生成 src/graphify/core.ts，改源必须重跑本检查
+      - 'packages/dsh-cohub/src/graphify.ts'
       - '.github/workflows/opencode-check.yml'
   pull_request:
     paths:
       - 'packages/oh-my-opencode-cohub/**'
+      # build 第一步 sync-graphify-core 从 DSH 源生成 src/graphify/core.ts，改源必须重跑本检查
+      - 'packages/dsh-cohub/src/graphify.ts'
       - '.github/workflows/opencode-check.yml'
   workflow_dispatch:
 
