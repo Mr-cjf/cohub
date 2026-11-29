@@ -1,5 +1,11 @@
 # 变更记录
 
+## [1.8.4] - 2026-11-30
+
+### 修复
+
+- **测试断言在 Windows runner 上比较未规范化的路径**：`test/graphify-mcp.test.mjs` 的「模型硬塞 workspace / project_path」用例改为比较 `realpath` 后的路径，并允许 `project=` 输出长名或短名。windows-latest 的 `tempdir()` 是 8.3 短名（`C:\Users\RUNNER~1\…`），而 runner cwd 与结果里的 project 都已被 realpath 变成长名（`C:\Users\runneradmin\…`），直接比字符串会误报「cwd 没停在可信根」。**产品行为无需改动**（可信根解析正确），只是断言口径与事实对齐。
+
 ## [1.8.3] - 2026-11-30
 
 ### 修复
