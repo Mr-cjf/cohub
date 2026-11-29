@@ -33,7 +33,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SERVER_NAME = "cohub-graphify";
@@ -229,6 +229,19 @@ function baseNameOf(value) {
   return basename(text.includes("\\") ? text.replaceAll("\\", "/") : text);
 }
 
+/**
+ * 与平台无关的「绝对路径」判定：POSIX 主机上也要认 Windows 盘符路径。
+ *
+ * 只判 `isAbsolute` 时，Linux 上 `C:\...\graphify_server.mjs` 被当作相对路径，
+ * planRegistration 会把它误判成「插件声明的相对 args」而走 add（Linux CI 实证：
+ * `'add' !== 'skip'`）。两套语义任一成立即视为绝对路径，不改变各自平台上的原判定。
+ */
+function isAbsolutePathOf(value) {
+  const text = String(value ?? "");
+  if (text.length === 0) return false;
+  return isAbsolute(text) || win32.isAbsolute(text);
+}
+
 /** 是不是本插件的 Graphify server（命令 node + args 里有 graphify_server.mjs）。 */
 export function isOwnGraphifyServer(existing) {
   const described = describeExisting(existing);
@@ -259,7 +272,7 @@ export function planRegistration({ existing, serverPath, cacheRoot, expectedEnv 
   }
   const ownArg = described.args.find((arg) => lower(baseNameOf(arg)) === lower(SERVER_ENTRY));
   const cwdInCache = described.cwd !== undefined && typeof cacheRoot === "string" && isInside(cacheRoot, described.cwd);
-  if (!isAbsolute(ownArg) || cwdInCache) {
+  if (!isAbsolutePathOf(ownArg) || cwdInCache) {
     return {
       action: "add",
       reason: "CLI 当前视图里的同名条目来自**插件声明**（args=" + String(ownArg)
