@@ -1,5 +1,11 @@
 # 变更记录
 
+## [1.8.2] - 2026-11-30
+
+### 修复
+
+- **POSIX 主机上的绝对路径判定**：`planRegistration` 改用与平台无关的 `isAbsolutePathOf`（本机 `isAbsolute` 或 `win32.isAbsolute` 任一成立即算绝对路径）。1.8.1 只修了 basename，Linux 上 `C:\...\graphify_server.mjs` 仍被当成「插件声明的相对 args」而走 `add`（Linux CI 实证：`'add' !== 'skip'`），导致已指向当前版本的条目被反复重加。
+
 ## [1.8.1] - 2026-11-30
 
 ### 修复
