@@ -23,9 +23,16 @@ export const repoRoot = resolve(packageRoot, "../..");
 export const SOURCE_TS = resolve(repoRoot, "packages/dsh-cohub/src/graphify.ts");
 export const CORE_OUT = resolve(packageRoot, "mcp/graphify-core.mjs");
 
-/** 源文件 sha256（drift 检测用）。 */
+/**
+ * 源文件 sha256（drift 检测用）。
+ *
+ * **行尾规范化后再哈希**：本仓库 `core.autocrlf=true`，Windows 工作树 checkout 成 CRLF、
+ * Linux CI 是 LF；直接哈希磁盘字节会让同一份源在 Windows runner 上算出不同哈希，
+ * drift 门禁误报「源变了没重新生成」。规范化后两端一致。
+ */
 export function sourceHash() {
-  return createHash("sha256").update(readFileSync(SOURCE_TS)).digest("hex");
+  const text = readFileSync(SOURCE_TS, "utf8").replaceAll("\r\n", "\n");
+  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 export function bannerFor(hash) {
