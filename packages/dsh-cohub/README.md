@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.25**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.26**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -142,6 +142,15 @@ co-editor（事实/逻辑/标点审校，只读）
 > `test/unit.ts` 断言的正是这份名单（逐个列出，不写死总数），改动技能清单需同步 `scripts/generate-skills.ts` 与测试。
 
 ## 使用
+
+### 后台批量派发（`delegate_batch` + `background: true`）
+
+`delegate_batch` 默认等整批结果返回。加顶层 `background: true` 后语义改为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 failed 并说明原因，不影响其它项提交）。
+
+- 结果用 `job_output` 取，取消用 `job_kill`；后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
+- 失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
+- 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
+- 前台批量行为不变（`background` 缺省 `false`，不传即旧行为）。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（并行 subagent）→ co-planner 方案 → 审核 → 执行 → 验证

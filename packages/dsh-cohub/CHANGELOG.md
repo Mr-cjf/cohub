@@ -2,6 +2,26 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.26] - 2026-11-29
+
+### 新增
+
+- **`delegate_batch` 支持后台批量（`background: true`）**：顶层加 `background: true` 后由「等整批结果」改为「只提交、立即返回」——每个合法 task 各自注册 1 个独立后台 job，返回每项自己的 `jobId`；结果用 `job_output` 取，取消用 `job_kill`。前台批量行为完全不变（缺省 `false`）。
+- 后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
+
+### 变更
+
+- 后台批量下 todo 提醒只在结果成型时注入一次（前台路径）；后台分支在注入点之前 `return`，不再对后台任务注入「立刻回写 todo」提醒。
+- `skills/orchestrator.md`、`skills/co-team-lead.md` 补充后台批量用法与取消纪律（`job_kill` 前先用 `job_output` 取已得进度；每项都要有 `submitted` 记录；batch 与单发后台兼容）。
+
+### 修复
+
+- **失败隔离**：单项准备失败（skill 解析 / 路由 / 模型）只把该项标为 failed 并在输出里写明原因，其余项照常提交；不再因一项失败让整批静默少项。
+- **取消与超时**：单项 job 的截止 / 取消 / strict 契约重写都在自己的生命周期内闭环，迟到结算被幂等挡住，不覆盖首次终态。
+
+### 可验证性
+
+- 新增 `test/batch-background.ts`（131 条断言）：后台提交、每项独立 jobId、失败隔离、取消、超时、strict 重写、前台兼容；`test/todo-nudge.ts` 同步更新断言。
 ## [0.13.25] - 2026-11-28
 
 ### 新增
