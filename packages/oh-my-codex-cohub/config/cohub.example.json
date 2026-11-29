@@ -1,5 +1,9 @@
 {
   "$schema": "./cohub.schema.json",
+  "graphify": {
+    "enabled": true,
+    "cli": "graphify"
+  },
   "council": {
     "default_preset": "default",
     "timeout_ms": 180000,

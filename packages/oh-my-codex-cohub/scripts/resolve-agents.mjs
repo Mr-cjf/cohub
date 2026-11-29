@@ -9,7 +9,7 @@ export const COHUB_ROLES = Object.freeze([
   "co-fixer", "co-observer", "co-council", "co-rule-user", "co-rule-project", "co-rule-app",
 ]);
 
-const CONFIG_KEYS = new Set(["$schema", "title", "description", "council", "agents", "subagents"]);
+const CONFIG_KEYS = new Set(["$schema", "title", "description", "council", "agents", "subagents", "graphify"]);
 const VALUE_KEYS = new Set(["model", "reasoning_effort"]);
 const SUBAGENT_KEYS = new Set(["defaults", "roles"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);

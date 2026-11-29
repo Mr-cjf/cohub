@@ -14,6 +14,18 @@
         "MINIMAX_API_KEY"
       ],
       "tool_timeout_sec": 600
+    },
+    "cohub-graphify": {
+      "command": "node",
+      "args": [
+        "./mcp/graphify_server.mjs"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "COHUB_CONFIG",
+        "COHUB_GRAPHIFY_WORKSPACE"
+      ],
+      "tool_timeout_sec": 600
     }
   }
 }
