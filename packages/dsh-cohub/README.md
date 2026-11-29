@@ -145,7 +145,7 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ### 后台批量派发（`delegate_batch` + `background: true`）
 
-`delegate_batch` 默认等整批结果返回。加顶层 `background: true` 后语义改为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 failed 并说明原因，不影响其它项提交）。
+`delegate_batch` 默认等整批结果返回。加顶层 `background: true` 后语义改为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
 
 - 结果用 `job_output` 取，取消用 `job_kill`；后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
 - 失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
