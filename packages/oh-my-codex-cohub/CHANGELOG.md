@@ -1,5 +1,12 @@
 # 变更记录
 
+## [1.8.1] - 2026-11-30
+
+### 修复
+
+- **安装器在 POSIX 主机上误判自己的条目**：`scripts/install-graphify-mcp.mjs` 原先直接用平台相关的 `node:path.basename` 比较，Linux 上 `C:\...\graphify_server.mjs` 取不到文件名，导致本插件自己的条目被判为「用户自定义」并 refuse（Linux CI 实证：`'refuse' !== 'skip'`）。改为与平台无关的 `baseNameOf`：先把反斜杠统一成 `/` 再取 basename；Windows 行为不变。
+- **`mcp/graphify-core.mjs` 随 DSH 源重新生成**：带上 POSIX 进程组终止修复，`source-sha256` 同步更新（drift 门禁通过）。
+
 ## [1.8.0] - 2026-11-30
 
 ### 新增

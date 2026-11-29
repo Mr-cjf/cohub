@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.28] - 2026-11-30
+
+### 修复
+
+- **POSIX 超时/取消真正终止整棵进程树**：`createDefaultRunner` 在非 Windows 上用 `detached` 建立独立进程组，终止时改走 `process.kill(-pid)`（SIGTERM，2 秒后 SIGKILL），组不存在再回退单进程 kill。此前只 kill 直接子进程，父进程退出后 graphify 派生的 AST 孙进程仍存活——Linux CI 的 `FAIL 真实 default runner：timeout 终止整棵进程树` 就是这条的实证，孙进程既泄漏又会拖住管道。
+- **Windows 行为不变**：仍走 `taskkill /PID <pid> /T /F`，不启用 detached（避免改变已验证的强杀路径）。
+
 ## [0.13.27] - 2026-11-30
 
 ### 新增

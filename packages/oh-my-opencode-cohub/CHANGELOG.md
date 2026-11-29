@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## [1.22.1] - 2026-11-30
+
+### 修复
+- **POSIX 上刷新真正终止进程树**：`src/graphify/core.ts` 从 DSH 侧源重新生成，带上进程组终止修复（非 Windows 用 `detached` + `process.kill(-pid)`，2 秒后升级 SIGKILL）。1.22.0 在 Linux/macOS 只终止直接子进程，graphify 派生的 AST 孙进程会残留并拖住管道。
+
 ## [1.22.0] - 2026-11-30
 
 ### 新增
