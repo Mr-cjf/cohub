@@ -19,10 +19,13 @@
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
-    # 字段名必须是 prefix（required）/ suffix —— 旧版 text 会让整行挂载失败
-    suffix: Your working directory is {{cwd}}.
+    # 字段名必须是 prefix（required）/ suffix —— 旧版 text 会让整行挂载失败。
+    # ⚠️ 只写宿主真实注册过的变量：dsh-system-prompt 的 strict 插值遇到未注册的
+    # {{name}} 会直接抛 `unknown prompt variable "{{cwd}}"`，让会话首步组装失败。
+    # cwd 从不注册为提示词变量——它由 required runtime context 每步按 agent/session
+    # 注入（interpolate:false），因此这里**不得**再写 {{cwd}}。
     prefix: |-
-      你是 cohub 中文智能体编排体系的主调度者（Orchestrator），运行在 DeepSeek Harness 上（{{model}} 模型，工作目录 {{cwd}}）。
+      你是 cohub 中文智能体编排体系的主调度者（Orchestrator），运行在 DeepSeek Harness 上（{{model}} 模型）。
 
       ## 唯一职责：编排，绝不亲自操作
 
