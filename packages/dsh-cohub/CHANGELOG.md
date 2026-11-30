@@ -2,6 +2,19 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.30] - 2026-11-30
+
+### 修复
+
+- **`cohub-cordis` preset 首步 `unknown prompt variable "{{cwd}}"` 导致会话无法启动**：该 preset 的 persona 行此前把工作目录写进模板（`suffix: Your working directory is {{cwd}}.`，prefix 里还有「工作目录 {{cwd}}」）。`cwd` **从来不是** `@deepseek-ai/dsh-system-prompt` 的提示词变量——宿主只为 `provider` / `model` 注册变量，工作目录由 `dsh-working-directory` 以 **required runtime context**（`interpolate: false`）每步按 agent/session 注入。strict 插值遇到未注册的 `{{cwd}}` 直接抛错，于是选中该 preset 的会话在首步组装系统提示词时就失败。现已从 `presets/cohub-cordis/agent.cordis.yml` 的 prefix / suffix 移除全部 `{{cwd}}`（保留 `{{model}}`）；工作目录仍由宿主 runtime context 照常注入，不依赖 persona 占位符。
+- **改动应落在包内 `presets/`，不是用户目录副本**：生效的预设由 `src/preset-runtime.ts` 在 `apply` 时用**包内** `presets/<id>/` 运行时注册（当场生效，不需重启）；复制到 `~/.dsh/.agent-presets/<id>/` 只是兼容依赖该目录的外部工具/部署脚本，改那份副本**不会**改变实际加载的 persona。排查本问题时不要再去编辑 `~/.dsh/.agent-presets/cohub-cordis/agent.cordis.yml`。
+
+### 可验证性
+
+- 新增 `test/preset-persona-prompt.ts`：从真实 preset 文件读出 persona 模板，喂给**真实的** `@deepseek-ai/dsh-system-prompt` 跑 `assemble()` + `renderPrompt()`——修复前的模板必须抛 `unknown prompt variable "{{cwd}}"`（回归锚点），修复后的模板必须成功且 `{{model}}` 被真实替换；再注册一条 required + `interpolate: false` 的 runtime context（正文含字面 `{{cwd}}`，等价 `dsh-working-directory`），证明工作目录本就由宿主 runtime 承载。
+
+> 0.13.29 已在 npm 公开且**不含**本修复，请勿把 0.13.29 当作修复版本。
+
 ## [0.13.29] - 2026-11-30
 
 ### 新增
