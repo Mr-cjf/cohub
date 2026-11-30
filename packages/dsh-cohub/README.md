@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.29**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.30**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -85,7 +85,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 `presets/co-orchestrator/` 提供调度者主代理身份（persona + 调度工具面：subagent/fork/workflow/skill/todo/jobs/ask-user/goal + compaction）。
 
-**自动安装**：本包在 `apply` 时会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset）。`dsh plugin --profile web add dsh-cohub` 装完重启后，即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
+**自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
 若 preset 未出现（例如本地源码开发、或想手动摆放），可兜底执行：
 
@@ -544,6 +544,7 @@ test/
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）
   preset-schema.ts      preset YAML schema 断言（persona.prefix / 无 text: / 不挂 tool-cordis / 无 tab 缩进）
+  preset-persona-prompt.ts  persona 模板真实插值回归（未知变量 {{cwd}} 必须抛错；修复后模板可装配）
   types/                strict 类型检查入口（runtime-0.2.ts）
 cordis.patch.yml     bundle patch（含 P1/P3 全部 profile 字段示例）
 CHANGELOG.md         变更历史
