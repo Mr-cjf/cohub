@@ -489,9 +489,14 @@ function check(name: string, cond: boolean) {
   try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
   const msg = String(err?.message ?? "");
   check("抛错", !!err);
-  check("错误消息含 diagnostic 原文", msg.includes(DIAG));
-  check("错误消息含 diagnostic: 标签", msg.includes("diagnostic: " + DIAG));
-  check("错误消息仍保留 stopReason 原文", msg.includes('stopped with reason "error"'));
+  // 新契约：人话错误 = 公开原文本身（本例宿主诊断原文 DIAG）；不再套 generic 模板。
+  // helper 的取值优先级（delegate-failure.ts，会话 → 诊断 → 残留载荷 → 输出）是已锁定基线：
+  // partial 正文排在诊断之后（旧 partial 可能过期，不得遮掉真正终止原因），
+  // 但它仍逐字保留在 cause.partial 里（结构化 metadata 不丢）。
+  check("错误消息回传宿主诊断原文", msg === DIAG);
+  check("错误消息不再拼 diagnostic: 标签", !msg.includes("; diagnostic: "));
+  check("错误消息不再套 stopped with reason 模板", !msg.includes("stopped with reason"));
+  check("partial 正文保留在 cause.partial", err?.cause?.partial === "半成品");
   check("err.cause.diagnostic === 原文", err?.cause?.diagnostic === DIAG);
   check("err.cause.stopReason 未被 diagnostic 污染", err?.cause?.stopReason === "error");
 

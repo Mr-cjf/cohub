@@ -40,6 +40,7 @@ import AgentRegistry from "@deepseek-ai/dsh-agent";
 import { Session } from "@deepseek-ai/dsh-session";
 import { normalize, resolve as resolvePath } from "node:path";
 import { makeToolRunContext, makeSessionId, makeSubagentRun, makeStubFs } from "./types/test-stubs.ts";
+import { failureAbortedText } from "../src/delegate-failure.ts";
 
 /**
  * 最小 fs 后端（测试边界，明确标注）：dsh-fs 的 FileSystem 是抽象 seam，
@@ -607,8 +608,139 @@ async function registerParentAgent(root: any, id: string) {
   const execOutcome: any = await execPromise;
   check("delegate 取消链: 父 abort 停止子代理（execute 失败而非返回）", execOutcome?.ok === false);
   check("delegate 取消链: 结构化 cause.stopReason=aborted", execOutcome?.ok === false && execOutcome?.error?.cause?.stopReason === "aborted");
-  check("delegate 取消链: 错误消息含 aborted", execOutcome?.ok === false && String(execOutcome?.error?.message ?? "").includes("aborted"));
+  // 失败原文必须是**准确原文**：真实出口在 aborted 且无子会话原文时给中止文案
+  // （不是旧兜底「子会话异常结束」，也不是 generic `stopped with reason` 模板）；
+  // 失败语义仍是 throw（execOutcome.ok === false），不把异常改成 success。
+  check("delegate 取消链: 错误原文 === 中止文案（含 aborted 与子会话 ID）",
+    execOutcome?.ok === false && execOutcome?.error?.message === failureAbortedText("delegate-mid"));
+  check("delegate 取消链: cause.failureSource=diagnostic（内部 raced-abort 诊断）",
+    execOutcome?.ok === false && execOutcome?.error?.cause?.failureSource === "diagnostic");
+  // 内部合成诊断不进人话原文，但必须留在结构化 cause 里（调试可见，不丢证据）
+  check("delegate 取消链: 内部 raced-abort 诊断保留在 cause.diagnostic",
+    execOutcome?.ok === false && String(execOutcome?.error?.cause?.diagnostic ?? "").startsWith("raced abort"));
   check("delegate 取消链: run.dispose 已调用（资源清理）", delDisposed === 1);
+  await root.fiber.dispose();
+}
+
+// ── 层 5：250K 预算真实 apply 接线（pre-step hook 与 single/batch 准入同一真值源）──
+{
+  console.log("===== 层 8：250K 预算真实 apply（hook 与准入同源 + 热更新 / disable）=====");
+  const root = await buildHost();
+  const spawnCalls: any[] = [];
+  root.subagents.registerProvider({
+    name: "spawn",
+    capabilities: { agentOptions: true, outputSchema: true, depthLimit: true, agentPreset: true },
+    inheritsParentContext: false,
+    async start(request: any) {
+      spawnCalls.push({ label: request.label });
+      return makeSubagentRun("budget-child-" + spawnCalls.length,
+        Promise.resolve({ output: [{ type: "text", text: "ok-child" }], stopReason: "completed" }));
+    },
+  });
+  // 非默认 cap（200000）：若工具配置对象漏传 delegationContextBudget，准入只能 fallback 250000，
+  // input=220000 就会「意外放行」——下面的拒绝断言正是这条接线的回归锚点。
+  const budgetPath = join(tmp, "cordis-budget.yml");
+  writeFileSync(budgetPath, [
+    "- id: cohub",
+    `  name: '${pathToFileURL(join(process.cwd(), "lib", "index.js")).href}'`,
+    "  config:",
+    "    installPresets: false",
+    "    councillors: []",
+    "    skills: [{ name: co-fixer, provider: p1, model: m1 }]",
+    "    delegationContextBudget: { enabled: true, capTokens: 200000, autoCompact: true, maxModelRequests: 2 }",
+  ].join("\n"));
+  await mountRootInclude(root, budgetPath, [], undefined, "host");
+  await root.loader.await();
+  const entry = [...root.loader.entries()].find(e => e.options.id === "cohub");
+  if (!entry) throw new Error("host 层 5：cohub entry 未挂载");
+  const pluginCtx: any = entry.fiber?.ctx;
+  check("插件 ctx 可取（pre-step hook 挂在这里）", !!pluginCtx && typeof pluginCtx.waterfall === "function");
+
+  const agent = await registerParentAgent(root, "parent-budget");
+  // 测量源：delegate / batch 读的是**目标 agent 自己的 ctx**（tokenMeter.contextPressure）
+  const pressure = { projected: 220_000, pressure: 220_000 };
+  let compactions = 0;
+  (agent.ctx as any).tokenMeter = {
+    contextPressure: () => ({ pressureTokens: pressure.pressure, projectedTokens: pressure.projected }),
+  };
+  // native 压缩 stub：provider 解析认 compactNow，自动压缩调 compactIfNeeded（两者都给）
+  (agent.ctx as any).compaction = {
+    compactNow() {},
+    async compactIfNeeded() {
+      compactions += 1;
+      pressure.projected = 100_000; // 真实语义：压缩改变 surface → 当前投影下降
+      return null;
+    },
+  };
+  const delegate = root.tools.get("delegate");
+  const batch = root.tools.get("delegate_batch");
+  check("delegate / delegate_batch 均真实注册", !!delegate && !!batch);
+  if (!delegate || !batch) throw new Error("host 层 8：delegate / delegate_batch 未注册（预算接线用例前置）");
+  const runCtx = () => makeToolRunContext({ agent, signal: new AbortController().signal });
+  const gateReject = async (tool: any, args: any) => {
+    try { await tool.execute(args, runCtx()); return null; } catch (e) { return e; }
+  };
+  const nextDecision = async () => ({ kind: "enter", messages: [] });
+  const runHook = (step: number) => pluginCtx.waterfall("agent/pre-step", { agent, messages: [], step }, nextDecision);
+
+  // ① cap=200000 / input=220000：single 与 batch 准入都按同一 cap 拒绝
+  const singleErr: any = await gateReject(delegate, { skill: "co-fixer", prompt: "甲" });
+  check("cap=200000 input=220000：delegate 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
+    String(singleErr?.message ?? "").includes("context-gate") && String(singleErr?.message ?? "").includes("200000"));
+  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "乙" }] });
+  check("cap=200000 input=220000：delegate_batch 准入拒绝（同 source）",
+    String(batchErr?.message ?? "").includes("context-gate") && String(batchErr?.message ?? "").includes("200000"));
+  check("超额时未 spawn 子代理", spawnCalls.length === 0);
+
+  // ② pre-step hook 读同一 cap：220000 ≥ 200000 → 触发原生压缩；且保持「先 next」结构
+  const hookOut = await runHook(0);
+  check("hook 与准入同 cap：触发原生压缩 1 次（cap=200000）", compactions === 1);
+  check("hook 保持既有先 next 结构（kind=enter、无注入消息）",
+    hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
+
+  // ③ 压缩后实测 100000：single + batch 均放行（同一测量源 / 同一 cap）
+  const singleOk = await delegate.execute({ skill: "co-fixer", prompt: "丙" }, runCtx());
+  check("压缩后 delegate 放行（真实 spawn）", String(singleOk).startsWith("ok-child") && spawnCalls.length === 1);
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丁" }] }, runCtx());
+  check("压缩后 delegate_batch 放行（同一准入）", spawnCalls.length === 2);
+
+  // ④ volatile 热更新 cap 200000→300000：输入 260000 时 hook 与准入同步（不压 / 不拦）
+  pressure.projected = 260_000;
+  pressure.pressure = 260_000;
+  await entry.update({ config: {
+    installPresets: false, councillors: [],
+    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
+    delegationContextBudget: { enabled: true, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
+  } });
+  check("volatile 提交后同一引用 cap=300000",
+    (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get?.()?.capTokens === 300_000);
+  const beforeHot = compactions;
+  const hookOut2 = await runHook(1);
+  check("hot update 后 hook 用新 cap：260000 < 300000 → 不压缩", compactions === beforeHot);
+  check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
+  const singleOk2 = await delegate.execute({ skill: "co-fixer", prompt: "戊" }, runCtx());
+  check("hot update 后 delegate 用新 cap 放行（260000 < 300000）",
+    String(singleOk2).startsWith("ok-child") && spawnCalls.length === 3);
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "己" }] }, runCtx());
+  check("hot update 后 delegate_batch 同步放行", spawnCalls.length === 4);
+
+  // ⑤ disable（enabled=false）：立即不 auto 也不 gate（400000 也照放行，不留旧状态误挡）
+  pressure.projected = 400_000;
+  pressure.pressure = 400_000;
+  await entry.update({ config: {
+    installPresets: false, councillors: [],
+    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
+    delegationContextBudget: { enabled: false, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
+  } });
+  const beforeOff = compactions;
+  const hookOut3 = await runHook(2);
+  check("disable 后 hook 不 auto（400000 也不压）", compactions === beforeOff);
+  check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
+  const singleOk3 = await delegate.execute({ skill: "co-fixer", prompt: "庚" }, runCtx());
+  check("disable 后 delegate 准入不拦（超 cap 仍放行）",
+    String(singleOk3).startsWith("ok-child") && spawnCalls.length === 5);
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "辛" }] }, runCtx());
+  check("disable 后 delegate_batch 准入不拦", spawnCalls.length === 6);
   await root.fiber.dispose();
 }
 

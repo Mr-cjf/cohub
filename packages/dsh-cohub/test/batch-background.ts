@@ -271,7 +271,11 @@ async function main() {
     void rec1.done.then(() => { settled = true; });
     check("工具已立即返回（未等待结果）", text.includes("后台提交结果") && text.includes("不等待结果"));
     check("返回文本含两个 jobId", text.includes("job-1") && text.includes("job-2"));
-    check("返回文本给出 job_output 用法", text.includes("job_output({ job_id:"));
+    check("回包给出非阻塞读取用法（jobId 占位回显）", text.includes("job_output({ job_id: \"<jobId>\" })"));
+    check("回包默认等完成通知、不把 wait:true 当默认取法",
+      text.includes("默认等完成通知") && text.includes("通知已带完整正文时不要重复读"));
+    check("回包保留显式阻塞依赖与取消能力", text.includes("显式阻塞依赖") && text.includes("job_kill({ job_id:"));
+    check("回包不诱导反复轮询", text.includes("禁止反复 job_output / job_list") && text.includes("睡眠或空转"));
     check("返回文本给出 job_kill 用法", text.includes("job_kill({ job_id:"));
     check("返回文本不含子代理正文（仅提交，不是完成）", !text.includes("STUB-OUT"));
     check("两个 job label 各自带 taskId", String(rec1.spec.label).includes("t1")

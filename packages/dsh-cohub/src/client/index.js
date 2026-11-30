@@ -11,6 +11,131 @@ window.__ModuleLoader__.load({
 
     var React = require("react");
 
+    // 公共浏览器模块；安装包 dist/assets 的内置模块表公开导出 MarkdownText。
+    var JobMarkdownText = null;
+    try { JobMarkdownText = require("@deepseek-ai/dsh-client-ui-primitives").MarkdownText || null; } catch (_) { /* 旧宿主显示原文 */ }
+    var JOB_OUTPUT_PRIORITY = -10; // 本机 slots: priority ?? 0；同 key 最低值胜，同值报错。
+    var JOB_OUTPUT_CSS = '.cohub-job-result{min-width:0;max-width:100%;border:1px solid var(--dsw-alias-border-l2,#8884);border-radius:10px;padding:12px;font:inherit}.cohub-job-result header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}.cohub-job-result pre{max-width:100%;overflow-x:auto;white-space:pre;overflow-wrap:normal}.cohub-job-result .job-original{white-space:pre-wrap;overflow-wrap:anywhere}.cohub-job-result .job-markdown{min-width:0;overflow-wrap:anywhere}.cohub-job-result .job-markdown>*{min-width:0;max-width:100%}.cohub-job-result .job-markdown pre code{white-space:pre;overflow-wrap:normal}.cohub-job-result .job-raw-toggle{margin-right:6px}.cohub-job-result .job-original{display:none}.cohub-job-result .job-raw-toggle:checked~.job-original{display:block}.cohub-job-result .job-raw-toggle:checked~.job-markdown{display:none}.cohub-job-result .job-status{font-size:.85em;opacity:.75}.cohub-job-result[data-error=true]{border-color:var(--dsw-alias-state-error,#c44)}';
+
+    var JOB_TITLES = { summary: '摘要', changes: '变更', verification: '验证' };
+    /** 整行只有一对同行契约：`<summary>结论</summary>` → 标题 + 正文。 */
+    var JOB_INLINE_PAIR = /^ {0,3}<(summary|changes|verification)>([\s\S]*)<\/\1>[ \t]*$/;
+    // omitHtml 会吞掉 HTML 块及其正文；代码外的 < 一律作为可见文本送入安全渲染器。
+    // 反引号必须同长度配对，双反引号代码中的单反引号也原样保留。
+    function jobEscapeContractTags(line) {
+      var runs = /`+/g, match, start = 0, output = '';
+      while ((match = runs.exec(line))) {
+        var close, end = null, search = /`+/g;
+        search.lastIndex = runs.lastIndex;
+        while ((close = search.exec(line))) {
+          if (close[0].length === match[0].length) { end = search.lastIndex; break; }
+        }
+        if (end === null) continue;
+        output += line.slice(start, match.index).replace(/</g, '&lt;') + line.slice(match.index, end);
+        start = end;
+        runs.lastIndex = end;
+      }
+      return output + line.slice(start).replace(/</g, '&lt;');
+    }
+    // 转换围栏外契约标签：独占行完整配对的转标题，同行配对转标题+正文，
+    // 未配对 / 嵌套 / 混杂的只转义标签本身 —— 三种情况下正文都必须可见，也不执行 raw HTML。
+    function jobResultMarkdown(text) {
+      var lines = text.split(/\r?\n/), fence = null, open = null, pairs = [], invalid = false, fenced = [], consumed = [];
+      lines.forEach(function (line, i) {
+        var f = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+        if (f) {
+          var marker = f[2][0];
+          fenced[i] = true;
+          if (fence) { if (marker === fence.marker && f[2].length >= fence.size && /^\s*$/.test(f[3])) fence = null; }
+          else if (marker !== '`' || f[3].indexOf('`') < 0) fence = { marker: marker, size: f[2].length };
+          return;
+        }
+        if (fence) { fenced[i] = true; return; }
+        var tag = /^ {0,3}<(\/)?(summary|changes|verification)>[ \t]*$/.exec(line);
+        if (!tag) return;
+        if (!tag[1]) { if (open) invalid = true; else open = { name: tag[2], index: i }; }
+        else if (!open || open.name !== tag[2]) invalid = true;
+        else { pairs.push({ name: open.name, start: open.index, end: i }); open = null; }
+      });
+      // 独占行配对完整才升级为标题；否则（错配 / 嵌套 / 未关闭）退回标签转义，内容照旧可见。
+      if (!invalid && !open && pairs.length > 0) {
+        pairs.forEach(function (p) {
+          lines[p.start] = '\n## ' + JOB_TITLES[p.name] + '\n';
+          lines[p.end] = '';
+          consumed[p.start] = true;
+          consumed[p.end] = true;
+        });
+      }
+      return lines.map(function (line, i) {
+        if (fenced[i]) return line;
+        var m = consumed[i] || invalid || open ? null : JOB_INLINE_PAIR.exec(line);
+        if (m) return '\n## ' + JOB_TITLES[m[1]] + '\n\n' + jobEscapeContractTags(m[2]);
+        return jobEscapeContractTags(line);
+      }).join('\n');
+    }
+
+    // 非文本不送 Markdown。保底读取内容的叶子值，不 stringify 宿主实时对象。
+    function jobResultLeaves(value, seen) {
+      if (value == null || typeof value !== 'object') return String(value == null ? '' : value);
+      seen = seen || new Set();
+      if (seen.has(value)) return '[循环引用]';
+      seen.add(value);
+      var result = Object.keys(value).filter(function (key) { return typeof value[key] !== 'function'; }).map(function (key) {
+        return key + ': ' + jobResultLeaves(value[key], seen);
+      }).join('\n');
+      seen.delete(value);
+      return result;
+    }
+    function jobResultModel(props) {
+      var block = props.block || {}, content = block.content;
+      var textual = props.phase === 'result' && Array.isArray(content) && content.length > 0 && content.every(function (part) { return part && part.type === 'text' && typeof part.text === 'string'; });
+      var raw = textual ? content.map(function (part) { return part.text; }).join('\n') : (content === undefined ? '' : jobResultLeaves(content));
+      var call = block.call || block;
+      var args = typeof call.argsRaw === 'string' ? call.argsRaw : '';
+      var status = block.isError ? '错误' : props.phase === 'preparing' ? '准备中' : props.phase === 'start' ? '运行中' : '已返回';
+      // 宿主 statusLine() 在正文末尾追加这一独占行；原文仍完整保留。
+      var trailer = textual ? /\n(\[status: (running|stopping|completed|succeeded|failed|cancelled|killed|error)(?:, [^\r\n]*)?\])$/.exec(raw) : null;
+      var body = trailer ? raw.slice(0, trailer.index) : raw;
+      if (trailer && !block.isError) status = trailer[2];
+      return { raw: raw, textual: textual, args: args, status: status, trailer: trailer ? trailer[1] : '', error: !!block.isError || !!(trailer && /^(failed|error)$/.test(trailer[2])),
+        errorText: block.error === undefined ? '' : jobResultLeaves(block.error),
+        markdown: textual ? jobResultMarkdown(body) : '', phase: props.phase };
+    }
+    function JobOutputView(props) {
+      var model = jobResultModel(props), h = React.createElement;
+      var labels = { code: { copyLabel: '复制', copiedLabel: '已复制', toolbarLabels: { codeLabel: '代码', wrapLabel: '换行', unwrapLabel: '取消换行' } }, footnotes: '脚注' };
+      var toggleId = 'cohub-job-raw-' + props.callId;
+      // 空 / 纯空白正文不启用 Markdown：否则「（空结果）」会落在被 CSS 隐藏的 raw 区里，默认看不见。
+      var canMarkdown = model.textual && !!JobMarkdownText && model.markdown.trim() !== '';
+      var emptyText = props.phase === 'result' ? '（空结果）' : '等待任务结果…';
+      // 空白正文也按空结果展示，避免原文区看起来什么都没有。
+      var rawText = model.raw.trim() !== '' ? model.raw : emptyText;
+      return h('section', { className: 'cohub-job-result', 'data-error': String(model.error), 'aria-label': '任务结果' },
+        h('header', null, h('strong', null, '任务结果'), h('span', { className: 'job-status', role: 'status' }, model.status + ' · ' + model.raw.length + ' 字符'),
+          props.inspect ? h('button', { type: 'button', onClick: props.inspect }, '检查调用') : null),
+        model.args ? h('details', null, h('summary', null, '调用参数'), h('pre', { className: 'job-original', style: { display: 'block' } }, model.args)) : null,
+        model.errorText ? h('pre', { role: 'alert', className: 'job-original', style: { display: 'block' } }, model.errorText) : null,
+        model.trailer ? h('p', { className: 'job-status' }, model.trailer) : null,
+        canMarkdown ? h('input', { id: toggleId, type: 'checkbox', className: 'job-raw-toggle', 'aria-label': '显示完整原文', title: '切换 Markdown / 原文' }) : null,
+        canMarkdown ? h('label', { htmlFor: toggleId }, '显示原文') : h('p', { className: 'job-status' }, !JobMarkdownText && model.textual ? '安全 Markdown 组件不可用，已显示完整原文。' : model.textual ? '暂无正文，已显示完整原文。' : '原始结果'),
+        canMarkdown ? h('div', { className: 'job-markdown' }, h(JobMarkdownText, { text: model.markdown, streaming: false, omitHtml: true, labels: labels })) : null,
+        h('pre', { className: 'job-original', style: canMarkdown ? undefined : { display: 'block' } }, rawText));
+    }
+    function registerJobOutputView(ctx) {
+      ctx.effect(function () {
+        if (typeof document === 'undefined') return;
+        var style = document.createElement('style'); style.textContent = JOB_OUTPUT_CSS; document.head.appendChild(style);
+        return function () { style.remove(); };
+      }, 'cohub: job output styles');
+      // inject 负责 seat 生命周期；返回 register disposer，卸载时恢复原生注册。
+      return ctx.slots.inject('tool.call.toolview', function () {
+        return ctx.slots.register({ name: 'tool.call.toolview', key: 'job_output', priority: JOB_OUTPUT_PRIORITY }, JobOutputView);
+      });
+    }
+
+    // BEGIN COMPACT_CONFIRMATION
+    // END COMPACT_CONFIRMATION
+
     /* ────────────────────────────────────────────────────────────────
      * CoHub 代理设置页（DSH 0.2.1）
      *
@@ -55,7 +180,9 @@ window.__ModuleLoader__.load({
     /** 左侧导航位置：插在「模型」(10) 与「插件」(15) 之间。 */
     var SECTION_ORDER = 12;
 
-    var inject = ["slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms"];
+    // uiSession 不在宿主 0.2.2-rc.5 的 client 服务表里：把它列进 inject 会让整个客户端插件
+    // 因依赖缺失而不实例化（设置页与「上下文整理」入口一起消失）。本模块不使用它的任何能力。
+    var inject = ["slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms", "sessions"];
 
     /** src/skills.ts 中 COHUB_SKILLS 的真实清单与顺序。 */
     var SKILL_NAMES = [
@@ -5206,6 +5333,8 @@ window.__ModuleLoader__.load({
     /* ── 插件体 ───────────────────────────────────────────────────── */
 
     function apply(ctx) {
+      installCompactConfirmation(ctx, require);
+      registerJobOutputView(ctx);
       ctx.effect(function () {
         return ctx.locale.register(NS, { zh: zh, en: en });
       }, "cohub: settings dictionaries");
@@ -5365,6 +5494,12 @@ window.__ModuleLoader__.load({
     exports.inject = inject;
     // 纯函数契约（仅 test/client-runtime-0.2.ts 断言用；宿主不读）。
     exports.__internals = {
+      jobResultMarkdown: jobResultMarkdown,
+      jobResultModel: jobResultModel,
+      JobOutputView: JobOutputView,
+      registerJobOutputView: registerJobOutputView,
+      JOB_OUTPUT_PRIORITY: JOB_OUTPUT_PRIORITY,
+      JOB_OUTPUT_CSS: JOB_OUTPUT_CSS,
       normalizeTab: normalizeTab,
       rowsFromSkills: rowsFromSkills,
       rowsToSkills: rowsToSkills,

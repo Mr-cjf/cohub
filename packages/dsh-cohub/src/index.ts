@@ -25,6 +25,8 @@ import { createDelegateBatchTool } from "./delegate_batch.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
+import { installCompactConfirmation } from "./compact-confirmation.ts";
+import { DEFAULT_DELEGATION_CONTEXT_CAP, DEFAULT_MAX_MODEL_REQUESTS, registerDelegationBudgetGate, resolveDelegationContextBudget } from "./delegation-context-budget.ts";
 import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   DEFAULT_BATCH_TASK_CHARS,
@@ -364,7 +366,7 @@ const ResultBudgetConfig = z.object({
 
 /** delegate 后台 job 模式（background delegate）：默认关闭 = 完全保持前台同步行为。
  *  开启后 delegate spawn 完子代理即把这次运行注册为 DSH 后台 job 并**立即返回 jobId**，
- *  主代理用 job_output({ job_id, wait: true }) 取结果，或等完成时的自动唤醒；
+ *  主代理默认等完成通知，缺正文再非阻塞读一次 job_output；
  *  等待期间可以并行推进其他工作。jobs 服务不可用 / start() 拒绝时自动降级回前台同步，
  *  降级对该次调用完全透明（绝不因后台不可用而失败）。
  *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
@@ -410,6 +412,14 @@ const GraphifyConfig = z.object({
 export const name = "cohub";
 export const inject = ["systemPrompt", "skills", "tools", "sessionProjections", "llm", "subagents"];
 
+/** 250K 自动上下文预算 + 委派准入的配置（用户本轮显式授权；缺省即 250000）。 */
+const DelegationContextBudgetConfig = z.object({
+  enabled: z.boolean().default(true),
+  capTokens: z.number().default(DEFAULT_DELEGATION_CONTEXT_CAP),
+  autoCompact: z.boolean().default(true),
+  maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
+});
+
 export const Config = z.object({
   /** 多模型共识 councillors（M4：非空时注册 council_session 工具） */
   councillors: z.array(Councillor).default([]),
@@ -449,7 +459,7 @@ export const Config = z.object({
   /** 子代理结果预算（P1-3）：单次/批单任务/批总量上限与总开关；默认值即生效。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   resultBudget: volatileSchema(ResultBudgetConfig),
-  /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理轮询 job_output。
+  /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理默认等待完成通知。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateBackground: volatileSchema(DelegateBackgroundConfig),
   /** 子代理工具表裁剪（P1-1）：按角色 deny 裁剪，默认开启，失败自动回退全量工具 */
@@ -476,7 +486,10 @@ export const Config = z.object({
    *  该字段仅作旧配置兼容，不再参与派发判定。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。
    *  「该 id 必须存在于 teams」的检查在运行时（schema 只能表达 string）。 */
-  activeTeam: volatileSchema(z.string().default("")),
+  /** 250K 自动上下文预算（用户本轮授权）：父会话当前输入（含 cached / 投影）≥ cap 时 pre-step 自动压缩，
+   *  委派前统一准入（delegate / delegate_batch 单发、批发、前台、后台共用一个 assert）。
+   *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
+  delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
 });
 
 /** 团队的解析后类型（供外部 / 测试引用） */
@@ -731,9 +744,11 @@ export function apply(ctx: any, config: any) {
     delegateBackground: config.delegateBackground.get(),
     delegateSubagentPreset: config.delegateSubagentPreset.get(),
     // 团队过滤（Config.teams / activeTeam）：派发层据此限定可派角色；activeTeam 为空 → 不限制。
-    // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效。
-    teams: config.teams.get(),
-    activeTeam: config.activeTeam.get(),
+    // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效；
+    // 用 readVolatile 读是为了兼容「旧 schemastery 的普通值」与「测试/嵌入式宿主的部分 config」
+    // （缺失字段返回 undefined，而不是在 .get() 上抛 TypeError 让整次 execute 崩掉）。
+    teams: readVolatile(config.teams),
+    activeTeam: readVolatile(config.activeTeam),
   });
   const currentSkills = () => config.skills.get();
 
@@ -753,6 +768,10 @@ export function apply(ctx: any, config: any) {
     envSignatures: config.envSignatures,
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
+    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
+    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
+    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
+    delegationContextBudget: config.delegationContextBudget,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -764,6 +783,10 @@ export function apply(ctx: any, config: any) {
     envSignatures: config.envSignatures,
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
+    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
+    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
+    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
+    delegationContextBudget: config.delegationContextBudget,
   }, () => currentSettings()));
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
@@ -850,6 +873,19 @@ export function apply(ctx: any, config: any) {
   //    纯副作用增强：内部全程 try/catch 吞错，任何失败都不得影响 turn 关闭。
   ctx.effect(() => registerTodoGate(ctx), "cohub.todoGate()");
 
+  // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
+  //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
+  //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
+  //    注册**始终进行**（不能因挂载时的 enabled/autoCompact 就跳过注册）：否则设置页后续打开该功能
+  //    也永远不会生效。handler 每次 pre-step 都经 readBudget 读当前 volatile 快照——
+  //    enabled / cap / autoCompact / maxModelRequests 热改立即同步，且与 delegate 准入同一真值源。
+  ctx.effect(() => {
+    return registerDelegationBudgetGate(ctx, {
+      readBudget: () => resolveDelegationContextBudget(readVolatile(config.delegationContextBudget)),
+      logger: ctx.logger,
+    });
+  }, "cohub.contextBudget()");
+
   // ⑨ `/cohub-review` 命令（零 turn、不经过模型）：立即返回，异步跑一次 LLM 分析生成 MD 报告。
   //    局部注入：commands + sessionQuery 两者都就绪时才挂命令；缺任一则不挂，
   //    但绝不影响主插件（全局 inject 不含这两项，否则 fiber 会停在 INACTIVE）。
@@ -867,4 +903,15 @@ export function apply(ctx: any, config: any) {
     // review-command 内部对缺失服务的访问都有 try/catch 与可选链，不会抛。
     mountReviewCommand(ctx);
   }
+
+  // ⑪ 上下文压缩确认（DSH 专用，宿主侧最小接线）：只读真实压力 + 宿主已配阈值产生建议，
+  //    观测 compaction/* → 旧建议失效；不拦截原生 auto、不建 model request、
+  //    compact 走真实 ctx.compaction.compactNow。同一 effect 内注册真实 Typert Remote 服务
+  //    （CompactConfirmRemoteService：服务键/命名空间 cohub.compactConfirm，wire 端点
+  //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
+  //    effect 的 dispose 收尾，服务随插件卸载一同释放。
+  ctx.effect(() => {
+    const installed = installCompactConfirmation(ctx);
+    return () => installed.dispose();
+  }, "cohub.compactConfirm()");
 }

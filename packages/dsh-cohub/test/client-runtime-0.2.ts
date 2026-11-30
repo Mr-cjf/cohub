@@ -106,8 +106,8 @@ let captured: { id?: string; factory?: (require: (id: string) => unknown) => any
   // 注意：captured 只在 __ModuleLoader__.load 闭包里被赋值，CFA 会把此处收窄成 null
   check("module id = dsh-cohub", (captured as { id?: string } | null)?.id === "dsh-cohub");
 
-  // 客户端 bundle 只允许 require("react")：设置页是手写 createElement，不引官方 primitives
-  // （官方 dsh-client-ui-primitives 没有 Select/Dropdown，本页不需要它）。
+  // 设置页只需要 React；此 stub 不提供结果卡/整理弹窗可选的宿主 UI 模块，
+  // 同时覆盖这些模块缺失时仍可加载设置页的降级路径。
   const requireStub = (id: string): unknown => {
     if (id === "react") return renderShim;
     throw new Error("client 模块不应 require 其他外部模块，却请求: " + id);
@@ -150,7 +150,7 @@ let zhDict: Record<string, string> = {};
   const effectStub = (fn: () => unknown) => { const off = fn(); return typeof off === "function" ? off : () => {}; };
 
   const slotInjected: string[] = [];
-  const registrations: { name: string; id?: string; order?: number; label?: unknown; locale?: string }[] = [];
+  const registrations: { name: string; id?: string; key?: string; priority?: number; order?: number; label?: unknown; locale?: string }[] = [];
   let component: unknown = null;
   const slotsStub = {
     inject: (name: string, cb: () => unknown) => { slotInjected.push(name); return cb(); },
@@ -204,14 +204,18 @@ let zhDict: Record<string, string> = {};
     { get(target, prop) { accessed.push(String(prop)); return (target as any)[prop]; } },
   );
 
-  // apply 是同步函数（src/client/index.js:3673 无 return 值）：宿主不会 await 它，
-  // 一旦改成 async，注册与注入就被静默吞掉。这里校验同一 tick 内可读的同步副作用：
-  // 返回值无意义、slots.inject 恰好一次 settings.section、register 恰好一条。
+  // apply 保持同步：宿主不会 await 它。设置页仍应在同一 tick 内恰好注册一次；
+  // 新增工具结果视图使用独立 slot，不能用所有 slot 的总数代替设置页注册数。
   const applyReturn: unknown = mod.apply(ctx);
   check("apply 同步返回 undefined，且当场完成 settings.section 注入与注册",
     applyReturn === undefined
-    && slotInjected.length === 1 && slotInjected[0] === "settings.section"
-    && registrations.length === 1 && registrations[0].name === "settings.section");
+    && slotInjected.filter((name) => name === "settings.section").length === 1
+    && registrations.filter((entry) => entry.name === "settings.section").length === 1);
+  const jobViews = registrations.filter((entry) => entry.name === "tool.call.toolview");
+  check("job_output 结果视图同步注册一次并优先于宿主默认视图",
+    slotInjected.filter((name) => name === "tool.call.toolview").length === 1
+    && jobViews.length === 1 && jobViews[0].key === "job_output"
+    && typeof jobViews[0].priority === "number" && jobViews[0].priority < 0);
   check("locale.register 注册 cohub 字典（zh/en）",
     registerCalls.length === 1 && registerCalls[0].ns === "cohub" && !!registerCalls[0].dict?.zh && !!registerCalls[0].dict?.en);
   {

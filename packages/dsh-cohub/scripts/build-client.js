@@ -87,8 +87,12 @@ if (endMatch.index < beginMatch.index) {
 }
 
 const block = `    const ROLE_CATALOG = ${jsonText};`;
-const outputText =
+let outputText =
   `${source.slice(0, beginMatch.index + beginMatch[0].length)}\n${block}\n    ${source.slice(endMatch.index)}`;
+const compactPath = resolve(root, "src/client/compact-confirmation.js");
+const compactMarker = /\/\/ BEGIN COMPACT_CONFIRMATION[\s\S]*?\/\/ END COMPACT_CONFIRMATION/;
+if (!compactMarker.test(outputText)) throw new Error("缺少 COMPACT_CONFIRMATION 拼装标记");
+outputText = outputText.replace(compactMarker, () => readFileSync(compactPath, "utf8"));
 if (outputText.includes("const ROLE_CATALOG = { tiers: {}, roles: {}, builtinTeams: [] };")) {
   throw new Error("构建失败：占位块未被替换，产物会呈现空目录");
 }

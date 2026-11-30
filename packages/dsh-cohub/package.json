@@ -1,6 +1,6 @@
 {
   "name": "dsh-cohub",
-  "version": "0.13.28",
+  "version": "0.13.29",
   "description": "DeepSeek Harness 版 CoHub：中文智能体编排——用户可选 2 种工作模式（co-orchestrator 纯调度 / cohub-cordis 创造模式）+ 13 个专职代理技能 + 多模型共识；另由 cohub-subagent-readonly / cohub-subagent-write 两个支撑 preset 实现子代理读写硬隔离（共 4 个 preset）",
   "type": "module",
   "main": "lib/index.js",
@@ -35,7 +35,7 @@
     }
   },
   "scripts": {
-    "build": "bun run scripts/generate-skills.ts && bun run scripts/generate-role-catalog.ts && bun run scripts/guard-schema.ts && bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-tools --external @deepseek-ai/dsh-system-prompt --external @deepseek-ai/dsh-skill --external @deepseek-ai/dsh-home-paths && bun build src/co-cordis-plugin.ts --outdir lib --target node --format esm --external @deepseek-ai/dsh-tools && bun run scripts/build-client.js",
+    "build": "bun run scripts/generate-skills.ts && bun run scripts/generate-role-catalog.ts && bun run scripts/guard-schema.ts && bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-tools --external @deepseek-ai/dsh-system-prompt --external @deepseek-ai/dsh-skill --external @deepseek-ai/dsh-home-paths --external @deepseek-ai/dsh-typert-protocol && bun build src/co-cordis-plugin.ts --outdir lib --target node --format esm --external @deepseek-ai/dsh-tools && bun run scripts/build-client.js",
     "lint:schema": "bun run scripts/guard-schema.ts",
     "test:runtime": "node test/runtime-0.2.ts",
     "test:host": "node test/host-integration.ts",
@@ -58,6 +58,7 @@
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.1"
