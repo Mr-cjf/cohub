@@ -14,13 +14,16 @@
 //        - 修复前的模板 → 必须抛 unknown prompt variable "{{cwd}}"（回归锚点）；
 //        - 修复后的模板 → 必须成功，且 {{model}} 被真实替换；
 //   ③ 再注册一条 required + interpolate:false 的 runtime context（正文故意含字面 {{cwd}}，
-//      等价 dsh-working-directory 的行为），证明工作目录本来就由它承载、无需 persona 占位符。
+//      等价 dsh-working-directory 的行为），并**在真实 assembly 上调用渲染管线**的
+//      renderContextSections() / renderContextSnapshot()：不抛错、字面 {{cwd}} 原样保留，
+//      证明工作目录本来就由宿主 runtime context 承载、无需 persona 占位符。
+//
+// 依赖边界：本测**只读仓库内包源** presets/<id>/（preset-runtime 运行时注册的唯一事实源），
+//   不读 ~/.dsh/.agent-presets/ 下的兼容副本——那份目录既不参与实际加载，也不该决定 CI 结论。
 //
 // 用法：bun run build && node test/preset-persona-prompt.ts（node >= 24 类型剥离）
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
-import SystemPrompt, { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
+import SystemPrompt, { renderContextSections, renderContextSnapshot, renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { COHUB_PRESETS_DIR, loadCohubPresetDefs } from "../lib/index.js";
 
 let pass = 0;
@@ -117,37 +120,41 @@ console.log("===== ③ 工作目录由 runtime context 提供 =====");
 const withRuntimeContext = await assembleWith(presetPrefix, presetSuffix);
 check("含 required runtime context 时仍能装配（不因字面 {{cwd}} 抛错）", withRuntimeContext.ok === true);
 if (withRuntimeContext.ok) {
-  const contextText = withRuntimeContext.assembly.contexts.map((entry) => entry.text).join("\n");
-  check("runtime context 正文里的字面 {{cwd}} 原样保留（interpolate:false）",
-    contextText.includes("{{cwd}}"));
-  check("runtime context 里带真实工作目录", /Working directory: C:\\work\\demo/.test(contextText));
+  // 用 SDK 真实导出的渲染管线（不是自己拼字符串）：宿主就是这样把 contexts 交给模型的。
+  let sections: { name: string; text: string }[] = [];
+  let snapshot = "";
+  let renderError: string | null = null;
+  try {
+    sections = renderContextSections(withRuntimeContext.assembly);
+    snapshot = renderContextSnapshot(withRuntimeContext.assembly);
+  } catch (error) {
+    renderError = (error as Error).message;
+  }
+  check("renderContextSections / renderContextSnapshot 不抛错（interpolate:false 不做变量解析）", renderError === null);
+  if (renderError !== null) console.log("  渲染错误原文：", renderError);
+
+  const workingSection = sections.find((entry) => entry.name === "working-directory");
+  check("渲染结果里含 working-directory 这一条 context", workingSection !== undefined);
+  check("该条 context 的字面 {{cwd}} 原样保留（interpolate:false，未被当变量解析）",
+    (workingSection?.text ?? "").includes("{{cwd}}"));
+  check("该条 context 带真实工作目录路径", /Working directory: C:\\work\\demo/.test(workingSection?.text ?? ""));
+  check("快照正文同样保留字面 {{cwd}}", snapshot.includes("{{cwd}}"));
+  check("快照带 Current runtime context 抬头", snapshot.includes("Current runtime context"));
 } else {
-  check("runtime context 正文里的字面 {{cwd}} 原样保留（interpolate:false）", false);
-  check("runtime context 里带真实工作目录", false);
+  console.log("  装配错误原文：", withRuntimeContext.error);
+  for (const name of [
+    "renderContextSections / renderContextSnapshot 不抛错（interpolate:false 不做变量解析）",
+    "渲染结果里含 working-directory 这一条 context",
+    "该条 context 的字面 {{cwd}} 原样保留（interpolate:false，未被当变量解析）",
+    "该条 context 带真实工作目录路径",
+    "快照正文同样保留字面 {{cwd}}",
+    "快照带 Current runtime context 抬头",
+  ]) check(name, false);
 }
 
-// ── ④ 用户已安装的 preset 副本（若存在）同样合格 ────────────────────────────
-// 有效副本在 ~/.dsh/.agent-presets/cohub-cordis/agent.cordis.yml；CI/新机器上可能不存在，
-// 故只在存在时校验，避免对仓库外环境做强依赖。
-console.log("===== ④ 已安装的用户 preset 副本 =====");
-const installedPath = join(
-  process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? process.env.HOME ?? "", ".dsh"),
-  ".agent-presets", "cohub-cordis", "agent.cordis.yml",
-);
-let installedPrefix = "";
-try {
-  const raw = readFileSync(installedPath, "utf8");
-  const { parseMiniYaml }: any = await import("../lib/index.js");
-  const installedPersona: any = (parseMiniYaml(raw) as any[]).find((line: any) => line.id === "persona");
-  installedPrefix = String(installedPersona?.config?.prefix ?? "");
-  console.log("  已安装副本：", installedPath);
-  check("已安装副本的 prefix 不含 {{cwd}}", !installedPrefix.includes("{{cwd}}"));
-  check("已安装副本的 prefix 仍含 {{model}}", installedPrefix.includes("{{model}}"));
-  const installed = await assembleWith(installedPrefix, String(installedPersona?.config?.suffix ?? ""));
-  check("已安装副本可被真实 SDK 装配", installed.ok === true);
-} catch (error) {
-  console.log("  跳过（不存在或不可读）：", (error as Error).message);
-}
+// ④ 组已按审查意见删除：生产真实加载只读**包内** presets/（preset-runtime 运行时注册），
+//    ~/.dsh/.agent-presets/<id>/ 只是兼容外部工具的目录副本，不参与加载。把它写进断言会让
+//    回归依赖本机遗留文件（CI 上不存在，本机残留旧模板则误报），因此本测只认仓库内包源。
 
 console.log("");
 console.log(`=== preset-persona-prompt：PASS ${pass}，FAIL ${fail} ===`);
