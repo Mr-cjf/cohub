@@ -17,6 +17,8 @@
 // 优先级：delegateEnvContract.text（P1 手工覆盖）> manual 的 Config contract > 命中缓存
 // > DEFAULT_ENV_CONTRACT（探针式）；use="off" 不读不写；读写失败静默降级，行为不劣化。
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { formatBackgroundSubmittedNotice } from "./background-notice.ts";
+import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
   describeRoleNotAllowed,
@@ -55,6 +57,8 @@ import {
   type OutputContractSchema,
 } from "./output-contract.ts";
 import { buildGraphifyGuidanceBlock } from "./graphify-guidance.ts";
+// 失败「原文回传」单一出口（前台 / 批量 / 后台 job 共用）：见 delegate-failure.ts
+import { resolveFailureRawText, resolveSessionReader, failureAbortedText } from "./delegate-failure.ts";
 
 /** 单个 skill 的路由配置（来自组合层 cordis.patch.yml 或 DSH settings 的 cohub.skills） */
 export interface SkillRouteConfig {
@@ -208,6 +212,10 @@ export interface DelegateConfig {
     /** 这些 skill 在「未显式传 background」时默认走后台 */
     defaultFor?: string[];
   };
+  /** 250K 委派上下文预算：index.ts 透传**原始 volatile 引用**（Config.delegationContextBudget），
+   *  准入闸门每次 execute 经 budgetFromConfig 归一读取（.get() 引用 / 普通对象 / undefined 三形态），
+   *  因此设置页热改 cap 后下一次准入即生效；enabled=false → 准入不拦（与 pre-step 同一真值源）。 */
+  delegationContextBudget?: unknown;
 }
 
 /**
@@ -2235,7 +2243,16 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         throw new Error(depthRejection);
       }
 
-      // P3-3（N3）：每次调用解析生效配置（settings > config > 保守默认）；RETRYABLE 随 retryableReasons 动态
+      // 委派准入闸门（250K 上下文预算，用户本轮授权）：低于 cap 放行；≥ cap 且未降下来直接拒绝；
+      // 绝不在工具调用里强压 busy 父 agent —— 压缩只发生在 pre-step 自动流程 / 手动确认弹窗。
+      // 预算真值源：工具配置透传的**原始 volatile 引用**（index.ts 装配），每次 execute 重读——
+      // 设置页热改 cap 下一次准入即生效；enabled=false（用户整体关闭）→ 用无上界放行，不误挡。
+      const budgetCfg = budgetFromConfig(config);
+      const budgetAdmission = assertDelegationBudget(ctx, parent, { capTokens: budgetCfg.enabled ? budgetCfg.capTokens : Number.MAX_SAFE_INTEGER });
+      if (!budgetAdmission.allowed) {
+        ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
+        throw new Error("[cohub context-gate] " + budgetAdmission.reason);
+      }
       const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
@@ -2360,6 +2377,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         let lastPartial = "";
         // P1-3：被丢弃的大段 partial 的预算内版本（只进 err.cause，不进 error.message）
         let lastPartialBudget = "";
+        // 失败出口的「原文回传」素材：最后一次 attempt 的结算对象（含 output / diagnostic / 残留 error）。
+        // 必须是可变声明而不是 error.message 内联：循环外（重试耗尽）仍要能读到它。
+        let lastOutcome: any;
+        // 子会话 id 同理：run 声明在 for 循环体内，循环外不可见 → 单独记一份
+        let lastRunId = "";
         // 停滞信息经可变状态对象承载：直接 let 声明会在闭包/循环内被 TS 流分析收窄为 never
         // （循环头声明值为 null 时，三元判断的真分支类型为 never），对象属性则保持 StallInfo | null。
         const stallState: { last: StallInfo | null } = { last: null };
@@ -2495,6 +2517,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               lastReason = "aborted";
               lastDiagnostic = undefined;
               lastPartial = "";
+              // 与上面两项同语义：中止路径没有「本次 attempt 的结算对象」，
+              // 不清空会把上一 attempt 的输出当成本次终止原因（原文回传只能取本次可见内容）。
+              lastOutcome = undefined;
+              lastRunId = "";
               stallState.last = stallInfo;
               // P4：spawn 期间中止 —— 无子会话 id（run 未创建）
               if (stallInfo) reportAttempt("", "timeout", "aborted");
@@ -2549,10 +2575,36 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               // 诊断信息：race 输掉时 run.result 未结算，output 拿不到 —— 显式标记，保住 partial 归因可辨性
               outcome = { stopReason: "aborted", output: [], diagnostic: "raced abort（result 未结算）" };
             } else {
-              // P4：运行期拒绝也是失败出口（finally 已负责清理资源）；拒绝原因原样 throw，
-              // 抛错语义与改造前逐字一致（信息随 error.message 上抛给调用方）。
-              reportAttempt(String(run?.id ?? ""), "failed", "error");
-              throw error;
+              // P4：运行期拒绝也是失败出口（finally 已负责清理资源）。
+              // 宿主 reject 常常只是一句概括（如 `… stopped with reason "error" …`），真正的终止原因
+              // （如 `Concurrency limit exceeded …`）只在子会话最后事件里。**run 此刻尚未 dispose**
+              // （finally 在下面才执行）：先按与 ⑧ 同一套优先级取末尾公开原文，再释放句柄。
+              // aborted / timeout 已有确切归因时不读会话 —— 会话里更早的 assistant 片段不得替代它。
+              const rejectRunId = String(run?.id ?? "");
+              reportAttempt(rejectRunId, "failed", "error");
+              if (signal?.aborted === true || outerSignal?.aborted === true || stallInfo !== null) throw error;
+              const failure = await resolveFailureRawText({
+                error,
+                childSessionId: rejectRunId,
+                reader: resolveSessionReader(ctx, exec?.agent),
+                signal,
+                sanitize: maskSecrets,
+              });
+              const hostMessage = String((error as any)?.message ?? error);
+              // 原文就是宿主这句本身时保留原错误对象（栈与既有语义逐字不变）
+              if (failure.text === hostMessage) throw error;
+              const err: any = new Error(failure.text);
+              err.cause = {
+                // 本路径的失败语义恒为 error（aborted / timeout 已在上面原样上抛）
+                stopReason: "error",
+                hostError: hostMessage,
+                failureSource: failure.source,
+                skill: skill.name,
+                retries,
+                ...(failure.childSessionId === undefined ? {} : { childSessionId: failure.childSessionId }),
+                ...(failure.readFailed === undefined ? {} : { readFailed: failure.readFailed }),
+              };
+              throw err;
             }
           } finally {
             if (learner) {
@@ -2625,6 +2677,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           lastDiagnostic = outcomeDiag
             ?? (residualDetail === undefined ? undefined : "subagent error: " + residualDetail);
           const partialRaw = contentText(outcome?.output ?? []);
+          // 失败出口要用结算对象的原始 output / diagnostic / 残留 error（见下方 ⑧）：循环外仍可读
+          lastOutcome = outcome;
+          lastRunId = String(run?.id ?? "");
           // 保留既有 slice(0, 500) 行为（error.message 与 retryNote 用它，绝不加长）
           lastPartial = partialRaw.slice(0, 500);
           // P1-3：被丢弃的大段 partial 也走同一个预算函数（上限更小，且**不落盘**——
@@ -2651,17 +2706,33 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         }
 
         // ⑧ 重试耗尽（或不可重试）：抛错并回传结构化 cause（通用，不依赖任何环境枚举）
-        //    降级提示（skill 兜底 / preset 回退）也进错误文本：失败路径原先只把信息塞进
-        //    err.cause，调用方看到的是「跑了个不知名的代理」，同样属于静默降级。
-        //    formatDegradeNotes 无降级时返回空串 → message 逐字不变，判定逻辑不受影响。
+        //    **人话错误 = 子会话最后可见原文**（delegate-failure.ts 统一解析）：不再套
+        //    `delegate: subagent stopped with reason …; diagnostic: …; partial: …` generic 模板，
+        //    也不截断/不改写。结构化 metadata（stopReason / diagnostic / partial / skill / retries /
+        //    stall / degrade）全部保留在 err.cause 里供调试；失败语义仍由 throw 表达（不伪装成功）。
+        //    降级提示照旧进 cause.degrade：它描述「跑了哪个代理」，不替代失败原文。
         const degradeText = formatDegradeNotes(degradeNotes).replace(/\s+/g, " ");
-        const err: any = new Error(
-          'delegate: subagent stopped with reason "' + lastReason + '" after ' + retries + ' retry(ies)'
-          + (lastDiagnostic === undefined ? "" : "; diagnostic: " + lastDiagnostic)
-          + (stallState.last ? "; stalled: " + stallState.last.diagnostics : "")
-          + "; partial: " + lastPartial
-          + degradeText,
-        );
+        const failure = await resolveFailureRawText({
+          output: lastOutcome?.output,
+          diagnostic: lastOutcome?.diagnostic,
+          error: lastOutcome,
+          childSessionId: lastRunId,
+          reader: resolveSessionReader(ctx, exec?.agent),
+          signal: outerSignal,
+          sanitize: maskSecrets,
+        });
+        // 中止出口的原文修正（父轮 abort 的真实文本）：
+        //   ① 无可回传原文（source=fallback）——父轮 abort 时子代理本就不产出内容，
+        //      旧兜底「子会话异常结束」是错误归因（用户会去查子代理为什么崩）；
+        //   ② 本实现在 run.result 竞速输给 abort 时合成的诊断「raced abort（result 未结算）」——
+        //      那是内部术语，不是给用户的原因说明。
+        // 两种情况都按真实 stopReason 输出中止原文；内部诊断仍保留在 cause.diagnostic 供调试。
+        // 有真实原文（session / diagnostic(宿主) / error / output）时逐字上抛不变（归因保护）。
+        const racedAbortDiagnostic = lastDiagnostic !== undefined && lastDiagnostic.startsWith("raced abort");
+        const errText = lastReason === "aborted" && (failure.source === "fallback" || racedAbortDiagnostic)
+          ? failureAbortedText(failure.childSessionId)
+          : failure.text;
+        const err: any = new Error(errText);
         err.cause = {
           stopReason: lastReason,
           ...(lastDiagnostic === undefined ? {} : { diagnostic: lastDiagnostic }),
@@ -2672,6 +2743,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           retries,
           ...(stallState.last ? { stall: stallState.last } : {}),
           ...(degradeText.length > 0 ? { degrade: degradeText } : {}),
+          // 原文回传来源与子会话 id（调试用；不替代人话错误，也不改变失败状态）
+          failureSource: failure.source,
+          ...(failure.childSessionId === undefined ? {} : { childSessionId: failure.childSessionId }),
+          ...(failure.readFailed === undefined ? {} : { readFailed: failure.readFailed }),
         };
         throw err;
       };
@@ -2770,7 +2845,12 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                       return { status: "killed", detail: "delegate 已取消（job_kill / owner 释放）" };
                     }
                     // 失败没有正文结果：原因放 detail（job_output/job_list 的 statusLine 会渲染它）。
-                    return { status: "failed", detail: String(error) };
+                    // detail 必须是**子会话最后可见原文**（Error.message 由 ⑧ 的 helper 产出）；
+                    // 不能写 String(error) —— 那会带上 "Error: " 前缀，不再是原文。
+                    const detailText = error instanceof Error
+                      ? (error.message.length > 0 ? error.message : String(error))
+                      : String(error);
+                    return { status: "failed", detail: detailText };
                   } finally {
                     // job 结束/失败/被 kill 都走到这里：移除父轮 abort 监听器，防监听器泄漏
                     detachParentAbort();
@@ -2800,10 +2880,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           }
           if (jobId !== undefined) {
             ctx.logger?.info?.("[cohub background] delegate 已注册为后台 job：" + jobId + "（skill=" + skill.name + "）");
-            return "已在后台启动：" + skill.name + "（job: " + jobId + "）。"
-              + "取结果：job_output({ job_id: \"" + jobId + "\", wait: true })；"
-              + "或等自动唤醒（job 完成且你空闲时会自动开新一轮，最多连续 3 次）。"
-              + "等待期间可以继续派发别的任务或推进其他工作（后台任务不计入当前批次耗时）。";
+            return formatBackgroundSubmittedNotice(skill.name, jobId);
           }
           // 走到这里 = 没有 jobId（start 抛错 / 未返回 id）→ 回退前台，后台运行体不存在：
           // 父轮 abort 监听器必须在此摘除，否则会挂在父 signal 上直到会话释放（泄漏）。

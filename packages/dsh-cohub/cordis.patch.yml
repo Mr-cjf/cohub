@@ -7,6 +7,11 @@
       config:
         # councillors 非空时注册 council_session 工具（多模型共识），示例：
         #   - { name: expert1, provider: deepseek-official, model: deepseek-v4-flash }
+        # delegationContextBudget：250K 自动上下文预算 + 委派准入闸门（缺省即 250000，不写也可）。
+        #   { enabled: true, capTokens: 250000, autoCompact: true, maxModelRequests: 2 }
+        #   capTokens 是「父会话当前输入（含 cached / 投影）」上限：≥ cap 时 pre-step 自动压缩
+        #   （native 直调 compactIfNeeded；外部 ACP 追加一次正常模型输入），未实测降下来前
+        #   delegate / delegate_batch 一律拒绝 spawn（不在工具里强压 busy 父 agent）。
         councillors: []
         councilTimeoutMs: 180000
         # skills: delegate 委派路由，按 skill 名覆盖子代理的 provider/model/maxTokens/reasoningEffort。

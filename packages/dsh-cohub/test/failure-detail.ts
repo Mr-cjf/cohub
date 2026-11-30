@@ -125,7 +125,7 @@ async function delegateError(outcome: any): Promise<any> {
   check("cause.diagnostic 带来源前缀 subagent error: ",
     err?.cause?.diagnostic === "subagent error: " + RAW_ERROR);
   check("cause.stopReason 仍为纯 error（未被诊断污染）", err?.cause?.stopReason === "error");
-  check("message 保留 diagnostic: 标签", msg.includes("; diagnostic: subagent error: " + RAW_ERROR));
+  check("message 就是原文本身（不再套 generic 模板）", msg === RAW_ERROR);
 
   // 另一条真实来源：spawn / result 抛出的原始 err 必须原样上抛（不吞成「stopped with reason」）
   const tool = createDelegateTool(makeDelegateCtx(() => {
@@ -159,8 +159,14 @@ async function delegateError(outcome: any): Promise<any> {
   check("detail 以 `…` 收尾（确认被截断而非原样透传）", detail.endsWith("…"));
   check("detail 不含换行符", !detail.includes("\n") && !detail.includes("\r"));
   check("detail 不含连续空白（已单行化）", !/\s{2,}/.test(detail));
-  check("整条 message 也不含换行（不会把整页堆栈灌进上下文）",
-    !String(err?.message ?? "").includes("\n"));
+  // 新契约：错误出口回传**原文**（不单行化、不截断），结构化归一仍在 cause.diagnostic 里
+  check("message 保留原文全文（>500 字，不再截断）",
+    String(err?.message ?? "").length > 500);
+  check("message 保留原始换行（不折叠堆栈）",
+    String(err?.message ?? "").includes("\n"));
+  check("message 与原始错误逐字一致", String(err?.message ?? "") === longError);
+  check("整条 message 不含 generic 模板",
+    !String(err?.message ?? "").includes("stopped with reason"));
 }
 
 // ── 用例 4：delegate_batch —— per-task error 带出原文 ──
@@ -198,8 +204,7 @@ async function delegateError(outcome: any): Promise<any> {
   check("spawn 1 次", spawns === 1);
   check("任务状态为 failed（stopReason 归一，非 error 出口）", entry?.status === "failed");
   check("per-task error 字段含原始错误全文", String(entry?.error ?? "").includes(RAW_ERROR));
-  check("per-task error 带来源前缀 subagent error: ",
-    String(entry?.error ?? "").includes("subagent error: " + RAW_ERROR));
+  check("per-task error 就是原文（不再拼来源前缀）", entry?.error === RAW_ERROR);
   check("per-task diagnostic 字段同口径", entry?.diagnostic === "subagent error: " + RAW_ERROR);
   check("per-task stopReason 未被污染", entry?.stopReason === "error");
   check("返回文本的失败段也回显原文", text.includes(RAW_ERROR) || text.includes("t-fail"));
@@ -213,7 +218,9 @@ async function delegateError(outcome: any): Promise<any> {
   check("仍抛错", !!err);
   check("message 不含 diagnostic 字样", !msg.includes("diagnostic"));
   check("cause 不含 diagnostic 字段", err?.cause?.diagnostic === undefined);
-  check("message 仍保留原有 stopReason 文案", msg.includes('stopped with reason "error"'));
+  check("无原文时回传兜底说明（含子会话 ID）",
+    msg.includes("子会话异常结束，未取得最后内容") && msg.includes("fd-run"));
+  check("兜底说明也不套 generic 模板", !msg.includes("stopped with reason"));
 
   // 有 diagnostic 时优先用宿主原文，不被 error 载荷顶替
   const DIAG = "host produced diagnostic";

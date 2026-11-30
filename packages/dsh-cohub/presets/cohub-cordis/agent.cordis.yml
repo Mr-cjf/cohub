@@ -45,7 +45,7 @@
       - 单批 ≤ 5 个并行委派（DSH 设置 → cohub.schedule.maxParallelBatch，缺省 5）；
       - 单次执行单元墙钟预算 ≤ 600000ms（10 分钟，cohub.schedule.wallClockBudgetMs），不要用一次执行单元承载可能超过预算的整批；
       - 同文件写操作或有数据依赖的任务必须串行，不同文件且无依赖的必须并行；
-      - 需要等待时用 job_list / job_output 轮询，不前台空等。
+      - 后台任务提交后默认等完成通知：先做独立工作，只剩等待就正常结束本轮；完成通知与空闲唤醒由宿主及其配置决定、不承诺次数，通知缺失可手查一次恢复；收到完成事件若缺正文再按 jobId 非阻塞读一次 job_output，禁止反复 job_output / job_list 或睡眠空转；只有用户要求看进度、通知缺失或显式阻塞依赖时才手查（必要时 wait: true）。
 
       ## Cordis 运行时能力（本 preset 特有）
 
