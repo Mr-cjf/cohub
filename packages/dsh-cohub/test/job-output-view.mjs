@@ -135,15 +135,16 @@ test('危险内容交给公共安全组件、禁HTML；原文只用React文本�
     assert.ok(!text.includes('<'), '代码外不能留下会被 omitHtml 吞掉的 HTML');
     assert.ok(text.includes('&lt;'), '标签应作为可见文本显示');
   }
-  assert.ok(tree.some(x => x?.type === 'input' && x.props.type === 'checkbox'));
-  assert.ok(api.JOB_OUTPUT_CSS.includes(':checked~.job-original'));
+  assert.ok(!tree.some(x => x?.type === 'input' && x.props.type === 'checkbox'));
+  assert.ok(!api.JOB_OUTPUT_CSS.includes(':checked'));
+  assert.ok(tree.some(x => x?.type === 'details' && x.children[0].children[0] === '完整原文'));
   assert.ok(api.JOB_OUTPUT_CSS.includes('overflow-x:auto'));
 });
 
 test('宿主状态尾行与正文分离，统计信息与原文完整保留', () => {
   const raw = '# 结果\n正文\n[status: running, 3 chunks]';
   const model = api.jobResultModel(result(raw));
-  assert.equal(model.status, 'running'); assert.equal(model.trailer, '[status: running, 3 chunks]');
+  assert.equal(model.status, '运行中'); assert.equal(model.trailer, '[status: running, 3 chunks]');
   assert.equal(model.markdown, '# 结果\n正文'); assert.equal(model.raw, raw);
   assert.equal(api.jobResultModel(result('失败\n[status: failed]')).error, true);
 });
@@ -151,6 +152,80 @@ test('宿主状态尾行与正文分离，统计信息与原文完整保留', ()
 test('SDK缺失明确降级为完整原文', () => {
   const missing = load(null); const tree = flatten(missing.JobOutputView(result('# raw')));
   assert.ok(tree.includes('# raw')); assert.ok(tree.includes('安全 Markdown 组件不可用，已显示完整原文。'));
+});
+
+test('分区按原文偏移无损保留 CRLF、空格及风险；摘要在顶部且默认全展开', () => {
+  const body = '前言\r\n<changes>  - 修改 A  </changes>\r\n<summary>  完成实现  </summary>\r\n<verification>测试 exit 0</verification>\r\n<risk>尚未预览</risk>\r\n';
+  const raw = body + '\n[status: completed]';
+  const model = api.jobResultModel(result(raw));
+  assert.equal(model.sections.map(x => x.raw).join(''), body);
+  assert.equal(model.sections.find(x => x.name === 'changes').text, '  - 修改 A  ');
+  assert.equal(model.status, '已完成');
+  assert.ok(!model.status.includes('验证通过'));
+  const root = api.JobOutputView(result(raw));
+  const grid = root.children.find(x => x?.props?.className === 'job-grid');
+  assert.equal(grid.children[0].props.className, 'job-part job-part-summary');
+  assert.ok(flatten(grid).some(x => x?.props?.text?.includes('尚未预览')));
+  assert.ok(!flatten(grid).some(x => x?.type === 'details'), '所有分区和未归类正文默认可见');
+  for (const title of ['完整正文', '完整原文']) {
+    const details = root.children.find(x => x?.type === 'details' && x.children[0].children[0] === title);
+    assert.ok(details, title + '必须可通过原生 summary 到达');
+    assert.equal(details.props.open, undefined);
+    if (title === '完整原文') assert.equal(details.children[1].children[0], raw);
+  }
+});
+
+test('普通或歧义契约整篇回退，不能从部分合法标签摘取结论', () => {
+  for (const raw of [
+    '# 普通 Markdown\n全部可见',
+    '<summary>一</summary>\n<summary>二</summary>',
+    '<summary>一</summary>\n<changes>未闭合',
+    '<summary>一<changes>二</changes></summary>',
+    '<summary>一</summary>\n<changes attr="x">二</changes>',
+    '<summary>一</summary>\n前缀 <changes>二</changes>',
+    '<summary>一</summary>\n<changes>\n内容与闭标签</changes>',
+  ]) {
+    assert.equal(api.jobResultModel(result(raw)).sections, null, raw);
+    const tree = api.JobOutputView(result(raw));
+    assert.ok(!tree.children.some(x => x?.props?.className === 'job-grid'));
+    assert.ok(flatten(tree).includes(raw), '原文逐字符可达');
+  }
+});
+
+test('分区不误识别围栏、多行行内代码与不等长反引号中的标签', () => {
+  for (const code of [
+    '```xml\n<summary>示例</summary>\n```',
+    '~~~~xml\n<summary>示例</summary>\n~~~~',
+    '``<summary>包含 ` 的示例</summary>``',
+    '`多行\n<summary>示例</summary>\n代码`',
+  ]) {
+    assert.equal(api.jobResultModel(result(code)).sections, null);
+    assert.equal(api.jobResultMarkdown(code), code);
+    const raw = '<summary>实际摘要</summary>\n<changes>\n' + code + '\n</changes>';
+    const model = api.jobResultModel(result(raw));
+    assert.ok(model.sections);
+    assert.equal(model.sections.map(x => x.raw).join(''), raw);
+    assert.ok(model.sections.find(x => x.name === 'changes').text.includes(code));
+  }
+});
+
+test('错误常显于折叠区外，完整raw保留空白和status；每个Markdown都走安全组件', () => {
+  const raw = '<summary>安全正文</summary>\n<risk>检查风险</risk>\n[status: completed]';
+  const root = api.JobOutputView(result(raw, { error: '实际错误' }));
+  assert.equal(root.props['data-error'], 'true');
+  assert.ok(root.children.some(x => x?.props?.role === 'alert' && x.children[0] === '实际错误'));
+  assert.equal(api.jobResultModel(result(raw, { error: '实际错误' })).status, '错误');
+  for (const md of flatten(root).filter(x => x?.type?.name === 'MarkdownText')) assert.equal(md.props.omitHtml, true);
+  const empty = api.JobOutputView(result(' \r\n\t'));
+  const details = empty.children.find(x => x?.type === 'details' && x.children[0].children[0] === '完整原文');
+  assert.equal(details.children[1].children[0], ' \r\n\t');
+  for (const [status, label] of [['stopping', '停止中'], ['failed', '失败'], ['cancelled', '已取消'], ['killed', '已终止'], ['succeeded', '已成功返回']]) {
+    assert.equal(api.jobResultModel(result('正文\n[status: ' + status + ']')).status, label);
+  }
+  assert.ok(api.JOB_OUTPUT_CSS.includes('@container(min-width:600px)'));
+  assert.ok(api.JOB_OUTPUT_CSS.includes('grid-template-columns:minmax(0,1fr)'));
+  assert.ok(api.JOB_OUTPUT_CSS.includes('summary:focus-visible'));
+  assert.ok(!api.JOB_OUTPUT_CSS.includes('display:none'));
 });
 
 test('使用不同于默认0的低优先级；inject返回disposer并清理样式', () => {

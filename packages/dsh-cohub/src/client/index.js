@@ -15,63 +15,96 @@ window.__ModuleLoader__.load({
     var JobMarkdownText = null;
     try { JobMarkdownText = require("@deepseek-ai/dsh-client-ui-primitives").MarkdownText || null; } catch (_) { /* 旧宿主显示原文 */ }
     var JOB_OUTPUT_PRIORITY = -10; // 本机 slots: priority ?? 0；同 key 最低值胜，同值报错。
-    var JOB_OUTPUT_CSS = '.cohub-job-result{min-width:0;max-width:100%;border:1px solid var(--dsw-alias-border-l2,#8884);border-radius:10px;padding:12px;font:inherit}.cohub-job-result header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}.cohub-job-result pre{max-width:100%;overflow-x:auto;white-space:pre;overflow-wrap:normal}.cohub-job-result .job-original{white-space:pre-wrap;overflow-wrap:anywhere}.cohub-job-result .job-markdown{min-width:0;overflow-wrap:anywhere}.cohub-job-result .job-markdown>*{min-width:0;max-width:100%}.cohub-job-result .job-markdown pre code{white-space:pre;overflow-wrap:normal}.cohub-job-result .job-raw-toggle{margin-right:6px}.cohub-job-result .job-original{display:none}.cohub-job-result .job-raw-toggle:checked~.job-original{display:block}.cohub-job-result .job-raw-toggle:checked~.job-markdown{display:none}.cohub-job-result .job-status{font-size:.85em;opacity:.75}.cohub-job-result[data-error=true]{border-color:var(--dsw-alias-state-error,#c44)}';
+    var JOB_OUTPUT_CSS = `
+.cohub-job-result{min-width:0;max-width:100%;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2,#8884);border-radius:12px;padding:14px;font:inherit;container-type:inline-size}
+.cohub-job-result .job-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+.cohub-job-result .job-header>strong{margin-right:auto}
+.cohub-job-result .job-status{font-size:.85em;opacity:.75;overflow-wrap:anywhere}
+.cohub-job-result .job-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.cohub-job-result .job-part{min-width:0;border:1px solid var(--dsw-alias-border-l2,#8883);border-radius:8px;padding:12px}
+.cohub-job-result .job-part h3{font-size:.9em;line-height:1.4;margin:0 0 10px;font-weight:650}
+.cohub-job-result .job-part-summary{grid-column:1/-1;border-inline-start:3px solid var(--dsw-alias-text-primary,#888);background:var(--dsw-alias-background-l2,#88808)}
+.cohub-job-result .job-part-other{grid-column:1/-1}
+.cohub-job-result .job-markdown{min-width:0;overflow-wrap:anywhere;line-height:1.65}
+.cohub-job-result .job-markdown>*{min-width:0;max-width:100%;box-sizing:border-box}
+.cohub-job-result .job-markdown>:first-child{margin-top:0}
+.cohub-job-result .job-markdown>:last-child{margin-bottom:0}
+.cohub-job-result pre{max-width:100%;box-sizing:border-box;overflow-x:auto;white-space:pre;overflow-wrap:normal}
+.cohub-job-result .job-original{white-space:pre-wrap;overflow-wrap:anywhere}
+.cohub-job-result .job-markdown pre code{white-space:pre;overflow-wrap:normal}
+.cohub-job-result .job-markdown table{display:block;max-width:100%;overflow-x:auto;white-space:nowrap}
+.cohub-job-result .job-disclosure{min-width:0;margin-top:12px;border-top:1px solid var(--dsw-alias-border-l2,#8883);padding-top:10px}
+.cohub-job-result .job-disclosure>summary{cursor:pointer;font-size:.9em;padding:3px 0;overflow-wrap:anywhere}
+.cohub-job-result .job-disclosure>summary:focus-visible{outline:2px solid currentColor;outline-offset:3px;border-radius:2px}
+.cohub-job-result .job-error{border-inline-start:3px solid var(--dsw-alias-state-error,#c44);padding:10px;margin:0 0 12px}
+.cohub-job-result[data-error=true]{border-color:var(--dsw-alias-state-error,#c44)}
+@container(min-width:600px){.cohub-job-result .job-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+`;
 
     var JOB_TITLES = { summary: '摘要', changes: '变更', verification: '验证' };
-    /** 整行只有一对同行契约：`<summary>结论</summary>` → 标题 + 正文。 */
-    var JOB_INLINE_PAIR = /^ {0,3}<(summary|changes|verification)>([\s\S]*)<\/\1>[ \t]*$/;
-    // omitHtml 会吞掉 HTML 块及其正文；代码外的 < 一律作为可见文本送入安全渲染器。
-    // 反引号必须同长度配对，双反引号代码中的单反引号也原样保留。
-    function jobEscapeContractTags(line) {
-      var runs = /`+/g, match, start = 0, output = '';
-      while ((match = runs.exec(line))) {
+    // 用等长遮罩排除围栏和配对行内代码，切分始终使用原字符串的偏移。
+    function jobCodeMask(text) {
+      var fence = null;
+      var masked = text.replace(/[^\n]*(?:\n|$)/g, function (line) {
+        var f = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/.exec(line), protectedLine = !!fence;
+        if (fence) {
+          if (f && f[1][0] === fence.marker && f[1].length >= fence.size && /^\s*$/.test(f[2])) fence = null;
+        } else if (f && (f[1][0] !== '`' || f[2].indexOf('`') < 0)) {
+          fence = { marker: f[1][0], size: f[1].length }; protectedLine = true;
+        }
+        return protectedLine ? line.replace(/[^\r\n]/g, ' ') : line;
+      });
+      var runs = /`+/g, match, cursor = 0, output = '';
+      while ((match = runs.exec(masked))) {
+        var slashes = /\\*$/.exec(masked.slice(0, match.index))[0].length;
+        if (slashes % 2) continue;
         var close, end = null, search = /`+/g;
         search.lastIndex = runs.lastIndex;
-        while ((close = search.exec(line))) {
+        while ((close = search.exec(masked))) {
           if (close[0].length === match[0].length) { end = search.lastIndex; break; }
         }
         if (end === null) continue;
-        output += line.slice(start, match.index).replace(/</g, '&lt;') + line.slice(match.index, end);
-        start = end;
-        runs.lastIndex = end;
+        output += masked.slice(cursor, match.index) + masked.slice(match.index, end).replace(/[^\r\n]/g, ' ');
+        cursor = end; runs.lastIndex = end;
       }
-      return output + line.slice(start).replace(/</g, '&lt;');
+      return output + masked.slice(cursor);
     }
-    // 转换围栏外契约标签：独占行完整配对的转标题，同行配对转标题+正文，
-    // 未配对 / 嵌套 / 混杂的只转义标签本身 —— 三种情况下正文都必须可见，也不执行 raw HTML。
-    function jobResultMarkdown(text) {
-      var lines = text.split(/\r?\n/), fence = null, open = null, pairs = [], invalid = false, fenced = [], consumed = [];
-      lines.forEach(function (line, i) {
-        var f = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
-        if (f) {
-          var marker = f[2][0];
-          fenced[i] = true;
-          if (fence) { if (marker === fence.marker && f[2].length >= fence.size && /^\s*$/.test(f[3])) fence = null; }
-          else if (marker !== '`' || f[3].indexOf('`') < 0) fence = { marker: marker, size: f[2].length };
-          return;
+    function jobEscapeContractTags(text) {
+      var mask = jobCodeMask(text);
+      return text.replace(/</g, function (char, offset) { return mask[offset] === '<' ? '&lt;' : char; });
+    }
+    function jobResultSections(text) {
+      var mask = jobCodeMask(text), tags = /<(\/)?(summary|changes|verification)>/g;
+      var candidates = mask.match(/<\/?(?:summary|changes|verification)\b[^>\r\n]*(?:>|$)/g) || [];
+      if (candidates.some(function (tag) { return !/^<\/?(?:summary|changes|verification)>$/.test(tag); })) return null;
+      var token, open = null, seen = {}, sections = [], cursor = 0;
+      while ((token = tags.exec(mask))) {
+        var start = token.index, end = tags.lastIndex;
+        if (!token[1]) {
+          if (open || seen[token[2]]) return null;
+          // 开标签必须独占行，或与闭标签同行且该行没有别的正文。
+          if (!/^ {0,3}$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start))) return null;
+          open = { name: token[2], start: start, content: end };
+        } else {
+          if (!open || open.name !== token[2]) return null;
+          var lineEnd = text.indexOf('\n', end);
+          if (!/^[ \t\r]*$/.test(text.slice(end, lineEnd < 0 ? text.length : lineEnd))) return null;
+          var openingTail = text.slice(open.content, text.indexOf('\n', open.content) < 0 ? text.length : text.indexOf('\n', open.content));
+          if (text.slice(open.content, start).indexOf('\n') >= 0 && (!/^[ \t\r]*$/.test(openingTail) || !/^ {0,3}$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start)))) return null;
+          if (open.start > cursor) sections.push({ name: 'other', text: text.slice(cursor, open.start), raw: text.slice(cursor, open.start) });
+          sections.push({ name: open.name, text: text.slice(open.content, start), raw: text.slice(open.start, end) });
+          seen[open.name] = true; cursor = end; open = null;
         }
-        if (fence) { fenced[i] = true; return; }
-        var tag = /^ {0,3}<(\/)?(summary|changes|verification)>[ \t]*$/.exec(line);
-        if (!tag) return;
-        if (!tag[1]) { if (open) invalid = true; else open = { name: tag[2], index: i }; }
-        else if (!open || open.name !== tag[2]) invalid = true;
-        else { pairs.push({ name: open.name, start: open.index, end: i }); open = null; }
-      });
-      // 独占行配对完整才升级为标题；否则（错配 / 嵌套 / 未关闭）退回标签转义，内容照旧可见。
-      if (!invalid && !open && pairs.length > 0) {
-        pairs.forEach(function (p) {
-          lines[p.start] = '\n## ' + JOB_TITLES[p.name] + '\n';
-          lines[p.end] = '';
-          consumed[p.start] = true;
-          consumed[p.end] = true;
-        });
       }
-      return lines.map(function (line, i) {
-        if (fenced[i]) return line;
-        var m = consumed[i] || invalid || open ? null : JOB_INLINE_PAIR.exec(line);
-        if (m) return '\n## ' + JOB_TITLES[m[1]] + '\n\n' + jobEscapeContractTags(m[2]);
-        return jobEscapeContractTags(line);
-      }).join('\n');
+      if (open || !sections.length) return null;
+      if (cursor < text.length) sections.push({ name: 'other', text: text.slice(cursor), raw: text.slice(cursor) });
+      return sections;
+    }
+    function jobResultMarkdown(text) {
+      var sections = jobResultSections(text);
+      return sections ? sections.map(function (part) {
+        return (JOB_TITLES[part.name] ? '\n## ' + JOB_TITLES[part.name] + '\n\n' : '') + jobEscapeContractTags(part.text);
+      }).join('') : jobEscapeContractTags(text);
     }
 
     // 非文本不送 Markdown。保底读取内容的叶子值，不 stringify 宿主实时对象。
@@ -96,30 +129,42 @@ window.__ModuleLoader__.load({
       // 宿主 statusLine() 在正文末尾追加这一独占行；原文仍完整保留。
       var trailer = textual ? /\n(\[status: (running|stopping|completed|succeeded|failed|cancelled|killed|error)(?:, [^\r\n]*)?\])$/.exec(raw) : null;
       var body = trailer ? raw.slice(0, trailer.index) : raw;
-      if (trailer && !block.isError) status = trailer[2];
-      return { raw: raw, textual: textual, args: args, status: status, trailer: trailer ? trailer[1] : '', error: !!block.isError || !!(trailer && /^(failed|error)$/.test(trailer[2])),
-        errorText: block.error === undefined ? '' : jobResultLeaves(block.error),
+      var errorText = block.error === undefined ? '' : jobResultLeaves(block.error);
+      var statuses = { running: '运行中', stopping: '停止中', completed: '已完成', succeeded: '已成功返回', failed: '失败', cancelled: '已取消', killed: '已终止', error: '错误' };
+      if (trailer && !block.isError) status = statuses[trailer[2]];
+      if (errorText) status = '错误';
+      return { raw: raw, body: body, textual: textual, args: args, status: status, trailer: trailer ? trailer[1] : '', error: !!block.isError || !!errorText || !!(trailer && /^(failed|error)$/.test(trailer[2])),
+        errorText: errorText, sections: textual ? jobResultSections(body) : null,
         markdown: textual ? jobResultMarkdown(body) : '', phase: props.phase };
     }
     function JobOutputView(props) {
       var model = jobResultModel(props), h = React.createElement;
       var labels = { code: { copyLabel: '复制', copiedLabel: '已复制', toolbarLabels: { codeLabel: '代码', wrapLabel: '换行', unwrapLabel: '取消换行' } }, footnotes: '脚注' };
-      var toggleId = 'cohub-job-raw-' + props.callId;
-      // 空 / 纯空白正文不启用 Markdown：否则「（空结果）」会落在被 CSS 隐藏的 raw 区里，默认看不见。
       var canMarkdown = model.textual && !!JobMarkdownText && model.markdown.trim() !== '';
       var emptyText = props.phase === 'result' ? '（空结果）' : '等待任务结果…';
-      // 空白正文也按空结果展示，避免原文区看起来什么都没有。
-      var rawText = model.raw.trim() !== '' ? model.raw : emptyText;
+      function markdown(text) {
+        return h('div', { className: 'job-markdown' }, h(JobMarkdownText, { text: text, streaming: false, omitHtml: true, labels: labels }));
+      }
+      function disclosure(title, child) {
+        return h('details', { className: 'job-disclosure' }, h('summary', null, title), child);
+      }
+      var parts = model.sections ? model.sections.filter(function (part) { return part.name !== 'other' || part.text.trim(); }) : null;
+      // 摘要跨顶部；其余区块保留源顺序，未归类正文（包括风险）默认可见。
+      if (parts) parts = parts.filter(function (part) { return part.name === 'summary'; }).concat(parts.filter(function (part) { return part.name !== 'summary'; }));
       return h('section', { className: 'cohub-job-result', 'data-error': String(model.error), 'aria-label': '任务结果' },
-        h('header', null, h('strong', null, '任务结果'), h('span', { className: 'job-status', role: 'status' }, model.status + ' · ' + model.raw.length + ' 字符'),
+        h('header', { className: 'job-header' }, h('strong', null, '任务结果'), h('span', { className: 'job-status', role: 'status' }, model.status + ' · ' + model.raw.length + ' 字符'),
           props.inspect ? h('button', { type: 'button', onClick: props.inspect }, '检查调用') : null),
-        model.args ? h('details', null, h('summary', null, '调用参数'), h('pre', { className: 'job-original', style: { display: 'block' } }, model.args)) : null,
-        model.errorText ? h('pre', { role: 'alert', className: 'job-original', style: { display: 'block' } }, model.errorText) : null,
+        model.errorText ? h('pre', { role: 'alert', className: 'job-original job-error' }, model.errorText) : null,
         model.trailer ? h('p', { className: 'job-status' }, model.trailer) : null,
-        canMarkdown ? h('input', { id: toggleId, type: 'checkbox', className: 'job-raw-toggle', 'aria-label': '显示完整原文', title: '切换 Markdown / 原文' }) : null,
-        canMarkdown ? h('label', { htmlFor: toggleId }, '显示原文') : h('p', { className: 'job-status' }, !JobMarkdownText && model.textual ? '安全 Markdown 组件不可用，已显示完整原文。' : model.textual ? '暂无正文，已显示完整原文。' : '原始结果'),
-        canMarkdown ? h('div', { className: 'job-markdown' }, h(JobMarkdownText, { text: model.markdown, streaming: false, omitHtml: true, labels: labels })) : null,
-        h('pre', { className: 'job-original', style: canMarkdown ? undefined : { display: 'block' } }, rawText));
+        canMarkdown ? (parts ? h('div', { className: 'job-grid' }, ...parts.map(function (part, index) {
+          return h('section', { key: index, className: 'job-part job-part-' + part.name, 'aria-label': JOB_TITLES[part.name] || '其他正文' },
+            h('h3', null, JOB_TITLES[part.name] || '其他正文'), markdown(jobEscapeContractTags(part.text)));
+        })) : markdown(model.markdown)) : h('div', null,
+          h('p', { className: 'job-status' }, !JobMarkdownText && model.textual ? '安全 Markdown 组件不可用，已显示完整原文。' : model.textual ? '暂无正文，已显示完整原文。' : '原始结果'),
+          h('pre', { className: 'job-original', style: { display: 'block' } }, model.raw.trim() ? model.raw : emptyText)),
+        disclosure('完整正文', canMarkdown ? markdown(model.markdown) : h('pre', { className: 'job-original' }, model.body)),
+        disclosure('完整原文', h('pre', { className: 'job-original' }, model.raw)),
+        model.args ? disclosure('调用参数', h('pre', { className: 'job-original' }, model.args)) : null);
     }
     function registerJobOutputView(ctx) {
       ctx.effect(function () {
