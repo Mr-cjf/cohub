@@ -20,6 +20,21 @@ function check(name: string, cond: boolean) {
 
 const presetsDir = join(import.meta.dirname, "..", "presets");
 
+/**
+ * 「纯调度型」preset：只负责分析需求 / 拆分 / 派发 / 审核，**按设计不挂任何执行类工具行**。
+ *
+ * 判据（任一成立即是）：
+ *   ① 内置主调度者 `co-orchestrator`；
+ *   ② `cohub-team-<id>` 团队预设 —— 它们的队长若为 lead 型，team-presets.ts 的
+ *      `buildTeamPresetPlugins` 会跳过 EXEC_TOOL_LINES（不挂 tool-fs / tool-fs-search /
+ *      tool-bash / tool-pwsh / tool-terminal）；但这些是**运行时注册**的预设（不在 presets/
+ *      目录），本测试的循环遍历不到它们，保留在集合里只为语义完整。
+ *
+ * 之所以要显式列白名单、而不是「没挂 shell 就算纯调度」：那会把漏挂插件的坏 preset 也当成
+ * 纯调度放过，正好丢掉这条断言的兜底价值。
+ */
+const SCHEDULER_PRESETS = new Set<string>(["co-orchestrator"]);
+
 /** 按 `- id:` 行把组合文本切成顶层条目块 */
 function rowsOf(text: string): { id: string; block: string }[] {
   const lines = text.split(/\r?\n/);
@@ -89,19 +104,52 @@ for (const name of presetNames) {
   }
 
   // ② 关键工具行必须在（缺行会让 preset 功能静默缺失）
-  for (const id of ["tool-fs", "tool-skill", "tool-todo"]) {
-    check(`含 ${id} 行`, byId.has(id));
+  //
+  // **纯调度主代理是例外**（co-orchestrator 与 cohub-team-*）：它按设计**不挂** tool-fs /
+  // tool-fs-search / shell / terminal —— 见 presets/co-orchestrator/agent.cordis.yml 顶部
+  // 「工具面 = 本文件 plugins 里挂了哪些行，这就是真隔离」与 team-presets.ts 的 EXEC_TOOL_LINES
+  // 分流（leadOnly 时不挂执行行）。对它们改做**反向断言**（见下方 ②b），否则这条断言会把
+  // 正确的纯调度设计判成缺陷。
+  const isSchedulerPreset = SCHEDULER_PRESETS.has(name);
+  if (!isSchedulerPreset) {
+    for (const id of ["tool-fs", "tool-skill", "tool-todo"]) {
+      check(`含 ${id} 行`, byId.has(id));
+    }
+  } else {
+    check("纯调度主代理不挂 tool-fs（拿不到 read/write/edit）", !byId.has("tool-fs"));
+  }
+  // ②b 纯调度主代理的**反向**硬断言：执行类插件行一个都不许挂。
+  //    persona 只能软约束，真正的边界是「不挂插件行」——工具表里就没有 read / write / shell。
+  if (isSchedulerPreset) {
+    for (const id of ["tool-fs", "tool-fs-search", "tool-bash", "tool-pwsh", "tool-terminal", "tool-cordis"]) {
+      check(`纯调度主代理不挂 ${id}`, !byId.has(id));
+    }
+    // T3 包B：原生创建入口（subagent / subagent_fork）也不许注册。宿主工具省略
+    // agent_preset 时继承父组合，纯调度父没有执行工具 → 空壳子代理；派活走 delegate。
+    // 只关这两个精确入口，不用通配（宿主若给创建入口改别名，另开一包同步）。
+    for (const id of ["tool-subagent", "tool-subagent-fork"]) {
+      check(`纯调度主代理不注册原生创建入口 ${id}`, !byId.has(id));
+    }
+    // 调度面必须齐：少了这些，主代理连「拆分 + 派发 + 记账」都做不了
+    for (const id of ["tool-skill", "tool-todo", "tool-jobs", "delegation-subagents"]) {
+      check(`纯调度主代理仍挂 ${id}`, byId.has(id));
+    }
   }
   // ③ shell 工具行（平台门控）：实施类 preset 必须有；只读子代理 preset 按设计
   //    **不得**挂 shell（cohub-subagent-readonly 的真只读保证靠「不注册 write/edit +
-  //    不挂 shell」，见 delegate.ts 的 resolveSkillAgentPreset）。
+  //    不挂 shell」，见 delegate.ts 的 resolveSkillAgentPreset）；**纯调度主代理同样不得挂**
+  //    （它连 read 都不该有，更没有跑命令的理由）。
   // 用 includes 而非 endsWith：档位后缀可能是 -readonly / -readonly-net /
   // -write / -write-shell（见 presets/ 下的子代理档位），按「名字里含 readonly」
   // 判定只读族，避免 -readonly-net 被误判成实施类而要求挂 shell。
   const isReadonlyFamily = name.includes("-readonly");
-  const wantsShell = !isReadonlyFamily;
+  const wantsShell = !isReadonlyFamily && !isSchedulerPreset;
   check(
-    wantsShell ? "含 shell 工具行（tool-bash 或 tool-pwsh）" : "只读 preset 不挂 shell 工具行（真只读）",
+    wantsShell
+      ? "含 shell 工具行（tool-bash 或 tool-pwsh）"
+      : isSchedulerPreset
+        ? "纯调度主代理不挂 shell 工具行"
+        : "只读 preset 不挂 shell 工具行（真只读）",
     wantsShell
       ? byId.has("tool-bash") || byId.has("tool-pwsh")
       : !(byId.has("tool-bash") || byId.has("tool-pwsh")),

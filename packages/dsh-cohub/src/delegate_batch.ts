@@ -31,6 +31,11 @@ import {
   buildOutputContractBlock,
   CONTRACT_REWRITE_MAX_CHARS,
   resolveAgentPresetId,
+  // T3：纯调度父 / 只读父 / 无身份父禁止隐式继承父组合（判定与文案与单发共用同一实现）
+  describePresetInheritanceBlocked,
+  // T3：只读子任务（ro / ro-net）禁止隐式继承——即使父组合可证明是执行型
+  describeReadOnlyTaskBlocked,
+  PresetUnavailableError,
   // 后台批量：jobs 服务/owner 解析复用 delegate 单发后台的同一套探测式解析
   // （owner.ctx 优先、绝不直读 ctx.jobs、0.2.x owner=session id 字符串）。
   resolveJobsService,
@@ -47,14 +52,20 @@ import { applyResultBudget, approxTokens, resolveResultBudget, resolveSkillResul
 import { validateContractText, formatContractViolation } from "./output-contract.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
+  allowsPresetInheritance,
+  classifyParentComposition,
   describeRoleNotAllowed,
+  isReadOnlyTier,
+  isReadOnlyTierPresetId,
   isRoleAllowed,
   listAllowedRoles,
   resolveActiveTeam,
   resolveSkillSnapshot,
   resolveTeamFilter,
+  type ParentComposition,
   type SkillSnapshot,
   type TeamFilterConfig,
+  type Tier,
 } from "./roles.ts";
 import { contentText } from "./text-utils.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
@@ -372,11 +383,15 @@ export function createDelegateBatchTool(
     const toolFilterEnabled = (settingsNow.toolFilter ?? config.toolFilter)?.enabled ?? true;
     // 子代理独立精简 preset：默认开启（settings 优先，config 兜底）
     const presetEnabled = (settingsNow.delegateSubagentPreset ?? config.delegateSubagentPreset)?.enabled ?? true;
+    // T3：自定义角色表 / 角色覆盖同样 settings 优先、config 兜底（与 delegate 单发路径
+    // resolveRuntimeConfig 的 2387-2388 逐字同源）；二者必须与 lead-guard 的判定快照同源。
+    const customRoles = settingsNow.customRoles ?? config.customRoles;
+    const roleOverrides = settingsNow.roleOverrides ?? config.roleOverrides;
     // 团队过滤（Config.teams / activeTeam）：settings 优先，config 兜底；activeTeam 为空 → 不限制
     const teamFilter: TeamFilterConfig = {
       teams: settingsNow.teams ?? config.teams,
       activeTeam: settingsNow.activeTeam ?? config.activeTeam,
-      customRoles: config.customRoles,
+      customRoles,
       disabledSkills: config.disabledSkills,
     };
     return {
@@ -386,6 +401,8 @@ export function createDelegateBatchTool(
       toolFilterEnabled,
       presetEnabled,
       teamFilter,
+      customRoles,
+      roleOverrides,
     };
   }
 
@@ -448,6 +465,10 @@ export function createDelegateBatchTool(
     taskNotes: DegradeNote[];
     toolFilter: any;
     agentPreset: any;
+    /** T3：父组合判定（见 roles.ts classifyParentComposition），决定 preset 被拒时能否继承重试 */
+    parentComposition: ParentComposition;
+    /** T3：本次子任务的真实档位（ro / ro-net = 只读任务，任何父组合都不得隐式继承） */
+    taskTier: Tier | null;
     wallClockBudgetMs: number;
     budget: ReturnType<typeof resolveResultBudget>;
     /** 派发用的父 Agent 实例（exec.agent，owner 契约用 session id，这里只用于 spawn） */
@@ -538,6 +559,10 @@ export function createDelegateBatchTool(
         ...(input.toolFilter !== undefined ? { toolFilter: input.toolFilter } : {}),
         ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
         ...(agentOptions ? { agentOptions } : {}),
+        // T3：父组合判定随 spec 下发（batch 后台路径与单发共用同一分流）
+        parentComposition: input.parentComposition,
+        // T3：只读任务（ro / ro-net）任何父组合下都不得隐式继承
+        taskTier: input.taskTier,
         signal: ac.signal,
         degradeNotes: input.taskNotes,
       });
@@ -735,11 +760,13 @@ export function createDelegateBatchTool(
     budget: ReturnType<typeof resolveResultBudget>;
     toolFilterEnabled: boolean;
     presetEnabled: boolean;
+    /** T3：父组合判定（整批一次，见 delegate_batch 执行体的 classifyParentComposition） */
+    parentComposition: ParentComposition;
   }): Promise<string> {
     const {
       tasks, normalized, batchEvents, parent, exec, batchStartedAt, contractText,
       skillSnapshot, teamFilter, presetId, teamScope, wallClockBudgetMs,
-      budget, toolFilterEnabled, presetEnabled,
+      budget, toolFilterEnabled, presetEnabled, parentComposition,
     } = input;
 
     const results: DelegateBatchResult[] = [];
@@ -769,10 +796,12 @@ export function createDelegateBatchTool(
           buildPrompt: (rewriteNote?: string) => string;
           toolFilter: any;
           agentPreset: any;
+          /** T3：本项真实档位（ro / ro-net = 只读任务，任何父组合都不得隐式继承） */
+          taskTier: Tier | null;
         };
       }
       | { ok: false; error: string } {
-      const { task, requestedSkill, skillFallback } = seed;
+      const { task, taskId, requestedSkill, skillFallback } = seed;
       try {
         const { skill, role: skillRole, route, note: skillNote } =
           resolveSkillAndRoute(requestedSkill, getRoutes, ctx, ctx.logger, skillSnapshot);
@@ -805,11 +834,27 @@ export function createDelegateBatchTool(
           ...(rewriteNote === undefined ? {} : { retryNote: rewriteNote }),
           outputContractText,
         });
-        const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, config.customRoles);
-        const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, config.customRoles, ctx.logger);
+        const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, teamFilter.customRoles);
+        const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, teamFilter.customRoles, ctx.logger);
+        // T3：本项真实档位（roleOverrides 已在 skillRole.tier 合并）；只读任务即使是执行型父也不继承。
+        const taskTier = skillRole?.tier ?? null;
+        const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
+        // T3：拿不到独立子预设时，只有可证明的执行型父才允许隐式继承父组合。
+        // 纯调度父 / 只读父 / 取不到身份的父：本项直接落 error，**不注册后台 job、不创建子代理**
+        // （否则会派出没有 read/write/edit/shell 的空壳，用户等一个跑不完的 job）。
+        if (agentPreset === undefined && readOnlyTarget) {
+          const blocked = describeReadOnlyTaskBlocked({ label: "delegate_batch:" + taskId + ":" + skillTag, taskTier });
+          ctx.logger?.warn?.("[cohub preset] " + blocked);
+          return { ok: false, error: blocked };
+        }
+        if (agentPreset === undefined && !allowsPresetInheritance(parentComposition)) {
+          const blocked = describePresetInheritanceBlocked(parentComposition, "delegate_batch:" + taskId + ":" + skillTag);
+          ctx.logger?.warn?.("[cohub preset] " + blocked);
+          return { ok: false, error: blocked };
+        }
         return {
           ok: true,
-          prepared: { skill, skillTag, route, outputContract, buildPrompt, toolFilter, agentPreset },
+          prepared: { skill, skillTag, route, outputContract, buildPrompt, toolFilter, agentPreset, taskTier },
         };
       } catch (error) {
         return {
@@ -895,7 +940,7 @@ export function createDelegateBatchTool(
         fail(preparation.error, "job-error", requestedSkill);
         continue;
       }
-      const { skill, route, outputContract, buildPrompt, toolFilter, agentPreset } = preparation.prepared;
+      const { skill, route, outputContract, buildPrompt, toolFilter, agentPreset, taskTier } = preparation.prepared;
       skillTag = preparation.prepared.skillTag;
 
       // ⑤ jobs 可用性：缺失 / owner 解析不到 → 该项明确失败（不回退前台）
@@ -940,7 +985,7 @@ export function createDelegateBatchTool(
             const body = runBackgroundTask({
               cancelAc, taskId, skillName: skill.name, skillTag, route,
               buildPrompt, outputContract, taskNotes,
-              toolFilter, agentPreset, wallClockBudgetMs, budget, parent, exec,
+              toolFilter, agentPreset, parentComposition, taskTier, wallClockBudgetMs, budget, parent, exec,
             });
             // 独立的吞掉旁路：job 生产方（jobs-local）会读 done，这里再挂一条防 unhandledRejection
             body.catch(() => { /* done 消费同一结果 */ });
@@ -1180,7 +1225,7 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter } = resolveRuntimeConfig();
+      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, customRoles, roleOverrides } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ config.customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
       const skillSnapshot = resolveSkillSnapshot({
@@ -1201,6 +1246,14 @@ export function createDelegateBatchTool(
       // 每批只解析一次：agentPresets 服务调用不便宜，且同一批内预设不会变化。
       const presetId = resolveAgentPresetId(ctx, parent);
       const teamScope = resolveTeamFilter(teamFilter, presetId);
+      // T3：父组合判定（整批一次）。与 lead-guard / team-presets 共用 roles.ts 的同一判定 +
+      // 同一份配置快照，不另造规则：决定「拿不到独立子预设」与「preset 被宿主拒绝」时
+      // 本批的子代理能否隐式继承父组合。前台与后台两条路径都用这一个结果。
+      const parentComposition = classifyParentComposition(presetId, {
+        teams: teamFilter.teams,
+        customRoles,
+        roleOverrides,
+      });
 
       // 批次计时起点：统计行「总耗时」的两个时间点之一（并发的 Promise.allSettled 从这里之后启动）
       const batchStartedAt = Date.now();
@@ -1261,6 +1314,7 @@ export function createDelegateBatchTool(
           budget,
           toolFilterEnabled,
           presetEnabled,
+          parentComposition,
         });
       }
 
@@ -1364,9 +1418,24 @@ export function createDelegateBatchTool(
           });
           const promptText = buildPrompt();
           // P1-1：按角色档位裁剪子代理工具表（resolveTier → TIER_TOOLS；构造失败已 fail-soft 成全量工具）
-          const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, config.customRoles);
+          const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, customRoles);
           // 子代理独立精简 preset：每个 task 按各自的 skill 档位解析（undefined = 继承父 preset）
-          const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, config.customRoles, ctx.logger);
+          const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, customRoles, ctx.logger);
+          // T3：本项真实档位（roleOverrides 已在 skillRole.tier 合并）；只读任务即执行型父也不继承。
+          const taskTier = skillRole?.tier ?? null;
+          const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
+          // T3：拿不到独立子预设时，只有可证明的执行型父才允许隐式继承父组合；否则本项直接报错，
+          // 不创建子代理（与 delegate 单发 ④c′ 同一判定、同一文案）。
+          if (agentPreset === undefined && readOnlyTarget) {
+            const blocked = describeReadOnlyTaskBlocked({ label: "delegate_batch:" + taskId + ":" + skillTag, taskTier });
+            ctx.logger?.warn?.("[cohub preset] " + blocked);
+            throw new PresetUnavailableError(blocked);
+          }
+          if (agentPreset === undefined && !allowsPresetInheritance(parentComposition)) {
+            const blocked = describePresetInheritanceBlocked(parentComposition, "delegate_batch:" + taskId + ":" + skillTag);
+            ctx.logger?.warn?.("[cohub preset] " + blocked);
+            throw new PresetUnavailableError(blocked);
+          }
 
           // 每个 task 独立的 AbortController
           const ac = new AbortController();
@@ -1407,6 +1476,10 @@ export function createDelegateBatchTool(
                 // 子代理独立精简 preset（undefined 时不透传 = 继承父 preset）
                 ...(agentPreset !== undefined ? { agentPreset } : {}),
                 ...(agentOptions ? { agentOptions } : {}),
+                // T3：父组合判定随 spec 下发（batch 前台路径与单发共用同一分流）
+                parentComposition,
+                // T3：只读任务（ro / ro-net）任何父组合下都不得隐式继承
+                taskTier,
                 signal: spawnSignal,
                 // 降级原因收集槽：preset / toolFilter 的 fail-soft 会往这里登记原因，
                 // 少了这一行，batch 路径的 preset/toolFilter 降级就只剩 warn（等同静默）。

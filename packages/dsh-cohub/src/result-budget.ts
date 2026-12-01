@@ -23,8 +23,8 @@ export const CHARS_PER_TOKEN = 3;
 
 /** delegate 单次子代理结果上限（字符）：12000 ≈ 4000 tokens。 */
 // 依据（真实会话实测）：子代理典型输出 6–11k 字符（6,247 / 11,049），阈值过低会导致父代理拿到
-// locator 却无权读取（orchestrator 禁读文件），只能重新委派补信息——省下的传输开销被重复委派吃回去。
-// 12000 可覆盖绝大多数输出，避免走到「locator 却读不到」那条尴尬路径。
+// locator 却无权读取（orchestrator 无 read 工具，需再派子代理按 locator 读），只能重新委派补信息——
+// 省下的传输开销被重复委派吃回去。12000 可覆盖绝大多数输出，避免走到「截断 → 再派一次才能读」那条路径。
 export const DEFAULT_DELEGATE_RESULT_CHARS = 12_000;
 /** 失败路径 partial 的预算上限（字符）。 */
 export const DEFAULT_PARTIAL_BUDGET_CHARS = 3_000;
@@ -68,8 +68,8 @@ const MIN_BUDGET_CHARS = 200;
 //
 // 历史方案曾把 co-planner 的输出硬压到 1500 字符，理由是「超长子任务清单改落文件」。该理由
 // 不成立：co-planner 跑在 readonly preset（无 `write` / `edit` 工具），它自己落不了盘；本模块
-// 的 spill 落盘是父侧插件代写，但能回读 locator 的只有 orchestrator，而 orchestrator 禁读文件
-// （见 skills/orchestrator.md）——于是「压到 1500 + 落盘」的实际效果只是把方案正文中段截断，
+// 的 spill 落盘是父侧插件代写，但回读 locator 需要再派一个子代理（orchestrator 无 read 工具，
+// 见 skills/orchestrator.md）——于是「压到 1500 + 落盘」的实际效果只是把方案正文中段截断，
 // 信息既补不回、也读不到，下游只能重新委派。
 //
 // 故结果上限**一律由全局档 `config.resultBudget.maxChars` 决定**（默认 12_000 字符
@@ -109,7 +109,7 @@ const LOCATOR_FALLBACK = "落盘失败";
 const OVERHEAD_RESERVE = 24;
 
 /** 尾部使用指引（中文；只在确实裁剪过时才出现） */
-const USAGE_HINT = "（全文已完整保存在该文件，主代理需要明细时直接 read（同一 locator 最多读 2 次）；子代理无需为控字数删减内容）";
+const USAGE_HINT = "（全文已完整保存在该文件；主代理需要明细时派子代理按该 locator 读指定行段（同一 locator 最多 2 次）；子代理无需为控字数删减内容）";
 
 /** 契约段自身的收缩标记（仅当契约段自己就把预算吃穿时出现） */
 const CONTRACT_CLIP_MARK = "\n…[契约段自身超预算，已中段省略]…\n";

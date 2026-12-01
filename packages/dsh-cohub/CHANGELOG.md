@@ -2,6 +2,31 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.32] - 2026-12-01
+
+### 新增
+
+- **主代理工具面硬边界（`src/lead-guard.ts`）**：纯调度主代理（`co-orchestrator` 与队长角色种类为 `lead` 的团队预设）在 agent 创建时对自己的 scope 下发工具**白名单**（`tools.restrict({ allow })`），不在名单里的工具直接不进 schema。裁掉的是继承层——host 层挂载、部署默认组合、旧安装残留以及运行期才注册的 MCP / 侧栏 / 浏览器工具；这类工具列举不完，所以用「白名单减法」而不是黑名单。「绝不亲自操作文件」由此从 persona 劝告升级为工具面事实，长会话里不会再退化成模型自己读一次、跑一次命令。
+- **`LEAD_SCHEDULER_TOOL_ALLOW` 精确名单**：只放行委派、子代理控制、任务/目标、后台作业、用户交互、只读检索与上下文整理；全部是精确工具名，不用 `cohub_*` / `mcp__*` 这类前缀通配（那样等于把执行面又放回来）。原生 `subagent` / `subagent_fork` 显式**不放行**——纯调度父没有执行工具可继承，这两个入口只会派出空壳子代理。
+- **调度能力与待办保留**：`delegate` / `delegate_batch` / `workflow` / `council_session`、`todo_write`、`create_goal` / `get_goal` / `update_goal`、`job_list` / `job_output` / `job_kill`、`present`、`skill`、`ask_user_question` 与只读检索类均在白名单内，委派链路与收尾 todo 闸门照常工作。
+- **own 层兜底守卫**：注册在主代理**自己那层**的工具无法被 restrict 隐藏 schema，改用 `tools.guard` 在 dispatch 前拒绝执行；钩子安装失败会抛 `LeadToolGuardError`，不静默留空。
+
+### 修复
+
+- **子代理档位独立性**：`council_session` 的 councillor 一律显式挂独立只读档位（tier `ro`），不再从父组合继承——继承纯调度父会让 councillor 拿到没有 `read` / `grep` / `glob` 的空壳组合，council 连只读代码检查都做不了。councillor 的父组合判定与 `delegate` 共用同一份配置快照（`customRoles` / `roleOverrides` 参与），避免团队型纯调度父被判成 `exec`。
+- **不安全的隐式回退改为明确报错**：子代理 preset 不可用时，只有**可证明的执行型父**（`parentComposition === "exec"`）才允许「去掉 preset 继承父组合」重试，且恰好一次；纯调度父、只读档位父、取不到 preset 身份的父，以及**只读任务**（`ro` / `ro-net`）一律 fail-closed 终止派发并抛 `PresetUnavailableError`。错误正文写清真实 preset id 与拒绝原因，调用方不再看到裸的宿主错误。
+- **只读任务绝不继承执行型父**：只读子任务即使父组合可证明是执行型也不得继承——继承会让它凭空多出写盘与 shell（权限升级）。判定只看真实 resolved tier 与确切只读 preset id，不看 prompt。
+- **自定义角色/覆盖进派发快照**：`customRoles` 与 `roleOverrides` 进入派发侧快照，与设置页读同一份配置；「自定义团队 + 自定义 lead 角色」不再被误判为普通执行父而错误允许隐式继承。
+- **纯调度判定下沉为唯一源**：`isDispatchOnlyPresetId` 等判定移入 `src/roles.ts`，`lead-guard` 与 `delegate` 共用，`lead-guard.ts` → `delegate.ts` 的依赖不再成环。
+
+### 变更
+
+- 纯调度主代理的工具面由「preset 不挂执行行 + persona 软约束」升级为「preset 不挂 + 运行期白名单兜底」。除 `agent/created` 外还按 `agent-preset/selected` 事件与 `agents.list()` 补齐存量热挂，按**实时** preset 决定施加或撤销限制（切到执行型 preset 会撤销旧限制）。子代理 scope 是独立根，restrict / guard 对其零影响。
+
+### 可验证性
+
+- 新增 `test/lead-guard.ts`（白名单裁剪、dispatch 守卫、子代理与 fork 绕开、身份判定、热切换与撤销）、`test/preset-inherit.ts`（父组合分流与 fail-closed 文案）、`test/council-preset.ts`（councillor 独立只读档位）；扩展 `test/roles-dispatch.ts`、`test/team-presets.ts`、`test/preset-schema.ts`。
+
 ## [0.13.31] - 2026-11-30
 
 ### 变更

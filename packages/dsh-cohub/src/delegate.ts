@@ -21,7 +21,11 @@ import { formatBackgroundSubmittedNotice } from "./background-notice.ts";
 import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
+  allowsPresetInheritance,
+  classifyParentComposition,
   describeRoleNotAllowed,
+  isReadOnlyTier,
+  isReadOnlyTierPresetId,
   isRoleAllowed,
   presetForTier,
   resolveSkillSnapshot,
@@ -29,7 +33,9 @@ import {
   resolveTier,
   TIER_TOOLS,
   type CustomRoleConfig,
+  type ParentComposition,
   type ResolvedRole,
+  type RoleOverride,
   type SkillSnapshot,
   type TeamConfig,
   type TeamFilterConfig,
@@ -186,13 +192,18 @@ export interface DelegateConfig {
   };
   /** 子代理独立精简 preset（按 skill 映射 readonly / write 两个内置 preset）：
    *  默认开启。关闭后子代理回到「继承父 preset」的旧行为（人设与工具表全量继承）。
-   *  preset 缺失 / 挂载失败时**自动降级继承父 preset**，绝不因此让委派失败。 */
+   *  preset 缺失 / 挂载失败时**不再降级继承父 preset**：继承会把父组合原样复制给子代理，
+   *  纯调度父代理因此派出一个没有 read/write/edit/shell 的残废子代理（反之则越权多给全量工具），
+   *  故一律 fail-closed 终止本次派发（见 {@link PresetUnavailableError}）。 */
   delegateSubagentPreset?: {
     enabled?: boolean;
   };
   /** 用户自定义团队角色（Config.customRoles 透传）：与内置角色走同一条解析路径——
    *  技能查表、档位 → preset、工具裁剪、提示词注入全部一致。缺省 = 仅内置角色。 */
   customRoles?: readonly CustomRoleConfig[];
+  /** 内置角色的字段级覆盖（Config.roleOverrides 透传）：可把只读角色改写成写类档位、或反过来。
+   *  档位解析与提示词注入必须用**合并后**的同一份结果，故两者一起传给快照。缺省 = 全部沿用内置。 */
+  roleOverrides?: readonly RoleOverride[];
   /** 被禁用的角色名（可选配置渠道）：命中时错误文案区分「存在但被禁用」与「不存在」。 */
   disabledSkills?: readonly string[];
   /** 全部团队（Config.teams 透传）：与 activeTeam 一起决定「当前能派哪些角色」。
@@ -439,6 +450,18 @@ export interface SpawnRunSpec {
    *  （dsh-subagent lib/types/child-agent.js applyChildComposition）。缺省 = 继承父（旧行为）。 */
   agentPreset?: string;
   agentOptions?: Record<string, unknown>;
+  /** 父组合判定（见 roles.ts 的 classifyParentComposition）。
+   *
+   *  只有**显式提供**时才启用 T3 分流：`dispatch-only` / `readonly` / `unknown` 禁止隐式继承
+   *  父组合（`agentPreset` 缺省或 preset 被宿主拒绝时都不允许「继承父」兜底），`exec` 才允许。
+   *  缺省（undefined）= 保持改造前的旧行为——council 等不传该字段的调用面因此完全不受影响。 */
+  parentComposition?: ParentComposition;
+  /** 本次子任务解析出的真实档位（`resolveTier(skill)` 的结果；null = 解析不出）。
+   *
+   *  只读任务（ro / ro-net）**无论父组合是什么**都不允许隐式继承父 preset：继承执行型父会让
+   *  只读任务凭空拿到写盘 / shell（权限升级）。该字段独立于 `delegateSubagentPreset.enabled`
+   *  与 `agentPreset` 是否解析成功——config 关闭时调用方仍能带上目标档位，防住隐式继承。 */
+  taskTier?: Tier | null;
   signal?: AbortSignal;
   /** 降级原因的收集槽（可选）。
    *
@@ -449,6 +472,9 @@ export interface SpawnRunSpec {
    *  注意是可变的共享数组：startSubagentRun 内部重试复用同一引用。 */
   degradeNotes?: DegradeNote[];
 }
+
+/** 只读判定所需的最小信息（startSubagentRun / delegate 的 fail-closed 文案共用） */
+export type ReadOnlyTaskTarget = Pick<SpawnRunSpec, "label" | "taskTier" | "agentPreset">;
 
 /** 一条降级提示（结构化，便于单条/多条合并成一行，不分散在多处拼字符串）。 */
 export interface DegradeNote {
@@ -658,15 +684,41 @@ function sameToolFilter(
  *   ② 被拒时：从 restrict() 错误文本解析 restrictableNames → 求交集 → 用**更小的 filter 重试**
  *      （而不是像旧版那样整个丢掉）。求交集后为空 / 无进展时，才退回全量工具（最后防线）。
  *
- * 因此：进程内第一条 spawn 最多白跑一次，之后每次都真裁；裁不到也绝不因 filter 失败。
+ * **preset 的 fail-closed 按父组合分流（T3）**：给了 agentPreset 却被运行时拒绝时，
+ * 只有**可证明的执行型父**（`parentComposition === "exec"`）才允许「去掉 id 继承父组合」重试
+ * **恰好一次**；纯调度父（co-orchestrator / lead 型团队预设）、只读档位父、以及取不到 preset
+ * 身份的父一律硬失败 —— 去掉 id 会让子代理继承父预设组合，纯调度父代理会得到一个没有任何
+ * 执行工具的子代理（改不了代码 / 跑不了测试），只读父则让它连写盘都没有。
+ * 未声明 `parentComposition` 的调用面（council 等）保持改造前的行为，不受影响。
  */
 export async function startSubagentRun(
   ctx: any,
   provider: string,
   spec: SpawnRunSpec,
 ): Promise<SubagentRunHandle> {
-  // 未指定 preset → 原样走（行为与改造前完全一致）
-  if (spec.agentPreset === undefined) return spawnWithToolFilterFallout(ctx, provider, spec);
+  const composition = spec.parentComposition;
+  // 本次子任务是否只读（ro / ro-net）：只读任务的隐式继承**一律禁止**——父组合即使是执行型，
+  // 继承也会让只读子代理凭空拿到写盘 / shell（权限升级）。判定只依据真实 resolved tier 与
+  // 确切只读 preset id，不看 prompt，也不依赖 delegateSubagentPreset 是否开启。
+  const readOnlyTarget = isReadOnlyTier(spec.taskTier) || isReadOnlyTierPresetId(String(spec.agentPreset ?? ""));
+  // 未指定 preset → 旧行为是「继承父组合」。只有父组合可证明是执行型时才允许继承：
+  // 纯调度 / 只读 / 取不到身份三种父组合都会让子代理拿到一份没有执行工具的空壳，
+  // 必须在**创建子代理之前**报可操作错误（spawn 之后再报，用户已经白等一次派发）。
+  if (spec.agentPreset === undefined) {
+    // ① 父组合不可继承 → 沿用既有 fail-closed 文案（纯调度 / 只读父 / 无身份父）。
+    if (composition !== undefined && !allowsPresetInheritance(composition)) {
+      const blocked = describePresetInheritanceBlocked(composition, spec.label);
+      ctx?.logger?.warn?.("[cohub preset] " + blocked);
+      throw new PresetUnavailableError(blocked);
+    }
+    // ② 只读子任务（显式声明了 ro / ro-net）即使父组合可证明是执行型，也不得继承。
+    if (readOnlyTarget) {
+      const blocked = describeReadOnlyTaskBlocked(spec);
+      ctx?.logger?.warn?.("[cohub preset] " + blocked);
+      throw new PresetUnavailableError(blocked);
+    }
+    return spawnWithToolFilterFallout(ctx, provider, spec);
+  }
   try {
     return await spawnWithToolFilterFallout(ctx, provider, spec);
   } catch (error) {
@@ -674,22 +726,134 @@ export async function startSubagentRun(
     const aborted = spec.signal?.aborted === true || /abort/i.test(message);
     // 非 preset 类错误 / 中止 → 原样抛出（不掩盖真实故障）
     if (aborted || !PRESET_REJECTED.test(message)) throw error;
-    // fail-soft：去掉 agentPreset 重试一次 → 子代理继承父 preset（本次改动之前的旧行为）。
-    // 绝不因 preset 缺失（老安装、用户删了目录、preset 挂载失败）导致委派失败。
-    // 同时把原因登记到 spec.degradeNotes：当前 DSH 进程不落盘日志，只打 warn 等于静默降级。
+    // 裁剪未能施加时子代理**已经创建**（applyChildToolFilterDirectly 内部已 dispose）：
+    // 这条通道绝不重试，否则等于对同一次派发重复启动（并且会掩盖真正的权限边界故障）。
+    if (isToolFilterEnforced(error)) throw error;
     const reason = describeDegradeReason(error);
+    // ① 可证明的执行型父 + 任务本身不是只读：恢复「去掉 preset 继承父组合」重试，恰好一次。
+    //    只读任务绝不能走这条：去掉只读档位 = 让只读任务继承执行型父的全量写权限。
+    if (composition === "exec" && !readOnlyTarget) {
+      upsertDegradeNote(spec.degradeNotes, {
+        id: "preset",
+        what: "子代理 preset 不可用",
+        effect: "已去掉 preset 继承父组合重试一次（父组合可证明是执行型）",
+        reason,
+      });
+      ctx?.logger?.warn?.(
+        "[cohub preset] 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，父组合为执行型"
+        + "（" + spec.parentComposition + "）→ 去掉 preset 继承父组合重试一次：" + message.slice(0, 300),
+      );
+      const inheritSpec: SpawnRunSpec = { ...spec };
+      delete inheritSpec.agentPreset;
+      try {
+        return await spawnWithToolFilterFallout(ctx, provider, inheritSpec);
+      } catch (retryError) {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        // 重试仍被宿主按 preset 理由拒绝：统一成 PresetUnavailableError（保留原始原因，
+        // 并说明「去掉 preset 继承仍失败」），避免调用方只看到一个裸的宿主错误。
+        if (!PRESET_REJECTED.test(retryMessage)) throw retryError;
+        throw new PresetUnavailableError(
+          "cohub: 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，已去掉 preset 继承父组合"
+          + "（父组合可证明是执行型）重试一次仍失败：" + describeDegradeReason(retryError),
+        );
+      }
+    }
+    // ② 只读任务 / 纯调度 / 只读父 / 取不到身份 / 未声明 → 硬失败（绝不降级继承父 preset）
     upsertDegradeNote(spec.degradeNotes, {
       id: "preset",
-      what: "子代理 preset 未生效",
-      effect: "已降级为继承父 preset",
+      what: "子代理 preset 不可用",
+      effect: "已终止本次派发（不降级继承父 preset）",
       reason,
     });
     ctx?.logger?.warn?.(
-      "[cohub preset] 子代理 preset \"" + spec.agentPreset + "\" 不可用，已降级为继承父 preset 重试："
-      + message.slice(0, 300) + "（委派继续，不阻断）",
+      "[cohub preset] 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，已 fail-closed 终止本次派发"
+      + "（不降级继承父 preset：纯调度父代理会派出一个没有任何执行工具的子代理）："
+      + message.slice(0, 300),
     );
-    return spawnWithToolFilterFallout(ctx, provider, { ...spec, agentPreset: undefined });
+    if (readOnlyTarget) {
+      throw new PresetUnavailableError(
+        "cohub: 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，已 fail-closed 终止本次派发（"
+        + "不降级继承父 preset——" + describeReadOnlyTarget(spec) + " 是只读任务，继承执行型父组合会让它"
+        + "凭空多出写盘 / shell 权限；反过来继承纯调度父代理又只会得到一个没有 read/write/edit/shell 的空壳）："
+        + reason + "；修复指引：" + describeReadOnlyTaskRepairHint(spec),
+      );
+    }
+    throw new PresetUnavailableError(
+      "cohub: 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，已 fail-closed 终止本次派发（"
+      + "不降级继承父 preset——`applyChildComposition` 复制父组合会让纯调度父代理派出一个没有 "
+      + "read/write/edit/shell 的子代理，执行型父代理则让子代理凭空多出全量工具）：" + reason
+      + "；修复指引：" + describePresetRepairHint(composition),
+    );
   }
+}
+
+/**
+ * 「禁止隐式继承父组合」时的可操作错误文案（T3 共享判定的一部分）。
+ *
+ * 供 delegate / delegate_batch 复用；后续原生入口与 council 可直接调用同一函数，
+ * 不必各自拼文案，也不依赖 {@link startSubagentRun} 的具体分支。
+ *
+ * @param composition - 父组合分类（{@link classifyParentComposition} 的结果）
+ * @param label - 本次派发标签（用于定位是哪一次派发）
+ */
+export function describePresetInheritanceBlocked(
+  composition: ParentComposition,
+  label: string,
+): string {
+  const who = composition === "dispatch-only"
+    ? "当前父代理是纯调度主代理（co-orchestrator / lead 型团队预设）"
+    : composition === "readonly"
+      ? "当前父代理是只读档位组合（read / grep 系，没有写盘与执行工具）"
+      : "取不到当前父代理的 preset 身份（旧宿主 / preset-free 组合）";
+  return "cohub: " + label + " 拒绝隐式继承父组合（" + who + "）——继承只会让子代理拿到一份"
+    + "没有 read/write/edit/shell 的空壳，任务一条都执行不了。修复：① 开启独立子预设"
+    + "（config.delegateSubagentPreset.enabled = true，让子代理挂自己的档位 preset）；"
+    + "② 或核对该角色在 roles 里的档位 / 团队 lead 配置（cohub 团队预设的 lead 必须能证明有执行工具）；"
+    + "③ 或换一个执行型父代理（普通 fork 的 preset / 写类或 shell 档位）再派发。";
+}
+
+/** preset 被宿主拒绝时的修复指引（按父组合给出不同建议） */
+function describePresetRepairHint(composition: ParentComposition | undefined): string {
+  if (composition === "exec") {
+    return "已按执行型父组合去掉 preset 重试仍失败，请检查该 preset 是否已随插件注册（cohub presets 是否安装到当前 profile）";
+  }
+  if (composition === "dispatch-only" || composition === "readonly") {
+    return "不要依赖继承父组合：请开启独立子预设（config.delegateSubagentPreset.enabled = true），"
+      + "或核对团队 lead / 角色档位配置后换执行型父代理";
+  }
+  return "请确认宿主已注册该 preset（cohub presets 是否安装到当前 profile），"
+    + "或开启独立子预设 / 换执行型父代理";
+}
+
+/** 只读子任务的目标档位描述（错误文案用） */
+function describeReadOnlyTarget(target: ReadOnlyTaskTarget): string {
+  const tier = target.taskTier === "ro-net" ? "ro-net" : target.taskTier === "ro" ? "ro" : "";
+  const preset = String(target.agentPreset ?? "");
+  if (tier.length > 0 && preset.length > 0) return "目标档位 " + tier + " / preset \"" + preset + "\"";
+  if (preset.length > 0) return "只读 preset \"" + preset + "\"";
+  if (tier.length > 0) return "目标档位 " + tier;
+  return "只读子任务";
+}
+
+/**
+ * 只读子任务**禁止隐式继承**父组合时的可操作错误文案。
+ *
+ * 与 {@link describePresetInheritanceBlocked} 分开：那条讲「父组合没有执行工具，继承会得到空壳」，
+ * 这条讲反方向的风险——父组合若是执行型，只读任务继承后会凭空多出写盘 / shell（权限升级）。
+ */
+export function describeReadOnlyTaskBlocked(target: ReadOnlyTaskTarget): string {
+  return "cohub: " + target.label + " 拒绝只读任务隐式继承父组合（" + describeReadOnlyTarget(target)
+    + "）——去掉独立只读预设去继承父组合会让只读任务拿到父代理的写盘 / shell 权限（反过来继承"
+    + "纯调度父又只会得到没有 read/write/edit/shell 的空壳）。修复："
+    + "① 开启独立子预设（config.delegateSubagentPreset.enabled = true，让只读任务挂自己的档位 preset）；"
+    + "② 或确认该角色的档位配置为 ro / ro-net 且对应 preset 已随插件注册；"
+    + "③ 不要依赖继承父组合来绕过只读限制。";
+}
+
+/** 只读任务显式 preset 被拒后的修复指引 */
+function describeReadOnlyTaskRepairHint(target: ReadOnlyTaskTarget): string {
+  return "只读任务不降级继承父组合：请确认独立子预设已开启（config.delegateSubagentPreset.enabled = true）"
+    + "且 " + describeReadOnlyTarget(target) + " 已随插件注册；不要依赖继承父组合";
 }
 
 /**
@@ -808,6 +972,34 @@ const TOOL_FILTER_ENFORCED_CODE = "cohub/toolfilter-enforced";
 export function isToolFilterEnforced(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === TOOL_FILTER_ENFORCED_CODE;
+}
+
+/**
+ * 子代理 preset 不可用 —— **fail-closed** 终止本次派发（不再降级为「继承父 preset」）。
+ *
+ * 为什么必须硬失败而不是降级（旧行为，已删除）：`applyChildComposition` 在
+ * `composition.agentPreset` 缺失时走 `presets.composeFrom(childCtx, parentCtx)`，
+ * 即**原样复制父代理的 preset 组合**。父代理若是纯调度主代理（co-orchestrator /
+ * lead 型团队预设，工具面只有 skill / todo / jobs / 委派 / web），子代理就会拿到一份
+ * 没有 read / write / edit / grep / shell 的工具表 —— 任务书里写的「改代码 / 跑测试」
+ * 一条都执行不了，只剩下一串 UNKNOWN_TOOL，且它连「自己为什么没有工具」都不知道；
+ * 反过来父代理若是执行型，子代理又平白多出全量工具（越权）。两条都不是可接受的结果，
+ * 唯一诚实的做法是把「preset 没挂上」这个环境故障暴露给调用方。
+ */
+export class PresetUnavailableError extends Error {
+  readonly code = PRESET_UNAVAILABLE_CODE;
+  constructor(message: string) {
+    super(message);
+    this.name = "PresetUnavailableError";
+  }
+}
+
+const PRESET_UNAVAILABLE_CODE = "cohub/preset-unavailable";
+
+/** 是否是「子代理 preset 不可用」的硬失败（fail-closed 判定，不依赖 instanceof） */
+export function isPresetUnavailable(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === PRESET_UNAVAILABLE_CODE;
 }
 
 /**
@@ -2189,13 +2381,19 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     const subagentPresetEnabled = presetCfg?.enabled ?? true;
     // 团队过滤（Config.teams / activeTeam）：settings 优先，config 兜底。activeTeam 为空 →
     // 不限制（isRoleAllowed 恒 true），因此未配置团队的部署行为与接线前逐字一致。
+    // T3：自定义角色表 / 角色覆盖同样 settings 优先、config 兜底。生产接线（index.ts 的
+    // currentSettings）会现取 volatile 快照；直接构造工具（测试 / 程序化调用）时仍走 config。
+    // 二者必须与 lead-guard 的判定快照同源，否则父组合判定会与主代理实际受限状态不一致。
+    const customRoles = settingsNow.customRoles ?? config.customRoles;
+    const roleOverrides = settingsNow.roleOverrides ?? config.roleOverrides;
     const teamFilter: TeamFilterConfig = {
       teams: settingsNow.teams ?? config.teams,
       activeTeam: settingsNow.activeTeam ?? config.activeTeam,
-      customRoles: config.customRoles,
+      customRoles,
+      roleOverrides,
       disabledSkills: config.disabledSkills,
     };
-    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter };
+    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides };
   }
 
   // P3-2（N1）：环境契约持久化配置归一（默认 auto；无缓存时行为不变；读写失败静默降级）
@@ -2253,7 +2451,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
-      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter } = resolveRuntimeConfig();
+      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
         + " wallMs=" + (schedule?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS));
@@ -2272,6 +2470,14 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       //    （返回成功文本会让主代理误以为已派出）。兜底来的 co-fixer 同样受团队约束。
       const presetId = resolveAgentPresetId(ctx, parent);
       const teamScope = resolveTeamFilter(teamFilter, presetId);
+      // T3：父组合判定。与 lead-guard / team-presets 共用 roles.ts 的同一判定 + 同一份配置快照
+      // （teams 走 teamFilter 的合并结果，customRoles / roleOverrides 走 config），不另造规则。
+      // 只在「拿不到独立子预设」与「preset 被宿主拒绝」两处消费：决定能否继承父组合。
+      const parentComposition = classifyParentComposition(presetId, {
+        teams: teamFilter.teams,
+        customRoles,
+        roleOverrides,
+      });
       if (teamScope.team !== null && !isRoleAllowed(skill.name, teamFilter, presetId)) {
         const rejection = describeRoleNotAllowed(skill.name, teamFilter, presetId);
         ctx.logger?.warn?.("[cohub team-filter] delegate：" + rejection
@@ -2343,14 +2549,34 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
 
       // ④c 子代理独立精简 preset（按档位映射 readonly / readonly-net / write / write-shell / cordis）：
       //     undefined = 继承父 preset（仅 co-orchestrator 与关闭开关时）。
-      //     preset 缺失 / 挂载失败由 startSubagentRun 的 fail-soft 重试兜底（去掉 id 再试一次）；
+      //     preset 缺失 / 挂载失败**不再**降级继承父 preset（那会把父组合原样复制给子代理，
+      //     纯调度父代理 → 残废子代理，执行型父代理 → 越权全量工具），由 startSubagentRun
+      //     fail-closed 抛 PresetUnavailableError；
       //     档位本身没有 preset 映射时按权限族降级并 warn（见 resolveSkillAgentPreset）。
       const agentPreset = resolveSkillAgentPreset(
         skill.name,
         subagentPresetEnabled,
-        config.customRoles,
+        customRoles,
         ctx.logger,
       );
+      // ④c″ 本次子任务的真实档位（roleOverrides 已在 skillRole.tier 合并）：只读任务（ro / ro-net）
+      //      即使父组合可证明是执行型，也不允许隐式继承——否则只读任务会凭空拿到写盘 / shell。
+      //      config 关闭 / preset 解析不出时也要带上，startSubagentRun 据此 fail-closed。
+      const taskTier = skillRole?.tier ?? null;
+      const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
+      // ④c′ T3：拿不到独立子预设（开关关闭 / co-orchestrator）时，只有可证明的执行型父才允许
+      //      隐式继承父组合。纯调度父 / 只读父 / 取不到身份的父在**创建子代理之前**就报可操作错误
+      //      （否则会派出一个没有 read/write/edit/shell 的空壳，用户白等一次派发）。
+      if (agentPreset === undefined && readOnlyTarget) {
+        const blocked = describeReadOnlyTaskBlocked({ label: "delegate:" + skillTag, taskTier });
+        ctx.logger?.warn?.("[cohub preset] " + blocked);
+        throw new PresetUnavailableError(blocked);
+      }
+      if (agentPreset === undefined && !allowsPresetInheritance(parentComposition)) {
+        const blocked = describePresetInheritanceBlocked(parentComposition, "delegate:" + skillTag);
+        ctx.logger?.warn?.("[cohub preset] " + blocked);
+        throw new PresetUnavailableError(blocked);
+      }
 
       // ⑤ 执行器环境契约注入（共享函数）：指纹只算一次，契约解析与随后的学习者共用
       const fp = envFingerprint();
@@ -2502,6 +2728,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               // 子代理独立精简 preset（undefined 时不透传 = 继承父 preset）
               ...(agentPreset !== undefined ? { agentPreset } : {}),
               ...(agentOptions ? { agentOptions } : {}),
+              // T3：父组合判定随 spec 下发，startSubagentRun 据此决定 preset 被拒时能否继承重试
+              parentComposition,
+              // T3：只读任务的真实档位（ro / ro-net）——被拒时禁止去掉 preset 继承执行父
+              taskTier,
               signal,
               // preset / toolFilter 的 fail-soft 往这里登记降级原因（不传则仅 warn，旧行为）
               degradeNotes,
