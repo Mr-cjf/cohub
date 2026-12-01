@@ -1,21 +1,19 @@
 # co-orchestrator agent preset —— cohub 纯调度主代理身份。
 #
 # 参照 @deepseek-ai/dsh 官方 code preset 的结构：本组合挂载于单个代理的
-# scope，persona 行遮蔽部署默认 persona。模型面向工具全部显式列出；
-# 不挂文件/编辑/Shell 工具行——在未全局注册这些工具行（如 dsh-base 最小化
-# 组合）的部署中，本 preset 的主代理自然看不到它们。
+# scope，persona 行遮蔽部署默认 persona。模型面向工具全部显式列出。
 #
-# 注意（rc.6 限制）：subagent 子代理会继承父代理的 preset 组合，
-# 且 per-child toolFilter 只能收窄不能放宽。因此在 dsh-base 全局注册了
-# 全部模型工具的部署里，本 preset 无法硬性移除工具——
-# 「优先委派、不亲自执行」是软约束：硬性的纯调度纪律由 cohub 运行时按会话注入
-# （dsh-cohub 的 cohub:lead section，仅在 agent 不是 subagent 时注入）。
-# （与 OpenCode 原版行为一致）。
+# 工具面 = 本文件 plugins 里挂了哪些行，**这就是真隔离**：
+# DSH preset 的 Config 只有 id / name / description / order / plugins 五个键，
+# 没有 tools / allow / deny / permissions 之类的工具过滤字段。因此「不挂
+# dsh-tool-fs 就没有 read / write / edit」「不挂 dsh-tool-pwsh / dsh-tool-bash
+# 就没有 shell」是硬保证，不是约定。纯调度主代理拿不到执行工具，
+# 长会话里也就不可能绕过委派自己改代码 / 跑测试 / 发版。
 #
-# v0.3.0 修正（修复派发）：原 preset 只挂 tool-workflow，缺 spawn/fork
-# 委派工具行，主代理无法实际 spawn co-* 子代理。这里补齐 delegation-subagents
-# group（subagent/subagent_fork/control/list-agents/ralph），persona「全部委派
-# 给专职子代理」才能落地。同时新增 compaction group 防长会话爆 context。
+# 兜底（T3）：preset 的硬隔离只覆盖「preset 自己挂的行」。若部署在 host 层挂了
+# tool-fs / tool-pwsh，或主代理收敛到带全套执行行的默认组合，纯调度主代理仍会
+# 继承到执行工具——这部分由 src/lead-guard.ts 在 agent 创建时对 scope 追加
+# tools.restrict 白名单 + 插件级 tools.guard 兜住（fail-closed）。
 
 # ── 身份 ────────────────────────────────────────────────────────────────
 - id: persona
@@ -89,40 +87,19 @@
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
 
-    - id: tool-subagent
-      name: '@deepseek-ai/dsh-tool-subagent'
-      config:
-        provider: spawn
-        toolName: subagent
-
-    - id: tool-subagent-fork
-      name: '@deepseek-ai/dsh-tool-subagent'
-      config:
-        provider: fork
-        toolName: subagent_fork
-
+    # T3 包B：**不挂**原生 subagent / subagent_fork。
+    # 宿主 dsh-tool-subagent 的模型参数 agent_preset 只有在 preset 行配置
+    # allowedAgentPresets 时才启用；本 preset 没有配置，模型省略该参数时宿主按
+    # 「Omit to inherit the parent agent's current preset」复制**父组合**。纯调度主代理
+    # 没有执行工具可继承 → 派出的子代理是空壳（连 read 都没有），所以这里不注册这两个
+    # 精确的创建入口；派活请走 cohub 的 delegate / delegate_batch（会显式带独立档位）。
+    # 子代理**管理**控制（list_agents / send_message / wait_agent / interrupt_agent）保留。
     
 
-# ── 文件 / Shell / 外网（子代理继承使用；主代理 persona 禁止自用）────
-# rc.6 限制：subagent 子代理继承父 preset 工具表，per-child toolFilter
-# 只能收窄不能放宽。因此必须挂载这些工具行让子代理继承使用。
-# 主代理看得见但按约定优先委派出去——纯调度硬约束由运行时注入（见上方注释）。
-- id: tool-bash
-  name: '@deepseek-ai/dsh-tool-bash'
-  disabled: !!js process.platform === 'win32'
-
-- id: tool-pwsh
-  name: '@deepseek-ai/dsh-tool-pwsh'
-  disabled: !!js process.platform !== 'win32'
-
-- id: tool-fs
-  name: '@deepseek-ai/dsh-tool-fs'
-
-- id: tool-fs-search
-  name: '@deepseek-ai/dsh-tool-fs-search'
-  config:
-    sampleOverCapGlobResults: false
-
+# ── 外网 / 文件系统技能（主代理保留：查文档与加载技能目录不是「执行」）────
+# 这里**故意不挂** tool-bash / tool-pwsh / tool-fs / tool-fs-search：
+# 主代理是纯调度角色，read / write / edit / grep / glob / shell 一律由子代理
+# 在自己的独立 preset 里持有（见 src/lead-guard.ts 与上方「工具面即真隔离」）。
 - id: tool-web
   name: '@deepseek-ai/dsh-tool-web'
   config:

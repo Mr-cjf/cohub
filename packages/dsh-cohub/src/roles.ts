@@ -609,6 +609,145 @@ export function resolveTeamFilter(
   return { team: legacy, source: legacy === null ? "none" : "legacy", presetId: preset };
 }
 
+// ── 纯调度主代理判定（lead-guard 与 delegate 子预设继承共用，唯一判定源） ──────
+//
+// 为什么放在 roles.ts：lead-guard.ts 依赖 delegate.ts（parseRestrictableNames），若 delegate.ts
+// 反过来 import lead-guard 就成环。把判定下沉到 roles.ts 后，两条路径共用同一份规则与同一份
+// 配置快照，不会出现「设置页按 A 裁、派发层按 B 判」的错位。
+
+/** 纯调度主代理判定所需的配置快照（与 lead-guard 的 LeadGuardSnapshot 同形） */
+export interface DispatchOnlySnapshot {
+  readonly teams?: readonly TeamConfig[];
+  readonly customRoles?: readonly CustomRoleConfig[];
+  readonly roleOverrides?: readonly RoleOverride[];
+}
+
+/**
+ * 该 preset id 是否「纯调度主代理」。
+ *
+ * 三条命中路径（与运行时人格、团队限员同源）：
+ *   ① `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）—— 内置主调度者 preset；
+ *   ② 团队预设（`cohub-team-<id>` 或团队自定义 `presetId`）且该团队的队长 kind 为 `lead`；
+ *   ③ ②的特例：内置 dev 团队直接复用 `presetId: "co-orchestrator"`，被 ①覆盖。
+ *
+ * 判定为 false 的情形（**故意不判为纯调度**）：
+ *   · presetId 为空 —— 拿不到 preset 身份（旧宿主 / preset-free 组合），无法判定，按通用
+ *     编码代理对待（它不是「纯调度」，不该被剥夺执行工具）；
+ *   · 执行型队长的团队（`lead` 回退到 co-fixer 之类的 member）—— 这个队长要自己干活；
+ *   · 任意子代理档位 preset（`cohub-subagent-*`）与官方 code preset。
+ */
+export function isDispatchOnlyPresetId(
+  presetId: string,
+  snapshot: DispatchOnlySnapshot = {},
+): boolean {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return false;
+  if (id === PRIMARY_AGENT_ROLE) return true;
+  // 团队预设：先按 presetId 命中团队，再由**队长角色种类**决定（与 team-presets.ts 的
+  // buildTeamDef / index.ts 的人格注入同源）。resolveSessionTeam 返回的 lead 已经过
+  // resolveTeamLead 的回退规则（显式 lead 必须在成员表里且 kind=lead，否则回退
+  // co-orchestrator → members[0]），所以这里只判 kind，不重复实现回退。
+  const team = resolveSessionTeam({ teams: snapshot.teams, customRoles: snapshot.customRoles }, id);
+  if (team === null) return false;
+  return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
+}
+
+/** 只读档位 preset（继承它只会让子代理连写/执行能力都拿不到） */
+export function isReadOnlyTierPresetId(presetId: string): boolean {
+  const id = (presetId ?? "").trim();
+  return id === TIER_TO_PRESET.ro || id === TIER_TO_PRESET["ro-net"];
+}
+
+/** 该档位是否只读（无写盘、无 shell） */
+export function isReadOnlyTier(tier: Tier | null | undefined): boolean {
+  return tier === "ro" || tier === "ro-net";
+}
+
+/**
+ * 可执行档位 preset（rw / rw-shell / cordis）。
+ *
+ * 只认 {@link TIER_TO_PRESET} 里登记、且随包真实安装的三个档位 preset —— 不做
+ * 「cohub-subagent- 前缀」之类的宽匹配：前缀匹配会把只读档位也误判成可执行。
+ */
+const EXECUTABLE_TIER_PRESETS: readonly string[] = [
+  TIER_TO_PRESET.rw,
+  TIER_TO_PRESET["rw-shell"],
+  TIER_TO_PRESET.cordis,
+];
+
+/** 是否是已知的可执行档位 preset（可证明父组合有写盘 / 执行工具） */
+export function isExecutableTierPresetId(presetId: string): boolean {
+  const id = (presetId ?? "").trim();
+  return id.length > 0 && EXECUTABLE_TIER_PRESETS.includes(id);
+}
+
+/**
+ * 是否是「代码生成的执行型团队」预设。
+ *
+ * 必须是 {@link resolveSessionTeam} 能按真实 team/preset id 映射到的团队（内置 ∪ 配置），
+ * 且该团队的**真实 lead**（经 {@link resolveTeamLead} 回退）不是纯调度队长 —— 此时
+ * team-presets.ts 的 buildTeamDef 会挂执行工具行，才是执行型团队。仅「有团队设置」
+ * 不够：lead 为 co-orchestrator / co-team-lead 的团队仍是纯调度。
+ */
+export function isExecutableTeamPresetId(
+  presetId: string,
+  snapshot: DispatchOnlySnapshot = {},
+): boolean {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return false;
+  const team = resolveSessionTeam({ teams: snapshot.teams, customRoles: snapshot.customRoles }, id);
+  if (team === null) return false;
+  return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) !== "lead";
+}
+
+/**
+ * 父组合种类（决定「子代理能不能隐式继承父 preset」的唯一分类）。
+ *
+ * - `dispatch-only`：纯调度主代理（{@link isDispatchOnlyPresetId}）—— 继承 = 派出一个没有任何
+ *   执行工具的空壳子代理，**禁止隐式继承**；
+ * - `readonly`：只读档位 preset —— 继承 = 子代理连写盘/跑测试都没有，同样禁止；
+ * - `unknown`：取不到 preset 身份（旧宿主 / preset-free 组合）—— 无法证明父组合有执行工具，
+ *   也不允许静默继承（要求调用方显式声明独立子预设或换执行父）；
+ * - `exec`：可证明是执行型组合（普通 fork 的真实 preset）—— 允许继承，也是 preset 被宿主
+ *   拒绝时唯一允许「去掉 id 继承重试」的父类型。
+ */
+export type ParentComposition = "dispatch-only" | "readonly" | "unknown" | "exec";
+
+/** 父组合是否允许子代理隐式继承（只有可证明的执行型父允许） */
+export function allowsPresetInheritance(composition: ParentComposition): boolean {
+  return composition === "exec";
+}
+
+/**
+ * 按父 preset id + 配置快照给父组合分类（delegate / delegate_batch / 后续原生入口共用）。
+ *
+ * **只有可证明的执行型组合才返回 `exec`**（= 允许继承父 preset）：
+ *   ① 已知的可执行档位 preset（{@link isExecutableTierPresetId}：rw / rw-shell / cordis）；
+ *   ② 代码生成的执行型团队预设（{@link isExecutableTeamPresetId}：真实 team/preset 映射
+ *      且真实 lead 不是纯调度队长）。
+ *
+ * 其余一律不升级：
+ *   · 空 preset → unknown（取不到身份）；
+ *   · 未知的非空 id（第三方 / 已卸载 / 拼错的 preset）→ unknown —— 无法证明有执行工具，
+ *     宁可 fail-closed 也不静默继承；
+ *   · 纯调度 / 只读档位分别归 dispatch-only / readonly。
+ *
+ * @param presetId - 父会话 preset id（`resolveAgentPresetId` 的结果；"" = 取不到）
+ * @param snapshot - 与 lead-guard / team-presets 共用的同一份配置快照
+ */
+export function classifyParentComposition(
+  presetId: string,
+  snapshot: DispatchOnlySnapshot = {},
+): ParentComposition {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return "unknown";
+  if (isDispatchOnlyPresetId(id, snapshot)) return "dispatch-only";
+  if (isReadOnlyTierPresetId(id)) return "readonly";
+  if (isExecutableTierPresetId(id)) return "exec";
+  if (isExecutableTeamPresetId(id, snapshot)) return "exec";
+  return "unknown";
+}
+
 /**
  * 队长回退规则（唯一判定源）：
  *   ① `team.lead` 非空、∈ members **或就是 co-orchestrator**、且类型是队长

@@ -114,8 +114,18 @@ check("persona 列出成员名称 + 职责（共 3 人）",
   sample.plugins[0].config.prefix.includes("团队成员（共 3 人）：")
   && sample.plugins[0].config.prefix.includes("- co-fixer：代码修改 / 构建 / 测试执行（读写+Bash）"));
 check("persona 取队长 brief（co-orchestrator 纯调度者）", sample.plugins[0].config.prefix.includes("纯调度"));
-check("含委派 / 待办 / 追问 / 目标 / 后台任务 / 技能行",
-  ["tool-subagent", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-skill"].every((id) => allPluginIds.includes(id)));
+check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 技能行",
+  ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-skill"].every((id) => allPluginIds.includes(id)));
+// T3 包B：纯调度队长（lead=co-orchestrator）不注册宿主原生创建入口——宿主侧未启用
+// agent_preset 模型参数，省略即继承纯调度父组合 → 空壳子代理；派活统一走 cohub delegate。
+check("纯调度队长不挂原生 subagent / subagent_fork",
+  !allPluginIds.includes("tool-subagent") && !allPluginIds.includes("tool-subagent-fork"));
+// 执行型队长（review 团队回退到 co-oracle，kind=member）行为不变：原生创建入口保留
+const execSample: any = defs1.find((def: any) => def.id === "cohub-team-review")!;
+const execIds = collectIds(execSample.plugins);
+check("执行型队长仍挂原生 subagent / subagent_fork",
+  execIds.includes("tool-subagent") && execIds.includes("tool-subagent-fork")
+  && execIds.includes("tool-subagent-control"));
 check("不挂 tool-cordis（全进程单例）", !pluginIds.includes("tool-cordis"));
 
 // 自定义队长 → persona 取 customRoles[].prompt

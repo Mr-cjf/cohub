@@ -18,6 +18,7 @@ import {
 } from "../src/roles.ts";
 import {
   buildDelegatePrompt,
+  isPresetUnavailable,
   resolveSkillAgentPreset,
   resolveSkillAndRoute,
   resolveSkillToolFilter,
@@ -272,6 +273,26 @@ function makeSpawnCtx(restrictImpl: (filter: any) => void) {
   return { ctx, specs, disposed };
 }
 
+/**
+ * preset 被拒的桩：startActivation 抛 `Unknown agent preset: <id>`（与 dsh-agent-preset-registry
+ * 的 RemoteError 文本一致，命中 delegate.ts 的 PRESET_REJECTED）。
+ * `activations()` 统计真实尝试次数 —— 用来证明「没有去掉 preset 再试第二次」。
+ */
+function makePresetRejectCtx(rejectMessage: string) {
+  const specs: any[] = [];
+  const ctx: any = {
+    logger: { warn: () => {}, info: () => {} },
+    subagents: {
+      async startActivation(spec: any) {
+        specs.push(spec);
+        throw new Error(rejectMessage);
+      },
+    },
+    agents: { get: () => ({ ctx: { tools: { restrict: () => {} } } }) },
+  };
+  return { ctx, specs, activations: () => specs.length };
+}
+
 async function spawnWith(skill: string, restrictImpl: (filter: any) => void = () => {}) {
   const made = makeSpawnCtx(restrictImpl);
   await startSubagentRun(made.ctx, "spawn", {
@@ -336,6 +357,54 @@ check("restrict 抛错时派发失败（fail-closed，不放行全量工具）",
 check("派发失败的错误文案点名 fail-closed 与裁剪未施加",
   String(enforced?.message ?? "").includes("fail-closed")
   && String(enforced?.message ?? "").includes("子代理工具裁剪未能施加"));
+
+// ⑤ preset 被拒 → **fail-closed**（不得再降级为「继承父 preset」）
+//
+// 旧行为（已删除）：去掉 agentPreset 重试一次。后果是父代理若是纯调度主代理
+// （co-orchestrator / lead 型团队预设），子代理会拿到一份没有 read/write/edit/shell 的
+// 工具表 —— 任务书里写的「改代码 / 跑测试」一条都执行不了；父代理若是执行型，
+// 子代理又平白多出全量工具。两条都不可接受，故现在必须硬失败。
+{
+  group("用例 7：preset 被拒 → fail-closed（不降级继承父 preset）");
+  const rejectCtx = makePresetRejectCtx("Unknown agent preset: cohub-subagent-readonly");
+  const notes: any[] = [];
+  let presetErr: any;
+  let activations = 0;
+  try {
+    await startSubagentRun(rejectCtx.ctx, "spawn", {
+      label: "t:co-explorer",
+      prompt: [{ type: "text", text: "任务正文" }],
+      parent: { id: "parent-1" },
+      toolFilter: resolveSkillToolFilter("co-explorer", true),
+      agentPreset: "cohub-subagent-readonly",
+      degradeNotes: notes,
+    });
+  } catch (error) {
+    presetErr = error;
+  }
+  activations = rejectCtx.activations();
+  check("preset 不可用时派发失败", presetErr !== undefined);
+  check("错误类型是 PresetUnavailableError", isPresetUnavailable(presetErr));
+  check("文案点名 fail-closed 与「不降级继承父 preset」",
+    String(presetErr?.message ?? "").includes("fail-closed")
+    && String(presetErr?.message ?? "").includes("不降级继承父 preset"));
+  check("文案给出后果解释（纯调度父代理 → 没有执行工具的子代理）",
+    String(presetErr?.message ?? "").includes("read/write/edit/shell"));
+  check("只尝试了一次（没有去掉 preset 重试第二次）", activations === 1);
+  check("降级槽仍登记 preset 原因（诊断信息不因硬失败丢失）",
+    notes.some((n) => n?.id === "preset" && String(n?.effect ?? "").includes("不降级")));
+
+  // 反例：preset 可用时正常返回（不要误伤主路径）
+  const okCtx = makeSpawnCtx(() => {});
+  const run = await startSubagentRun(okCtx.ctx, "spawn", {
+    label: "t:co-explorer",
+    prompt: [{ type: "text", text: "任务正文" }],
+    parent: { id: "parent-1" },
+    toolFilter: resolveSkillToolFilter("co-explorer", true),
+    agentPreset: resolveSkillAgentPreset("co-explorer", true),
+  });
+  check("preset 可用时照常派发（未被 fail-closed 误伤）", String(run?.id ?? "").startsWith("child-"));
+}
 
 console.log("");
 console.log(`===== 汇总：PASS ${pass}，FAIL ${fail}（共 ${pass + fail} 个用例） =====`);

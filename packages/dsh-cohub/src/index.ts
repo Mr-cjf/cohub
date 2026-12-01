@@ -26,6 +26,8 @@ import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
+// 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
+import { installLeadToolGuard } from "./lead-guard.ts";
 import { DEFAULT_DELEGATION_CONTEXT_CAP, DEFAULT_MAX_MODEL_REQUESTS, registerDelegationBudgetGate, resolveDelegationContextBudget } from "./delegation-context-budget.ts";
 import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
@@ -749,6 +751,12 @@ export function apply(ctx: any, config: any) {
     // （缺失字段返回 undefined，而不是在 .get() 上抛 TypeError 让整次 execute 崩掉）。
     teams: readVolatile(config.teams),
     activeTeam: readVolatile(config.activeTeam),
+    // T3：自定义角色表 / 内置角色字段级覆盖也要进派发侧快照——delegate / delegate_batch 的
+    // 父组合判定（classifyParentComposition）与 lead-guard 的 isDispatchOnlyPresetId 必须读
+    // 同一份 customRoles + roleOverrides，否则「自定义团队 + 自定义 lead 角色」会被判成
+    // 普通执行父而错误允许隐式继承。两者都是 volatile，故每次现取（与上面 teams 同一条通道）。
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
   });
   const currentSkills = () => config.skills.get();
 
@@ -826,6 +834,8 @@ export function apply(ctx: any, config: any) {
         councillors: config.councillors,
         councilTimeoutMs: config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS,
         councilProvider: config.councilProvider ?? "spawn",
+        // T3：councillor 父组合判定与 delegate 共用同一份快照（否则团队型纯调度父被判成 exec）
+        parentSnapshot: () => currentSettings(),
       },
       ctx,
     ));
@@ -885,6 +895,30 @@ export function apply(ctx: any, config: any) {
       logger: ctx.logger,
     });
   }, "cohub.contextBudget()");
+
+  // ⑩b 主代理工具面兜底（lead-guard.ts）：preset 的硬隔离只覆盖「preset 自己挂的行」，
+  //     若部署在 host 层挂了 tool-fs / tool-pwsh，或主代理收敛到带全套执行行的默认组合，
+  //     纯调度主代理就会**继承**到 read / write / edit / grep / glob / shell —— persona 那句
+  //     「禁止亲自操作文件」随之退化成劝告。这里在 agent 创建时对它自己的 scope 追加
+  //     `tools.restrict({ allow: LEAD_SCHEDULER_TOOL_ALLOW })` 白名单（不是黑名单：运行期才注册的
+  //     MCP / 侧栏 / 浏览器工具列不完），不在白名单里的工具直接不进 schema。
+  //     裁的范围是继承层（global + 祖先层），preset 插件注册的 generation scope 也在其中；
+  //     agent 自己那层注册的工具（own）不进 restrictableNames、无法隐藏 schema，由同文件
+  //     的 dispatch 守卫（tools.guard）在 checkGuards 阶段拒绝执行。子代理 scope 是独立根、零影响。
+  //     fail-closed：restrict 无法施加 → 抛错 → agent/created（serial）失败 → 该主代理建不出来。
+  //     配置快照每次现取（teams / customRoles / roleOverrides 都是 volatile），支持热改。
+  //     生命周期（lead-guard.ts 的 installLeadToolGuard）：除 agent/created 外还订阅 **session/event**，
+  //     按 event.type === "agent-preset/selected" 过滤（宿主换预设不重发 created）并扫描
+  //     agents.list() 补存量热挂；按实时 preset 决定 apply / revoke（纯调度 → 执行型会撤销旧限制）。
+  //     run_code 等 PTC 传输通道不在放行集合内（可用 await import 触达 node:fs /
+  //     node:child_process），主代理只能走原生 delegate / delegate_batch 委派。
+  //     另装**插件级** tools.guard，每次用 exec.agent 实时判定，覆盖 own 层与切换窗口的执行面；
+  //     该钩子在支持 guard 的宿主上安装失败会抛 LeadToolGuardError（不静默无钩子），卸载时统一撤销。
+  ctx.effect(() => installLeadToolGuard(ctx, () => ({
+    teams: readVolatile(config.teams),
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
+  })), "cohub.leadToolGuard()");
 
   // ⑨ `/cohub-review` 命令（零 turn、不经过模型）：立即返回，异步跑一次 LLM 分析生成 MD 报告。
   //    局部注入：commands + sessionQuery 两者都就绪时才挂命令；缺任一则不挂，
