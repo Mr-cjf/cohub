@@ -25,3 +25,9 @@ graphify-out/
 
 # 仓库根的 npm 发布辅助脚本（不含各子包的 scripts/）
 /scripts/
+
+# 验证产物（各包 E2E / 回归校验输出，非源码）
+/validation/
+/packages/dsh-cohub/validation/
+# 图分析与调试临时产物（graphify-out/ 与 .graphify-verify/ 已由上方通用目录规则覆盖）
+/.tmp-cdp/
