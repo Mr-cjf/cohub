@@ -45,6 +45,7 @@ import {
 } from './graphify/roles';
 import { currentGraphifyGeneration, disposeGraphify } from './graphify/manager';
 import { guidanceForAgent, GRAPHIFY_READONLY_GUIDANCE } from './graphify/guidance';
+import { buildCaptainTaskPermission, isCaptain } from './orchestrator-task-scope';
 
 /** 默认 prompt 最大 token 数（超过此值的 CoHub 注入将被整体降级为裸用户 prompt） */
 const DEFAULT_PROMPT_MAX_TOKENS = 12_000;
@@ -812,6 +813,19 @@ const CoHubPlugin: Plugin = async (input, options) => {
   const COUNCIL_ONLY_TOOLS = { council_session: 'deny' as const };
   // close_job 仅 co-orchestrator / co-orchestrator-gpt 可用；co-council 不可调用（co-council 用 council_session）
   const ORCHESTRATOR_ONLY_TOOLS = { close_job: 'deny' as const };
+  // 队长只能调度：命令执行与编辑在注册装配 + config hook 两处强制 deny。
+  // V1 的 edit 权限覆盖 write/patch；legacy tools 的同名开关也压回 false，
+  // 防止 opencode.json 用 `tools: { bash: true }` 等重新打开能力。
+  const CAPTAIN_BLOCKED_PERMISSIONS = { bash: 'deny' as const, edit: 'deny' as const };
+  const CAPTAIN_DISABLED_TOOLS = {
+    bash: false as const,
+    edit: false as const,
+    write: false as const,
+    patch: false as const,
+  };
+  // cohub 的队员名单与权限清单同源：都从上方 `agents` 派生，不另手维护
+  // （新增代理只注册到 agents 即自动获得可委派资格，也不会漏掉队长限制）。
+  const captainTaskPermission = buildCaptainTaskPermission(agents);
   for (const agent of agents) {
     const base = {
       ...agent.config,
@@ -821,16 +835,29 @@ const CoHubPlugin: Plugin = async (input, options) => {
     // 权限管控：
     // - council_session 仅 co-council 可用，非 co-council 显式 deny
     // - close_job 仅 co-orchestrator / co-orchestrator-gpt 可用，其余显式 deny
+    // - task 委派：两位队长只能委派给已注册队员（* deny + 逐队员 allow，最后匹配优先）
     // 若 config 已有 permission 则合并（保留已有键）。
     const existingPermission = (base.permission as Record<string, unknown> | undefined) ?? {};
     if (agent.name !== 'co-council') {
       base.permission = { ...existingPermission, ...COUNCIL_ONLY_TOOLS };
     }
-    if (!['co-orchestrator', 'co-orchestrator-gpt'].includes(agent.name)) {
+    if (!isCaptain(agent.name)) {
       base.permission = { ...(base.permission as Record<string, unknown>), ...ORCHESTRATOR_ONLY_TOOLS };
     } else {
       // co-orchestrator / co-orchestrator-gpt 显式写回 allow：不依赖"无条目默认放行"，防未来全局权限策略收紧时误拦
-      base.permission = { ...(base.permission as Record<string, unknown>), close_job: 'allow' as const };
+      const existingTools = (base.tools && typeof base.tools === 'object' ? base.tools : {}) as Record<string, unknown>;
+      // 与 config hook 同源防护：通配键前置，具体 bash/edit 拒绝放末尾（V1 官方执行器 last-match 优先）
+      const { '*': baseWildcard, ...basePermRest } = (base.permission as Record<string, unknown>) ?? {};
+      base.permission = {
+        ...(baseWildcard !== undefined ? { '*': baseWildcard } : {}),
+        ...basePermRest,
+        close_job: 'allow' as const,
+        task: captainTaskPermission,
+        // 用户已有 bash/edit 授权也必须在最终合并后被队长限制覆盖
+        ...CAPTAIN_BLOCKED_PERMISSIONS,
+      };
+      // legacy tools 与 permission 双保险：即使旧宿主只认 tools，也不能重新打开 bash/edit
+      base.tools = { ...existingTools, ...CAPTAIN_DISABLED_TOOLS };
     }
     // Graphify 手动刷新：仅写角色默认 allow，其余显式 deny（工具层另有身份 + 最终权限硬拦）
     base.permission = {
@@ -886,12 +913,24 @@ const CoHubPlugin: Plugin = async (input, options) => {
         const existingPerm0 = (merged.permission as Record<string, unknown>) ?? {};
         if (name === 'co-council') {
           merged.permission = { ...existingPerm0, council_session: 'allow' as const, ...ORCHESTRATOR_ONLY_TOOLS };
-        } else if (['co-orchestrator', 'co-orchestrator-gpt'].includes(name)) {
+        } else if (isCaptain(name)) {
+          const existingTools = (merged.tools && typeof merged.tools === 'object' ? merged.tools : {}) as Record<string, unknown>;
+          // V1 权限执行器（官方 permission/index.ts 的 evaluate）按“规则列表最后匹配优先”判定。
+          // 用户 opencode.json 里的顶层通配键（如 `"*": "allow"`）若排在队长具体 deny 之后，
+          // 会把 bash/edit/task 拒绝整体覆盖。这里把通配键固定在对象首位，具体拒绝键始终写在末尾，
+          // 保证 last-match 结果仍为 deny，同时保留用户对其它工具的宽松授权。
+          const { '*': existingWildcard, ...existingPermRest } = existingPerm0;
           merged.permission = {
-            ...existingPerm0,
+            ...(existingWildcard !== undefined ? { '*': existingWildcard } : {}),
+            ...existingPermRest,
             ...COUNCIL_ONLY_TOOLS,
             close_job: 'allow' as const,
+            // 委派边界按代理身份强制覆盖：opencode.json 里放宽的 task 权限不得抵消
+            task: captainTaskPermission,
+            // 用户 opencode.json 里放宽的 bash/edit 授权也必须在最终合并后被队长限制覆盖
+            ...CAPTAIN_BLOCKED_PERMISSIONS,
           };
+          merged.tools = { ...existingTools, ...CAPTAIN_DISABLED_TOOLS };
         } else {
           merged.permission = { ...existingPerm0, ...COUNCIL_ONLY_TOOLS, ...ORCHESTRATOR_ONLY_TOOLS };
         }

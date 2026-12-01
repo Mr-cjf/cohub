@@ -57,9 +57,9 @@ describe('toV2Permissions', () => {
     ]);
   });
 
-  test('保留 ask 效果', () => {
+  test('保留 ask 效果，bash 映射为 v2 的 shell', () => {
     expect(toV2Permissions({ bash: 'ask' })).toEqual([
-      { action: 'bash', resource: '*', effect: 'ask' },
+      { action: 'shell', resource: '*', effect: 'ask' },
     ]);
   });
 
@@ -73,6 +73,43 @@ describe('toV2Permissions', () => {
     expect(toV2Permissions(undefined)).toEqual([]);
     expect(toV2Permissions(null)).toEqual([]);
     expect(toV2Permissions('deny')).toEqual([]);
+  });
+
+  test('嵌套 task 映射展开为 subagent 规则并保持 deny→allow 顺序', () => {
+    expect(
+      toV2Permissions({
+        task: { '*': 'deny', 'co-fixer': 'allow', 'co-oracle': 'allow' },
+        close_job: 'allow',
+      }),
+    ).toEqual([
+      { action: 'subagent', resource: '*', effect: 'deny' },
+      { action: 'subagent', resource: 'co-fixer', effect: 'allow' },
+      { action: 'subagent', resource: 'co-oracle', effect: 'allow' },
+      { action: 'close_job', resource: '*', effect: 'allow' },
+    ]);
+  });
+
+  test('嵌套映射丢弃非法效果值，保留嵌套中的 ask', () => {
+    expect(toV2Permissions({ task: { '*': 'nope', 'co-fixer': 'ask' } })).toEqual([
+      { action: 'subagent', resource: 'co-fixer', effect: 'ask' },
+    ]);
+  });
+
+  test('空嵌套映射不产生规则（不误开委派）', () => {
+    expect(toV2Permissions({ task: {} })).toEqual([]);
+  });
+
+  test('write/patch 映射为 v2 的 edit', () => {
+    expect(toV2Permissions({ write: 'deny', patch: 'allow' })).toEqual([
+      { action: 'edit', resource: '*', effect: 'deny' },
+      { action: 'edit', resource: '*', effect: 'allow' },
+    ]);
+  });
+
+  test('统一 edit 键覆盖 legacy write/patch，legacy allow 不能排在 deny 后', () => {
+    expect(toV2Permissions({ edit: 'deny', write: 'allow', patch: 'allow' })).toEqual([
+      { action: 'edit', resource: '*', effect: 'deny' },
+    ]);
   });
 });
 
@@ -151,6 +188,49 @@ describe('applyAgentDefinition', () => {
     const target = mkTarget();
     applyAgentDefinition(target, { name: 'co-x', config: {} });
     expect(target.mode).toBe('subagent');
+  });
+
+  test('插件通配 deny 清除宿主同 action 的具体 allow（fail-closed）', () => {
+    const target = mkTarget();
+    target.permissions = [
+      { action: 'subagent', resource: 'build', effect: 'allow' },
+      { action: 'shell', resource: 'git *', effect: 'allow' },
+      { action: 'edit', resource: '*', effect: 'allow' },
+    ];
+    applyAgentDefinition(target, {
+      name: 'co-orchestrator',
+      config: {
+        mode: 'primary',
+        permission: {
+          task: { '*': 'deny', 'co-fixer': 'allow' },
+          bash: 'deny',
+          edit: 'deny',
+        },
+      },
+    });
+    expect(target.permissions).toEqual([
+      { action: 'subagent', resource: '*', effect: 'deny' },
+      { action: 'subagent', resource: 'co-fixer', effect: 'allow' },
+      { action: 'shell', resource: '*', effect: 'deny' },
+      { action: 'edit', resource: '*', effect: 'deny' },
+    ]);
+  });
+
+  test('队员的宿主 bash/edit 权限不被队长的通配 deny 误删', () => {
+    const target = mkTarget();
+    target.permissions = [
+      { action: 'shell', resource: 'git *', effect: 'allow' },
+      { action: 'edit', resource: 'src/*', effect: 'allow' },
+    ];
+    applyAgentDefinition(target, {
+      name: 'co-fixer',
+      config: { mode: 'subagent', permission: { council_session: 'deny' } },
+    });
+    expect(target.permissions).toEqual([
+      { action: 'shell', resource: 'git *', effect: 'allow' },
+      { action: 'edit', resource: 'src/*', effect: 'allow' },
+      { action: 'council_session', resource: '*', effect: 'deny' },
+    ]);
   });
 });
 
