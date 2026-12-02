@@ -41,6 +41,7 @@ import {
   resolveJobsService,
   resolveJobOwner,
   resolveJobOwnerId,
+  resolveRoleTables,
   type SkillRouteSource,
   type DelegateConfig,
   type SkillRouteConfig,
@@ -48,7 +49,7 @@ import {
 } from "./delegate.ts";
 // 失败「原文回传」单一出口（与 delegate 同一套优先级：子会话最后公开事件 → diagnostic → 残留 error → output）
 import { resolveFailureRawText, resolveSessionReader } from "./delegate-failure.ts";
-import { applyResultBudget, approxTokens, resolveResultBudget, resolveSkillResultMaxChars } from "./result-budget.ts";
+import { applyResultBudget, approxTokens, clipDiagnosticTrailer, resolveResultBudget, resolveSkillResultMaxChars } from "./result-budget.ts";
 import { validateContractText, formatContractViolation } from "./output-contract.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
@@ -59,19 +60,25 @@ import {
   isReadOnlyTierPresetId,
   isRoleAllowed,
   listAllowedRoles,
+  policyFromRole,
   resolveActiveTeam,
+  resolveRolePolicy,
   resolveSkillSnapshot,
   resolveTeamFilter,
   type ParentComposition,
+  type EffectiveRolePolicy,
+  type RoleOverride,
   type SkillSnapshot,
   type TeamFilterConfig,
   type Tier,
 } from "./roles.ts";
 import { contentText } from "./text-utils.ts";
+import { evaluateInheritanceGate } from "./delegate-preset-gate.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
 import { validateTaskScope } from "./granularity.ts";
 import { describeActivationContractError } from "./contract-probe.ts";
+import { nextOfficeDispatchId, resolveActivationModel, resolveOfficeRootSessionId } from "./delegate.ts";
 
 /**
  * 降级提示里回显 taskId 的字符上限。
@@ -383,15 +390,15 @@ export function createDelegateBatchTool(
     const toolFilterEnabled = (settingsNow.toolFilter ?? config.toolFilter)?.enabled ?? true;
     // 子代理独立精简 preset：默认开启（settings 优先，config 兜底）
     const presetEnabled = (settingsNow.delegateSubagentPreset ?? config.delegateSubagentPreset)?.enabled ?? true;
-    // T3：自定义角色表 / 角色覆盖同样 settings 优先、config 兜底（与 delegate 单发路径
-    // resolveRuntimeConfig 的 2387-2388 逐字同源）；二者必须与 lead-guard 的判定快照同源。
-    const customRoles = settingsNow.customRoles ?? config.customRoles;
-    const roleOverrides = settingsNow.roleOverrides ?? config.roleOverrides;
+    // 角色表（customRoles / roleOverrides）：**每批只读一次**，本次批量的技能快照、白名单、
+    // 工具裁剪、preset、团队过滤全部用这同一份已解析快照（与 delegate 单发同一出口）。
+    // 空数组是有效值（用户清空自定义角色）→ 原样使用，绝不回落旧配置。
+    const roleTables = resolveRoleTables(config, settingsNow);
     // 团队过滤（Config.teams / activeTeam）：settings 优先，config 兜底；activeTeam 为空 → 不限制
     const teamFilter: TeamFilterConfig = {
       teams: settingsNow.teams ?? config.teams,
       activeTeam: settingsNow.activeTeam ?? config.activeTeam,
-      customRoles,
+      customRoles: roleTables.customRoles,
       disabledSkills: config.disabledSkills,
     };
     return {
@@ -401,8 +408,7 @@ export function createDelegateBatchTool(
       toolFilterEnabled,
       presetEnabled,
       teamFilter,
-      customRoles,
-      roleOverrides,
+      roleTables,
     };
   }
 
@@ -475,6 +481,19 @@ export function createDelegateBatchTool(
     parent: any;
     /** 本次工具调用的 exec（结果预算要经它落盘 / 取 signal） */
     exec: any;
+    /**
+     * P6（办公室）观测者：后台 job 的每次真实派发同样要出现在办公室里。
+     * 缺省 = 完全零行为变化（所有观测点仅在非空时才执行）。
+     */
+    observer?: import("./delegate.ts").DelegateObserver;
+    /** 办公室 dispatchId 前缀（与前台同一批次标识；**不依赖用户可重复的 task.id**）。 */
+    officeDispatchPrefix?: string;
+    /** 本 task 在本批中的下标（dispatchId 中间段，保证同批内唯一）。 */
+    officeTaskIndex?: number;
+    /** 根会话 id（有血缘证据时上溯到真根；空串 = observer 侧不记录，绝不虚构）。 */
+    officeRootSessionId?: string;
+    /** 真实解析到的团队 id（未配置团队时 undefined）。 */
+    officeTeamId?: string | undefined;
   }
 
   /**
@@ -546,11 +565,82 @@ export function createDelegateBatchTool(
       }
       return settledOutcome.value;
     };
+    // ── P6（办公室）后台观测：与前台 batch **同一套** dispatchId / attempt 语义 ──────────────
+    // 后台 job 的每次真实派发（含 strict 契约重写）各算一次 attempt，共享本 job 的批次前缀，
+    // 用「前缀 + 任务下标 + attempt」生成唯一 dispatchId；每个 attempt 有幂等 finish，
+    // 保证 start / bind / 终态（completed / failed / timeout / aborted）恰好各产生一次，
+    // 迟到结算被 finished 标志挡住 —— 绝不覆盖首次终态，也绝不影响派发与取消语义。
+    const officeObserver = input.observer;
+    const officeAttempts = { no: 0 };
+    /** 本 attempt 的终态口（幂等）：观测失败一律吞掉，绝不让办公室拖垮后台 job */
+    type OfficeFinish = (o: "completed" | "failed" | "timeout" | "aborted", reason?: string) => void;
+    let officeFinishCurrent: OfficeFinish = () => { /* 尚未派发，无事可做 */ };
+    /**
+     * 把「本 job 的终态」映射到当前 attempt：取消 / 超时 / 句柄 reject 都要有办公室终态，
+     * 否则记录会永久停在 starting / running（等于编造「一直在跑」的假状态）。
+     */
+    const finishOffice = (o: "completed" | "failed" | "timeout" | "aborted", reason?: string): void => {
+      try { officeFinishCurrent(o, reason); } catch { /* 观测失败不影响派发 */ }
+    };
     /** 一次真实派发：准备 → 启动 → 结果，全程与该 job 的截止 / 取消竞速 */
     const spawnAttempt = async (text: string): Promise<any> => {
+      officeAttempts.no += 1;
+      const attemptNo = officeAttempts.no;
+      const dispatchId = (input.officeDispatchPrefix ?? "batch")
+        + "-" + (input.officeTaskIndex ?? 0) + "-" + attemptNo;
+      const attemptStartedAt = Date.now();
+      let childId = "";
+      let finished = false;
+      /** 本次派发实际交给 startSubagentRun 的模型身份（只读元数据；解析出来再补一次 start 记录）。 */
+      let officeAttemptModel: import("./office-store.ts").OfficeRunModel | undefined;
+      const finish: OfficeFinish = (outcome, reason) => {
+        if (finished) return;
+        // fireInterrupt 先记录归因再 abort；result 可能在 abort 时同步拒绝，
+        // 终态必须优先服从该归因，避免超时被先到的 AbortError 记成取消。
+        if (interruptReason === "timeout") {
+          outcome = "timeout";
+          reason = "超时";
+        } else if (interruptReason === "cancelled") {
+          outcome = "aborted";
+          reason = "已取消（job_kill / owner 释放）";
+        }
+        finished = true;
+        try {
+          officeObserver?.onAttempt?.({
+            skill: input.skillName,
+            attempt: attemptNo,
+            childSessionId: childId,
+            startedAt: attemptStartedAt,
+            endedAt: Date.now(),
+            outcome,
+            ...(reason === undefined ? {} : { stopReason: reason }),
+            dispatchId,
+            ...(input.officeRootSessionId === undefined ? {} : { rootSessionId: input.officeRootSessionId }),
+            ...(input.officeTeamId === undefined ? {} : { teamId: input.officeTeamId }),
+            ...(officeAttemptModel === undefined ? {} : { model: officeAttemptModel }),
+          });
+        } catch { /* 观测失败绝不影响派发 */ }
+      };
+      officeFinishCurrent = finish;
+      // 路由解析先做：模型身份要随「起点记录」一起上报（只读元数据，绝不编造）。
+      // 该步被中断 / 抛错时尚未真正派发，故不产生 start 记录 —— 与前台「spawn 前才记 starting」一致。
       const agentOptions = await raceInterrupt(buildAgentOptions(
         input.route, ctx, input.skillName, (note) => upsertDegradeNote(input.taskNotes, note),
       ));
+      officeAttemptModel = resolveActivationModel(agentOptions, input.route);
+      try {
+        officeObserver?.onAttemptStart?.({
+          skill: input.skillName,
+          attempt: attemptNo,
+          rootSessionId: input.officeRootSessionId ?? "",
+          parentSessionId: input.officeRootSessionId ?? "",
+          task: input.skillName,
+          startedAt: attemptStartedAt,
+          dispatchId,
+          ...(input.officeTeamId === undefined ? {} : { teamId: input.officeTeamId }),
+          model: officeAttemptModel,
+        });
+      } catch { /* 观测失败绝不影响派发 */ }
       const startPromise = startSubagentRun(ctx, DEFAULT_SPAWN_TRANSPORT, {
         label: "delegate_batch:" + input.taskId + ":" + input.skillTag,
         prompt: [{ type: "text", text }],
@@ -558,6 +648,8 @@ export function createDelegateBatchTool(
         persona: DELEGATE_PERSONA,
         ...(input.toolFilter !== undefined ? { toolFilter: input.toolFilter } : {}),
         ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+        ...(input.parentComposition === undefined ? {} : { parentComposition: input.parentComposition }),
+        ...(input.taskTier === undefined ? {} : { taskTier: input.taskTier }),
         ...(agentOptions ? { agentOptions } : {}),
         // T3：父组合判定随 spec 下发（batch 后台路径与单发共用同一分流）
         parentComposition: input.parentComposition,
@@ -591,8 +683,32 @@ export function createDelegateBatchTool(
       );
       const started = await raceInterrupt(startPromise);
       activeRun = started;
+      childId = typeof started?.id === "string" ? started.id : "";
+      try {
+        officeObserver?.onAttemptBind?.({
+          skill: input.skillName, attempt: attemptNo, childSessionId: childId, dispatchId,
+        });
+      } catch { /* 观测失败绝不影响派发 */ }
       // 防 unhandledRejection：result 的拒绝由下面的竞速消费，这里只是兜底旁路
       void started.result?.catch?.(() => { /* 消费于 raceInterrupt */ });
+      // 结果 settle 的那一刻就补齐终态：超时 / 取消抢先时由 finally 的 finishOffice 收口，
+      // 二者都经 finished 幂等 —— 只会有一次终态，迟到分支绝不覆盖。
+      void Promise.resolve(started.result).then(
+        (value: any) => {
+          const sr = value?.stopReason;
+          finish(
+            sr === "completed" ? "completed"
+              : sr === "aborted" ? "aborted"
+                : sr === "timeout" ? "timeout"
+                  : "failed",
+            typeof sr === "string" ? sr : undefined,
+          );
+        },
+        (error: any) => finish(
+          ac.signal.aborted ? "aborted" : "failed",
+          String((error as any)?.message ?? error),
+        ),
+      );
       return await raceInterrupt(started.result);
     };
     try {
@@ -716,6 +832,17 @@ export function createDelegateBatchTool(
       };
       throw wrapped;
     } finally {
+      // 办公室终态收口：取消 / 超时 / 抛错都必须有终态 —— 否则记录会永久停在 starting /
+      // running，等于向办公室编造「一直在跑」的假状态。finish 幂等：completed 路径已上报过，
+      // 此处绝不覆盖首次终态。
+      finishOffice(
+        interruptReason === "timeout" ? "timeout"
+          : interruptReason === "cancelled" ? "aborted"
+            : "failed",
+        interruptReason === "timeout" ? "超时"
+          : interruptReason === "cancelled" ? "已取消（job_kill / owner 释放）"
+            : undefined,
+      );
       // timer / 监听器 / 子代理句柄一律在这里收口：不留 timer、不留 abort 监听、不留句柄
       if (timer !== null) { clearTimeout(timer); timer = null; }
       for (const off of detachers) { try { off(); } catch { /* 已释放 */ } }
@@ -753,6 +880,8 @@ export function createDelegateBatchTool(
     batchStartedAt: number;
     contractText: string;
     skillSnapshot: SkillSnapshot;
+    /** 本批已解析的实时角色表（customRoles / roleOverrides）：与 skillSnapshot 同一次读取 */
+    roleTables: ReturnType<typeof resolveRoleTables>;
     teamFilter: TeamFilterConfig;
     presetId: string;
     teamScope: ReturnType<typeof resolveTeamFilter>;
@@ -762,11 +891,24 @@ export function createDelegateBatchTool(
     presetEnabled: boolean;
     /** T3：父组合判定（整批一次，见 delegate_batch 执行体的 classifyParentComposition） */
     parentComposition: ParentComposition;
+    /**
+     * P6（办公室）观测者：后台批量里的每个 attempt 也要出现在办公室里（与前台同一套
+     * dispatchId / start / bind / 终态语义），绝不因为走了后台就变成"办公室里看不到的真实任务"。
+     * 缺省 = 完全零行为变化。
+     */
+    observer?: import("./delegate.ts").DelegateObserver;
+    /** 办公室批次标识前缀（由调用方生成，保证同批内 dispatchId 唯一且不依赖用户 task.id）。 */
+    officeDispatchPrefix?: string;
+    /** 根会话 id（与前台同一条血缘判定；空串 = observer 侧不记录）。 */
+    officeRootSessionId?: string;
+    /** 真实解析到的团队 id。 */
+    officeTeamId?: string | undefined;
   }): Promise<string> {
     const {
       tasks, normalized, batchEvents, parent, exec, batchStartedAt, contractText,
-      skillSnapshot, teamFilter, presetId, teamScope, wallClockBudgetMs,
+      skillSnapshot, roleTables, teamFilter, presetId, teamScope, wallClockBudgetMs,
       budget, toolFilterEnabled, presetEnabled, parentComposition,
+      observer, officeDispatchPrefix, officeRootSessionId, officeTeamId,
     } = input;
 
     const results: DelegateBatchResult[] = [];
@@ -814,6 +956,9 @@ export function createDelegateBatchTool(
           });
         }
         const skillTag = formatSkillLabel(skill, skillFallback);
+        // 一次解析有效角色判定（档位 + 显式工具集）：preset / 工具裁剪 / 只读闸门 / 提示层
+        // 全部读同一份 —— tools-only 角色此前 tier=null，关闭开关后会被当成可写任务继承父写权。
+        const rolePolicy = policyFromRole(skillRole);
         const outputContract = resolveRouteOutputContract(skill.name, route);
         const contractActive = outputContract.level !== "off" && outputContract.schema !== undefined;
         const outputContractText = contractActive && outputContract.schema !== undefined
@@ -823,9 +968,9 @@ export function createDelegateBatchTool(
         // rewriteNote 仅在 strict 重写时传入，正常路径为 undefined → 拼接结果不变。
         const buildPrompt = (rewriteNote?: string): string => buildDelegatePrompt({
           skill,
-          // Graphify 短提示按**实际最终档位**定权限（skillRole.tier 已合并 roleOverrides）；
+          // Graphify 短提示按**实际最终档位**定权限（同一份有效判定，含 tools-only 派生档）；
           // 缺失时省略该键 → 回退内置档位，与接线前一致。
-          ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
+          ...(rolePolicy === undefined ? {} : { tier: rolePolicy.tier }),
           ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
             ? { customPrompt: skillRole.skill.brief }
             : {}),
@@ -834,10 +979,10 @@ export function createDelegateBatchTool(
           ...(rewriteNote === undefined ? {} : { retryNote: rewriteNote }),
           outputContractText,
         });
-        const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, teamFilter.customRoles);
-        const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, teamFilter.customRoles, ctx.logger);
-        // T3：本项真实档位（roleOverrides 已在 skillRole.tier 合并）；只读任务即使是执行型父也不继承。
-        const taskTier = skillRole?.tier ?? null;
+        const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, roleTables.customRoles, roleTables.roleOverrides, rolePolicy);
+        const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, roleTables.customRoles, ctx.logger, roleTables.roleOverrides, rolePolicy);
+        // T3：本项真实档位（**同一份**有效判定）；只读任务即使是执行型父也不继承。
+        const taskTier = rolePolicy?.tier ?? null;
         const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
         // T3：拿不到独立子预设时，只有可证明的执行型父才允许隐式继承父组合。
         // 纯调度父 / 只读父 / 取不到身份的父：本项直接落 error，**不注册后台 job、不创建子代理**
@@ -943,6 +1088,22 @@ export function createDelegateBatchTool(
       const { skill, route, outputContract, buildPrompt, toolFilter, agentPreset, taskTier } = preparation.prepared;
       skillTag = preparation.prepared.skillTag;
 
+      // ④.5 派发继承闸门（调用前可判定的硬拒绝）：必须在 jobs.start 之前 ——
+      //     拒绝即「不注册 job、不写办公室 started」，绝不留下无人认领的 running 假状态。
+      // 父组合复用本批已解析的 parentComposition（含 teams / customRoles / roleOverrides 快照）：
+      // 不在此重分类——空快照会把自定义执行团队判成 unknown，从而误拒本可执行的派发。
+      const bgGate = evaluateInheritanceGate({
+        label: "delegate_batch:" + taskId + ":" + skillTag,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        composition: parentComposition,
+        taskTier,
+      });
+      if (!bgGate.ok) {
+        ctx.logger?.warn?.("[cohub preset] " + bgGate.error.message);
+        fail(bgGate.error.message, "job-error", skillTag);
+        continue;
+      }
+
       // ⑤ jobs 可用性：缺失 / owner 解析不到 → 该项明确失败（不回退前台）
       if (jobOwnerId === undefined) {
         const reason = "无法解析调用方 session id（background job owner 契约要求字符串），本任务未提交";
@@ -986,6 +1147,12 @@ export function createDelegateBatchTool(
               cancelAc, taskId, skillName: skill.name, skillTag, route,
               buildPrompt, outputContract, taskNotes,
               toolFilter, agentPreset, parentComposition, taskTier, wallClockBudgetMs, budget, parent, exec,
+              // P6（办公室）：后台 job 的每次真实派发同样上报（同一套 dispatchId / attempt / 终态语义）
+              ...(observer === undefined ? {} : { observer }),
+              ...(officeDispatchPrefix === undefined ? {} : { officeDispatchPrefix }),
+              officeTaskIndex: index,
+              ...(officeRootSessionId === undefined ? {} : { officeRootSessionId }),
+              ...(officeTeamId === undefined ? {} : { officeTeamId }),
             });
             // 独立的吞掉旁路：job 生产方（jobs-local）会读 done，这里再挂一条防 unhandledRejection
             body.catch(() => { /* done 消费同一结果 */ });
@@ -1125,7 +1292,11 @@ export function createDelegateBatchTool(
       }
     }
 
-    const finalText = statsLine + output + formatDegradeNotes(allNotes);
+    // 尾段有界（与前台同一档）：降级提示拼在 output 之后，这里给它独立的字符上限；
+    // 未超限（正常路径）逐字不变，超限时保留头尾并附省略标记。
+    const notesTrailer = formatDegradeNotes(allNotes);
+    const finalText = statsLine + output
+      + (budget.enabled ? clipDiagnosticTrailer(notesTrailer, budget.diagnosticTrailerMaxChars).text : notesTrailer);
 
     // 事件流：经可选回调外发（状态只到 submitted / job-error，绝不把提交当完成）
     const allEvents: BatchEvent[] = [];
@@ -1225,11 +1396,14 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, customRoles, roleOverrides } = resolveRuntimeConfig();
-      // 统一技能快照（内置 ∪ config.customRoles）：白名单、技能解析、档位裁剪、preset、提示词
+      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables } = resolveRuntimeConfig();
+      // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
+      // 角色表来自上面这一次 resolveRuntimeConfig（读 currentSettings() 的 volatile 快照），
+      // 前台与后台批量都从这条快照往下传，绝不在子路径回头读静态 config。
       const skillSnapshot = resolveSkillSnapshot({
-        customRoles: config.customRoles,
+        customRoles: roleTables.customRoles,
+        roleOverrides: roleTables.roleOverrides,
         disabledSkills: config.disabledSkills,
       });
       const tasks = args.tasks ?? [];
@@ -1251,12 +1425,14 @@ export function createDelegateBatchTool(
       // 本批的子代理能否隐式继承父组合。前台与后台两条路径都用这一个结果。
       const parentComposition = classifyParentComposition(presetId, {
         teams: teamFilter.teams,
-        customRoles,
-        roleOverrides,
+        customRoles: roleTables.customRoles,
+        roleOverrides: roleTables.roleOverrides,
       });
 
       // 批次计时起点：统计行「总耗时」的两个时间点之一（并发的 Promise.allSettled 从这里之后启动）
       const batchStartedAt = Date.now();
+      // 本次调用的内部批次标识：办公室 dispatchId 以它开头，**不依赖用户可重复的 task.id**。
+      const officeBatchId = nextOfficeDispatchId("batch");
 
       // 所有 task 共享同一份环境契约文本（只计算一次，避免重复 I/O）
       const contractText = envContract.enabled ? resolveContractText(envContract, envSig, ctx).text : "";
@@ -1307,6 +1483,7 @@ export function createDelegateBatchTool(
           batchStartedAt,
           contractText,
           skillSnapshot,
+          roleTables,
           teamFilter,
           presetId,
           teamScope,
@@ -1315,6 +1492,11 @@ export function createDelegateBatchTool(
           toolFilterEnabled,
           presetEnabled,
           parentComposition,
+          // P6（办公室）：后台批量同样要出现在办公室里（每个 attempt 一条，语义与前台一致）。
+          ...(observer === undefined ? {} : { observer }),
+          officeDispatchPrefix: officeBatchId,
+          officeRootSessionId: resolveOfficeRootSessionId(parent),
+          officeTeamId: teamScope.team?.id,
         });
       }
 
@@ -1393,6 +1575,27 @@ export function createDelegateBatchTool(
           }
           // label / 结果里的 skill 片段：兜底时显式标 (default:co-fixer)，绝不出现 ":undefined"
           const skillTag = formatSkillLabel(skill, skillFallback);
+          // P1-1：按角色档位裁剪子代理工具表（resolveTier → TIER_TOOLS；构造失败已 fail-soft 成全量工具）。
+          // 角色表用**本批已解析的那一份**（roleTables），与 skillSnapshot 同一次读取。
+          // 一次解析有效角色判定：preset / 工具裁剪 / 只读闸门 / 提示层读同一份
+          // （tools-only 角色据此派生只读档，不再按 tier=null 被当成可写任务）。
+          const rolePolicy = policyFromRole(skillRole);
+          const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, roleTables.customRoles, roleTables.roleOverrides, rolePolicy);
+          // 子代理独立精简 preset：每个 task 按各自的 skill 档位解析（undefined = 继承父 preset）
+          const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, roleTables.customRoles, ctx.logger, roleTables.roleOverrides, rolePolicy);
+          // 本项真实档位（**同一份**有效判定）：只读任务即使是执行型父也不继承。
+          const taskTier = rolePolicy?.tier ?? null;
+          // 派发继承闸门（调用前可判定的硬拒绝）：必须在 spawnObserved / 办公室 start /
+          // AbortController 之前抛出 —— 拒绝路径不产生办公室 started、也不留无主句柄。
+          // 父组合复用本批已解析的 parentComposition：不在此重分类（空快照会把自定义执行团队
+          // 判成 unknown 而误拒）。
+          const fgGate = evaluateInheritanceGate({
+            label: "delegate_batch:" + taskId + ":" + skillTag,
+            ...(agentPreset === undefined ? {} : { agentPreset }),
+            composition: parentComposition,
+            taskTier,
+          });
+          if (!fgGate.ok) throw fgGate.error;
           // 波3：契约**按 task** 解析——同一批里各 task 的 skill 可能不同，绝不能整批共用一个契约。
           // off（默认）时 outputContractText === ""，prompt 与改动前逐字节一致。
           const outputContract = resolveRouteOutputContract(skill.name, route);
@@ -1404,9 +1607,9 @@ export function createDelegateBatchTool(
           // rewriteNote 仅在 strict 重写时传入，正常路径为 undefined → 拼接结果不变。
           const buildPrompt = (rewriteNote?: string): string => buildDelegatePrompt({
             skill,
-            // Graphify 短提示按**实际最终档位**定权限（skillRole.tier 已合并 roleOverrides）；
+            // Graphify 短提示按**实际最终档位**定权限（同一份有效判定，含 tools-only 派生档）；
             // 缺失时省略该键 → 回退内置档位，与接线前一致。
-            ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
+            ...(rolePolicy === undefined ? {} : { tier: rolePolicy.tier }),
             // 自定义角色：注入其 prompt 作为角色指令（brief）；内置角色不传 → 逐字不变
             ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
               ? { customPrompt: skillRole.skill.brief }
@@ -1417,12 +1620,6 @@ export function createDelegateBatchTool(
             outputContractText,
           });
           const promptText = buildPrompt();
-          // P1-1：按角色档位裁剪子代理工具表（resolveTier → TIER_TOOLS；构造失败已 fail-soft 成全量工具）
-          const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, customRoles);
-          // 子代理独立精简 preset：每个 task 按各自的 skill 档位解析（undefined = 继承父 preset）
-          const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, customRoles, ctx.logger);
-          // T3：本项真实档位（roleOverrides 已在 skillRole.tier 合并）；只读任务即执行型父也不继承。
-          const taskTier = skillRole?.tier ?? null;
           const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
           // T3：拿不到独立子预设时，只有可证明的执行型父才允许隐式继承父组合；否则本项直接报错，
           // 不创建子代理（与 delegate 单发 ④c′ 同一判定、同一文案）。
@@ -1463,6 +1660,9 @@ export function createDelegateBatchTool(
               skill.name,
               (note) => upsertDegradeNote(taskNotes, note),
             );
+            // 模型身份（只读元数据）：取本次实际交给 startActivation 的 spec.agentOptions，
+            // 不含 endpoint / API key / token / 完整配置；派生不出就按 inherited-unresolved 记。
+            const officeModel = resolveActivationModel(agentOptions, route);
             // 派发工厂：首次派发与 strict 契约重写**共用同一通道**（同一 startSubagentRun 入参形状、
             // 同一 guard/preset/toolFilter/degradeNotes 槽），重写不会绕开任何既有机制。
             const spawnAgain = async (text: string, spawnSignal: AbortSignal): Promise<any> =>
@@ -1475,17 +1675,105 @@ export function createDelegateBatchTool(
                 ...(toolFilter !== undefined ? { toolFilter } : {}),
                 // 子代理独立精简 preset（undefined 时不透传 = 继承父 preset）
                 ...(agentPreset !== undefined ? { agentPreset } : {}),
-                ...(agentOptions ? { agentOptions } : {}),
-                // T3：父组合判定随 spec 下发（batch 前台路径与单发共用同一分流）
                 parentComposition,
-                // T3：只读任务（ro / ro-net）任何父组合下都不得隐式继承
                 taskTier,
+                ...(agentOptions ? { agentOptions } : {}),
                 signal: spawnSignal,
                 // 降级原因收集槽：preset / toolFilter 的 fail-soft 会往这里登记原因，
                 // 少了这一行，batch 路径的 preset/toolFilter 降级就只剩 warn（等同静默）。
                 degradeNotes: taskNotes,
               });
-            const run = await spawnAgain(promptText, ac.signal);
+            // P6（办公室）：把观测封装进**派发工厂**——首次派发与 strict 契约重写走同一条通道，
+            // 每次派发递增 attempt，用「批次标识 + 任务下标 + attempt」生成唯一 dispatchId。
+            // 每个 attempt 有幂等 finish：spawn 抛错 / 超时 / 取消 / 结果结算恰好产生一次终态；
+            // 迟到结算被 finished 标志与 store.finish 的双重幂等挡住，绝不覆盖首次终态。
+            const officeRootId = resolveOfficeRootSessionId(parent);
+            const officeTeamId = teamScope.team?.id;
+            let officeAttemptNo = 0;
+            const spawnObserved = async (
+              text: string,
+              spawnSignal: AbortSignal,
+            ): Promise<{
+              run: any;
+              finish: (outcome: "completed" | "failed" | "timeout" | "aborted", reason?: string) => void;
+            }> => {
+              officeAttemptNo += 1;
+              const attemptNo = officeAttemptNo;
+              const dispatchId = officeBatchId + "-" + index + "-" + attemptNo;
+              const attemptStartedAt = Date.now();
+              let childId = "";
+              let finished = false;
+              const finish = (
+                outcome: "completed" | "failed" | "timeout" | "aborted",
+                reason?: string,
+              ): void => {
+                if (finished) return;
+                finished = true;
+                try {
+                  observer?.onAttempt?.({
+                    skill: skill.name,
+                    attempt: attemptNo,
+                    childSessionId: childId,
+                    startedAt: attemptStartedAt,
+                    endedAt: Date.now(),
+                    outcome,
+                    ...(reason === undefined ? {} : { stopReason: reason }),
+                    dispatchId,
+                    rootSessionId: officeRootId,
+                    ...(officeTeamId === undefined ? {} : { teamId: officeTeamId }),
+                    model: officeModel,
+                  });
+                } catch { /* 观测失败绝不影响派发 */ }
+              };
+              try {
+                observer?.onAttemptStart?.({
+                  skill: skill.name,
+                  attempt: attemptNo,
+                  rootSessionId: officeRootId,
+                  parentSessionId: officeRootId,
+                  task: skill.name,
+                  startedAt: attemptStartedAt,
+                  dispatchId,
+                  ...(officeTeamId === undefined ? {} : { teamId: officeTeamId }),
+                  model: officeModel,
+                });
+              } catch { /* 观测失败绝不影响派发 */ }
+              let run: any;
+              try {
+                run = await spawnAgain(text, spawnSignal);
+              } catch (error) {
+                // spawn 抛错也要有终态：否则记录会永久停在 starting，形成无界残留。
+                finish("failed", String((error as any)?.message ?? error));
+                throw error;
+              }
+              childId = String(run?.id ?? "");
+              try {
+                observer?.onAttemptBind?.({
+                  skill: skill.name, attempt: attemptNo, childSessionId: childId, dispatchId,
+                });
+              } catch { /* 观测失败绝不影响派发 */ }
+              // 按真实 stopReason 分类：宿主正常 resolve 的 "error" 不能记成 completed；
+              // 本地超时/取消由收集阶段的 finish 抢先收口，这里的迟到结算被幂等挡住。
+              void run.result.then(
+                (value: any) => {
+                  const sr = value?.stopReason;
+                  finish(
+                    sr === "completed" ? "completed"
+                      : sr === "aborted" ? "aborted"
+                        : sr === "timeout" ? "timeout"
+                          : "failed",
+                    typeof sr === "string" ? sr : undefined,
+                  );
+                },
+                (error: any) => finish(
+                  spawnSignal.aborted ? "aborted" : "failed",
+                  String((error as any)?.message ?? error),
+                ),
+              );
+              return { run, finish };
+            };
+            const observed = await spawnObserved(promptText, ac.signal);
+            const run = observed.run;
             // ◈ 完成时刻就地取：run.result settle 的那一刻记录 endedAt，而不是等到下面的
             // 串行收集循环逐个 await 时才取——收集是排队进行的，队头 task 慢会把后面**早已完成**
             // 的 task 的取时点一起往后拖，durationMs / completed 事件 at 因此虚高。
@@ -1500,6 +1788,7 @@ export function createDelegateBatchTool(
               taskId, skillName: skill.name, skillTag, task, taskNotes, run, ac, onExecAbort, startedAt, timing,
               startError: undefined, skillError: undefined,
               outputContract, buildPrompt, spawnAgain,
+              officeSpawn: spawnObserved, officeFinish: observed.finish,
             };
           } catch (startError) {
             // start 失败：清理 onExecAbort 监听器，返回带错误标记的对象
@@ -1515,7 +1804,7 @@ export function createDelegateBatchTool(
       const results: DelegateBatchResult[] = [];
       /** 与 results 下标一一对应的事件流（渲染 task 时间线用；不依赖 taskId 唯一） */
       const resultEvents: BatchEvent[][] = [];
-      const runs: Array<{ run: any; safeDispose: () => void; ac: AbortController; onExecAbort: (() => void) | null; taskId: string; skillName: string; skillTag: string; taskNotes: DegradeNote[]; startedAt: number; timing: TaskTiming; taskEvents: BatchEvent[]; outputContract: ReturnType<typeof resolveRouteOutputContract>; buildPrompt: (rewriteNote?: string) => string; spawnAgain: (text: string, signal: AbortSignal) => Promise<any> }> = [];
+      const runs: Array<{ run: any; safeDispose: () => void; ac: AbortController; onExecAbort: (() => void) | null; taskId: string; skillName: string; skillTag: string; taskNotes: DegradeNote[]; startedAt: number; timing: TaskTiming; taskEvents: BatchEvent[]; outputContract: ReturnType<typeof resolveRouteOutputContract>; buildPrompt: (rewriteNote?: string) => string; spawnAgain: (text: string, signal: AbortSignal) => Promise<any>; officeSpawn?: (text: string, signal: AbortSignal) => Promise<{ run: any; finish: (o: "completed" | "failed" | "timeout" | "aborted", reason?: string) => void }>; officeFinish?: (o: "completed" | "failed" | "timeout" | "aborted", reason?: string) => void }> = [];
       // 每任务的降级原因（按 starts 顺序），供末尾统一合并成一段提示
       const perTaskNotes: Array<{ taskId: string; notes: DegradeNote[] }> = [];
       // 结果对象上的 degrade 字段：渲染后逐字 trim（末尾合并提示另走 formatDegradeNotes 原样前缀）
@@ -1621,7 +1910,7 @@ export function createDelegateBatchTool(
             }, val.startedAt, startErrAt));
             continue;
           }
-          const { run, taskId, skillName, skillTag, taskNotes, ac, onExecAbort, startedAt, timing, outputContract, buildPrompt, spawnAgain } = val;
+          const { run, taskId, skillName, skillTag, taskNotes, ac, onExecAbort, startedAt, timing, outputContract, buildPrompt, spawnAgain, officeSpawn, officeFinish } = val;
           // events 沿用闭包内那条流（queued → started 已在其中），终态事件由下面的收集循环追加
           const taskEvents: BatchEvent[] = batchEvents[index] ?? [];
           // 幂等 dispose：race 的超时/abort 分支与末尾统一清理共用同一个，重复调用安全。
@@ -1632,7 +1921,7 @@ export function createDelegateBatchTool(
             // 同步调用的 reject 无人接（unhandledRejection）：显式吞掉并异步等释放完成
             void Promise.resolve().then(() => run.dispose()).catch(() => { /* 已释放 */ });
           };
-          runs.push({ run, safeDispose, taskId, skillName, skillTag, taskNotes, ac, onExecAbort, startedAt, timing, taskEvents, outputContract, buildPrompt, spawnAgain });
+          runs.push({ run, safeDispose, taskId, skillName, skillTag, taskNotes, ac, onExecAbort, startedAt, timing, taskEvents, outputContract, buildPrompt, spawnAgain, officeSpawn, officeFinish });
           perTaskNotes.push({ taskId, notes: taskNotes });
 
           // 防 unhandledRejection
@@ -1642,7 +1931,7 @@ export function createDelegateBatchTool(
         // 逐个 await run.result（带独立超时和独立 AbortController；父级 abort 也参与竞速）
         // 注意：本循环是**串行排队**的，这里的 Date.now() 是「轮到这个 task」的时刻而非它的完成时刻。
         // 所有对外耗时字段一律取 timing.endedAt（闭包内 settle 时就地记录的真实完成时刻）。
-        for (const { run, safeDispose, taskId, skillName, skillTag, taskNotes, ac, startedAt, timing, taskEvents, outputContract, buildPrompt, spawnAgain } of runs) {
+        for (const { run, safeDispose, taskId, skillName, skillTag, taskNotes, ac, startedAt, timing, taskEvents, outputContract, buildPrompt, spawnAgain, officeSpawn, officeFinish } of runs) {
           let outcome: any;
           let timer: ReturnType<typeof setTimeout> | null = null;
           // 子运行 id（run.id 契约上等于宿主 childId）；拿不到就省略 runId 字段
@@ -1656,25 +1945,52 @@ export function createDelegateBatchTool(
           const remainingMs = Math.max(0, wallClockBudgetMs - (Date.now() - startedAt));
           const parentSignal: AbortSignal | undefined = exec.signal;
 
+          // 中断归因（先记录、后 abort）：deadline 命中时先写 timeout 再 abort 子代理。
+          // 旧实现先 abort 后记录，子 run 会同步以 AbortError / stopReason=aborted 结算，
+          // 抢在 race 与收口之前把本 attempt 的办公室终态锁成 aborted，超时归因永久丢失。
+          let interrupt: { kind: "timeout" | "abort"; message: string } | null = null;
+          let rejectInterrupt: ((e: any) => void) | null = null;
+          const interruptPromise = new Promise<never>((_, reject) => { rejectInterrupt = reject; });
+          // race 之外的兜底消费：中断先于 race 建立时也绝不产生 unhandledRejection
+          void interruptPromise.catch(() => { /* 已由 race / 归因记录消费 */ });
+          /**
+           * 以「已记录的中断原因」收口（先到者胜）：先记录归因 → 先落办公室终态 →
+           * 再 dispose / abort 子 run → 最后结束竞速。
+           *
+           * 顺序是硬约束：`ac.abort()` 会让子 run 同步结算，spawnObserved 的迟到结算钩子
+           * 若先跑，幂等 finish 就把终态锁成 aborted，timeout 再也写不进去。因此
+           * failFast 的语义必须由「记录在前」承担，而不是靠 race 的先后。
+           */
+          const closeInterrupt = (kind: "timeout" | "abort", message: string): void => {
+            if (interrupt !== null) return;
+            interrupt = { kind, message };
+            if (timer) { clearTimeout(timer); timer = null; }
+            try {
+              officeFinish?.(kind === "timeout" ? "timeout" : "aborted",
+                kind === "timeout" ? "超时" : "已取消（父级 abort）");
+            } catch { /* 观测失败不影响派发 */ }
+            safeDispose();
+            // 合成中断错误（超时 / 父级 abort）：文案本身**就是**本次终止的可见原文，
+            // 打 batchFailFast 标记后，catch 分支不再用子会话里的旧内容替换它
+            //（否则「超时/已取消」的真实归因会被更早的 assistant 片段遮掉）。
+            const err: any = new Error(message);
+            err.batchFailFast = kind;
+            if (rejectInterrupt) rejectInterrupt(err);
+            if (!ac.signal.aborted) ac.abort();
+          };
           try {
             outcome = await Promise.race([
-              run.result,
-              new Promise<never>((_, reject) => {
-                // abort 与超时共用同一条收尾路径：先 dispose 释放 run，再 reject 结束等待，
-                // 避免死等一个永不 settle 的 result（dispose 幂等，finally 再调无副作用）。
-                // 合成中断错误（超时 / 父级 abort）：文案本身**就是**本次终止的可见原文，
-                // 打 batchFailFast 标记后，catch 分支不再用子会话里的旧内容替换它
-                //（否则「超时/已取消」的真实归因会被更早的 assistant 片段遮掉）。
-                const failFast = (message: string, kind: "timeout" | "abort"): void => {
-                  if (timer) { clearTimeout(timer); timer = null; }
-                  safeDispose();
-                  const err: any = new Error(message);
-                  err.batchFailFast = kind;
-                  reject(err);
-                };
+              // 中断已记录时，子 run 的（同步）结算一律折算成中断结论 —— 绝不让 AbortError 抢赢 race
+              run.result.then(
+                (value: any) => (interrupt === null ? value : interruptPromise),
+                (error: any) => (interrupt === null ? Promise.reject(error) : interruptPromise),
+              ),
+              interruptPromise,
+              new Promise<never>(() => {
+                // abort 与超时共用同一条收尾路径（closeInterrupt）：先记录归因、
+                // 先 dispose 释放 run、再 reject 结束等待，避免死等一个永不 settle 的 result。
                 const onAbort = (): void => {
-                  if (!ac.signal.aborted) ac.abort();
-                  failFast(`已取消：实际耗时 ${Date.now() - startedAt}ms（父级 abort）`, "abort");
+                  closeInterrupt("abort", `已取消：实际耗时 ${Date.now() - startedAt}ms（父级 abort）`);
                 };
                 if (parentSignal) {
                   if (parentSignal.aborted) { onAbort(); return; }
@@ -1682,9 +1998,7 @@ export function createDelegateBatchTool(
                   abortOffs.push(() => parentSignal.removeEventListener("abort", onAbort));
                 }
                 timer = setTimeout(() => {
-                  // 超时时主动 abort 子代理
-                  if (!ac.signal.aborted) ac.abort();
-                  failFast(`超时：实际耗时 ${Date.now() - startedAt}ms（预算 ${wallClockBudgetMs}ms）`, "timeout");
+                  closeInterrupt("timeout", `超时：实际耗时 ${Date.now() - startedAt}ms（预算 ${wallClockBudgetMs}ms）`);
                 }, remainingMs);
               }),
             ]);
@@ -1722,24 +2036,97 @@ export function createDelegateBatchTool(
                   }
                   let run2: any;
                   let timer2: ReturnType<typeof setTimeout> | null = null;
+                  // 可变状态 holder：这三项只在闭包（closeRetry / spawn 回填 / 竞速分支）内赋值，
+                  // 外层控制流分析看不到赋值，直接读 let 会被收窄成 null；再 `!== null` 即 never
+                  // （TS2339 'kind' on never / TS2349 not callable）。逐字段显式声明后，读取处
+                  // 始终是声明的联合类型；取消/超时/observer 语义不变。
+                  const retryState: {
+                    abortOff: (() => void) | null;
+                    finish: ((o: "completed" | "failed" | "timeout" | "aborted", r?: string) => void) | null;
+                    interrupt: { kind: "timeout" | "abort"; message: string } | null;
+                  } = { abortOff: null, finish: null, interrupt: null };
+                  // 重写 attempt 的中断归因（先记录、后 abort；先到者胜）：与首次派发同一套纪律。
+                  // 缺了这段，宿主 result 永不结算时只能等到原绝对截止才结束（父取消被无视），
+                  // 且该 attempt 会永久停在 running —— 调用方看到「批次卡住 + 办公室有僵尸 attempt」。
+                  let rejectRetry: ((e: any) => void) | null = null;
+                  const retryInterruptPromise = new Promise<never>((_, reject) => { rejectRetry = reject; });
+                  void retryInterruptPromise.catch(() => { /* 已由 race / 归因记录消费 */ });
+                  /** 本 attempt 的唯一终态（finish 自身幂等：迟到结算绝不复写首次终态） */
+                  const closeRetry = (kind: "timeout" | "abort", message: string): void => {
+                    if (retryState.interrupt !== null) return;
+                    retryState.interrupt = { kind, message };
+                    if (timer2) { clearTimeout(timer2); timer2 = null; }
+                    try {
+                      retryState.finish?.(kind === "timeout" ? "timeout" : "aborted",
+                        kind === "timeout" ? "超时" : "已取消（父级 abort）");
+                    } catch { /* 观测失败不影响派发 */ }
+                    const err: any = new Error(message);
+                    err.batchFailFast = kind;
+                    if (rejectRetry) rejectRetry(err);
+                    if (!ac2.signal.aborted) ac2.abort();
+                  };
                   try {
-                    run2 = await spawnAgain(
+                    // strict 重写也是一次真实派发：走同一个观测工厂（attempt 递增），不留观测空洞。
+                    const spawnRetry = officeSpawn!(
                       buildPrompt("\n\n[契约重写] 上次输出未满足以下约束："
                         + check.errors.join("；") + "。请重新输出一个完整合法的 JSON 对象（不要解释）。"),
                       ac2.signal,
                     );
+                    // 迟到 receipt：竞速先撤走、spawn 后到 → 拿到即按已记录原因收口并释放，
+                    // 绝不留下无人持有的 running 关联（finish / dispose 均幂等）。
+                    void spawnRetry.then(
+                      (late: any) => {
+                        if (retryState.interrupt === null) return;
+                        try { late.finish(retryState.interrupt!.kind === "timeout" ? "timeout" : "aborted"); } catch { /* 观测失败 */ }
+                        try { void Promise.resolve().then(() => late.run?.dispose?.()).catch(() => { /* 已释放 */ }); } catch { /* 已释放 */ }
+                      },
+                      () => { /* spawn 抛错已由观测工厂内部 finish("failed") 收口 */ },
+                    );
+                    const observed2 = await spawnRetry;
+                    run2 = observed2.run;
+                    retryState.finish = observed2.finish;
+                    // spawn 期间就已中断（父取消 / 截止）：终态立刻补到真实 attempt 上，不留在 running
+                    if (retryState.interrupt !== null) {
+                      try { retryState.finish(retryState.interrupt.kind === "timeout" ? "timeout" : "aborted"); } catch { /* 观测失败 */ }
+                    }
                     run2.result.catch(() => {});
-                    // 超时预算沿用本 task 的同一墙钟预算（扣除已耗时）
+                    // 超时预算沿用本 task 的同一**绝对**墙钟截止（扣除已耗时，绝不因重写而延长）
                     const remaining2 = Math.max(0, wallClockBudgetMs - (Date.now() - startedAt));
                     const outcome2 = await Promise.race([
-                      run2.result,
-                      new Promise<never>((_, reject) => {
+                      // 中断已记录时，子 run 的（同步）结算一律折算成中断结论 —— 不让 AbortError 抢赢
+                      run2.result.then(
+                        (value: any) => (retryState.interrupt === null ? value : retryInterruptPromise),
+                        (error: any) => (retryState.interrupt === null ? Promise.reject(error) : retryInterruptPromise),
+                      ),
+                      retryInterruptPromise,
+                      new Promise<never>(() => {
+                        // 父级取消与截止走同一通道：父取消必须**立即**收尾，不等截止
+                        if (exec.signal) {
+                          if (exec.signal.aborted) {
+                            closeRetry("abort", "已取消：实际耗时 " + (Date.now() - startedAt) + "ms（父级 abort）");
+                            return;
+                          }
+                          const onParentAbort3 = (): void => {
+                            closeRetry("abort", "已取消：实际耗时 " + (Date.now() - startedAt) + "ms（父级 abort）");
+                          };
+                          exec.signal.addEventListener("abort", onParentAbort3, { once: true });
+                          retryState.abortOff = () => { try { exec.signal.removeEventListener("abort", onParentAbort3); } catch { /* 已释放 */ } };
+                        }
                         timer2 = setTimeout(() => {
-                          if (!ac2.signal.aborted) ac2.abort();
-                          reject(new Error("超时：实际耗时 " + (Date.now() - startedAt) + "ms（预算 " + wallClockBudgetMs + "ms）"));
+                          closeRetry("timeout", "超时：实际耗时 " + (Date.now() - startedAt) + "ms（预算 " + wallClockBudgetMs + "ms）");
                         }, remaining2);
                       }),
                     ]);
+                    // 竞速正常返回 → 本 attempt 的唯一终态先落地，再读内容（迟到结算已被幂等挡住）
+                    const stop2 = outcome2?.stopReason;
+                    try {
+                      retryState.finish(
+                        stop2 === "completed" ? "completed"
+                          : stop2 === "aborted" ? "aborted"
+                            : stop2 === "timeout" ? "timeout" : "failed",
+                        typeof stop2 === "string" ? stop2 : undefined,
+                      );
+                    } catch { /* 观测失败 */ }
                     if (outcome2?.stopReason === "completed") {
                       const retried = contentText(outcome2.output);
                       const recheck = validateContractText(retried, outputContract.schema);
@@ -1754,13 +2141,27 @@ export function createDelegateBatchTool(
                     // abort / 超时 / 启动失败：按既有失败语义**保留首次结果**并标记违约，
                     // 不让契约重写的失败把整条结果降级成 error（首版输出对调用方仍有价值）。
                     const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+                    // 中断已由 closeRetry 收口（终态已落地）；其余异常在这里补本 attempt 的唯一终态
+                    if (retryState.interrupt === null) {
+                      try { retryState.finish?.("failed", retryMessage); } catch { /* 观测失败 */ }
+                    }
                     ctx.logger?.warn?.(
                       "[cohub contract] " + taskId + " 契约重写未完成（按违约标记收口）："
                       + retryMessage,
                     );
                   } finally {
                     if (timer2) clearTimeout(timer2);
+                    if (retryState.abortOff) { try { retryState.abortOff(); } catch { /* 已释放 */ } }
                     if (off2) off2();
+                    // attempt 唯一的终态兜底（幂等）：中断 / spawn 抛错 / 宿主不结算，都在这里补一次，
+                    // 绝不让重写 attempt 永久停在 running（旧实现从不调用 retryState.finish）。
+                    try {
+                      if (retryState.interrupt !== null) {
+                        retryState.finish?.(retryState.interrupt.kind === "timeout" ? "timeout" : "aborted");
+                      } else {
+                        retryState.finish?.("failed", "契约重写未产生终态（兜底收尾）");
+                      }
+                    } catch { /* 观测失败 */ }
                     if (!ac2.signal.aborted) ac2.abort();
                     if (run2) { try { await run2.dispose?.(); } catch { /* 已释放 */ } }
                   }
@@ -1776,6 +2177,8 @@ export function createDelegateBatchTool(
               // 契约重写耗时不计入（重写是收尾补救，不改变「首版子代理何时完成」这一事实）；
               // 兜底 Date.now() 只服务 result 未 settle 的异常路径，不参与正常计时。
               const endedAt = timing.endedAt ?? Date.now();
+              // 办公室终态：真实完成（结算钩子已按 stopReason 分类，这里同值确认，幂等）。
+              officeFinish?.("completed", "completed");
               pushBatchEvent(taskEvents, {
                 taskId, phase: "completed", at: endedAt,
                 detail: "stopReason: completed · 输出 " + rawText.length + " 字符"
@@ -1803,6 +2206,12 @@ export function createDelegateBatchTool(
             } else {
               // 同上：非 completed 的 stopReason 也取 result settle 时刻（timeout/abort 时兜底当前时刻）
               const endedAt = timing.endedAt ?? Date.now();
+              // 办公室终态：按真实 stopReason 分类——宿主正常 resolve 的 "error" 绝不是 completed。
+              const officeStop = outcome?.stopReason;
+              officeFinish?.(
+                officeStop === "aborted" ? "aborted" : officeStop === "timeout" ? "timeout" : "failed",
+                typeof officeStop === "string" ? officeStop : undefined,
+              );
               // 兜底取真实错误（与 delegate 同口径）：宿主把失败归一成 stopReason="error" 时
               // 不产出 diagnostic，只能从结算对象残留的 error/message/cause 剥壳取值。
               // 事件 detail 仍走 describeFailureDetail（单行化 + ≤200：事件流不塞长文）；
@@ -1843,6 +2252,18 @@ export function createDelegateBatchTool(
             // 回退当前时刻（与改动前一致）。错误文案里的「实际耗时」是超时发生那一瞬的实时值，
             // 语义本就正确，保持不动。
             const endedAt = timing.endedAt ?? Date.now();
+            // 办公室终态收口（P6）：超时 / 父级取消在这里**先**结算，否则记录会永久停在 running
+            //（result 永不 settle 时闭包内的结算钩子根本不会触发，等于向办公室编造「一直在跑」）。
+            // 幂等：completed / 非 completed 已上报过的 attempt 由 finished 标志挡住，绝不覆盖首次终态。
+            const interruptKind = (e as any)?.batchFailFast;
+            officeFinish?.(
+              interruptKind === "timeout" ? "timeout"
+                : interruptKind === "abort" ? "aborted"
+                  : (!ac.signal.aborted && exec.signal?.aborted !== true) ? "failed" : "aborted",
+              interruptKind === "timeout" ? "超时"
+                : interruptKind === "abort" ? "已取消（父级 abort）"
+                  : undefined,
+            );
             // 事件 detail 仍走 describeFailureDetail（单行化 + ≤200：事件流不塞长文）；
             // **用户可见的 error 用完整原文**——多行 / 长堆栈原样保留，只经 maskSecrets 脱敏，
             // 不单行化、不截断（`startsWith("超时")` 的超时归类仍用单行化后的 message，不受影响）。
@@ -1972,7 +2393,13 @@ export function createDelegateBatchTool(
         }
       }
 
-      const finalText = statsLine + output + timelineText + formatDegradeNotes(allNotes);
+      // 尾段有界：task 时间线与逐任务降级提示都在 applyResultBudget **之后**拼接（预算裁剪切
+      // 不到它们，这正是它们不被裁掉的原因），代价是它们自己没有长度上界。这里补一档独立上限
+      //（默认 4000 字符 ≥ 现有正常最坏值 → 正常路径逐字不变）；statsLine / output / 失败原文
+      //（budgeted + failedBlock）不受影响。
+      const trailer = timelineText + formatDegradeNotes(allNotes);
+      const finalText = statsLine + output
+        + (budget.enabled ? clipDiagnosticTrailer(trailer, budget.diagnosticTrailerMaxChars).text : trailer);
 
       // 结构化返回载荷的**顶层可选 events**：execute 仍返回字符串（output.schema=string，
       // 宿主 render 走 String(value)，返回对象会退化成 "[object Object]"），

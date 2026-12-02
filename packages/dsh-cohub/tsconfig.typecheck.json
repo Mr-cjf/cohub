@@ -1,18 +1,24 @@
 {
+  // 生产源类型门禁。办公室上游闭包（src/client/office-upstream/*.tsx 与 vendor/claude-office）
+  // 是 React/DOM 代码：需要 dom lib + jsx:react + 最小 React ambient（types/react-ambient.d.ts）；
+  // vendor 是上游原文（UMD 风格的 React.* 与 import 类型混用），因此这里沿用主树口径
+  // 关闭 verbatimModuleSyntax，避免把上游风格改写成 type-only import。
+  // strict 系列保持不变，生产源码仍由全 strict 把关。
   "compilerOptions": {
     "strict": true,
     "noEmit": true,
     "module": "esnext",
     "moduleResolution": "bundler",
     "target": "esnext",
-    "lib": ["esnext"],
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "jsx": "react",
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
-    "verbatimModuleSyntax": true,
+    "verbatimModuleSyntax": false,
     "isolatedModules": true,
     "types": ["node"],
     "noUnusedLocals": false,
     "noUnusedParameters": false
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "src/client/office-upstream/**/*.tsx", "types/**/*.d.ts"]
 }

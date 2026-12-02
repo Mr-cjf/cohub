@@ -28,6 +28,11 @@
     "allowJs": true,
     "checkJs": false
   },
+  // 办公室（上游 vendor 闭包）测试是 JS 风格脚本，单独走 tsconfig.typecheck.office.json，
+  // 这里 exclude 掉，避免同一批文件被两套不同口径重复检查（该门禁补 dom lib + jsx:react）。
+  "exclude": [
+    "office-*.ts"
+  ],
   "include": [
     "*.ts",
     "types/*.ts"

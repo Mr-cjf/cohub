@@ -206,6 +206,99 @@ export const TIER_TOOLS: Readonly<Record<Tier, TierTools>> = {
   cordis: { deny: [...WRITE_DENY, ...UNIVERSAL_DENY] },
 };
 
+/**
+ * 写 / 执行能力工具名：**复用 READ_ONLY_DENY** 的判定口径（只读档被裁掉的那些工具即写能力）。
+ * 显式 tools 集只按此表判定是否具备写权限；表外名字一律不赋予写能力——未知不得借推断扩权。
+ * 双平台 shell 名都算：win32 上声明 tool-bash 的角色仍具执行能力。
+ */
+export const WRITE_CAPABLE_TOOLS: readonly string[] = [
+  "write",
+  "edit",
+  "bash",
+  "pwsh",
+  "create_worktree",
+  "workflow",
+];
+
+/** 规范化显式工具集：trim + 去空 + 去重（保持声明顺序） */
+export function normalizeToolNames(tools: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  for (const tool of tools ?? []) {
+    const name = typeof tool === "string" ? tool.trim() : "";
+    if (name.length > 0 && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** 显式工具集是否含写 / 执行能力（false = 该角色只可能只读） */
+export function hasWriteCapability(tools: readonly string[] | undefined): boolean {
+  return normalizeToolNames(tools).some((tool) => WRITE_CAPABLE_TOOLS.includes(tool));
+}
+
+/**
+ * 显式工具集 → 权限族档位（**只收紧，不放宽**）。
+ *   - 含任一平台 shell → rw-shell；
+ *   - 只含 write / edit 等非 shell 写工具 → rw；
+ *   - 不含任何写 / 执行能力 → ro。
+ * tools-only 角色（只写 tools、不写 tier）靠这条派生档位：此前它落到 tier=null，
+ * preset 按 rw-shell 兜底 → 一个「只给 web_search」的角色反而拿到 write/edit/shell。
+ */
+export function tierOfExplicitTools(tools: readonly string[] | undefined): Tier {
+  const names = normalizeToolNames(tools);
+  if (names.includes(SHELL_TOOL) || names.includes("bash") || names.includes("pwsh")) return "rw-shell";
+  return hasWriteCapability(names) ? "rw" : "ro";
+}
+
+/** 一次派发的**单一有效角色判定**：tier / 显式工具集 / 只读 出自同一次解析 */
+export interface EffectiveRolePolicy {
+  /** 生效档位；null = 无法判定（未知角色且无显式工具集），调用方决定兜底还是拒绝 */
+  readonly tier: Tier | null;
+  /** 生效的显式工具集（customRoles.tools > roleOverrides.tools；空 = 无显式声明） */
+  readonly tools?: readonly string[];
+  /** 是否只读目标（档位 ro/ro-net，或显式工具集不含任何写 / 执行能力） */
+  readonly readOnly: boolean;
+}
+
+/** 把「档位 + 显式工具集」归一成一次判定（**只收紧，不放宽**） */
+export function policyOf(baseTier: Tier | null, tools: readonly string[]): EffectiveRolePolicy {
+  const names = normalizeToolNames(tools);
+  if (names.length === 0) {
+    return { tier: baseTier, readOnly: baseTier === "ro" || baseTier === "ro-net" };
+  }
+  const writable = hasWriteCapability(names);
+  const tier = writable ? baseTier ?? tierOfExplicitTools(names) : baseTier === "ro-net" ? "ro-net" : "ro";
+  return { tier, tools: names, readOnly: tier === "ro" || tier === "ro-net" || !writable };
+}
+
+/**
+ * 解析一次派发的有效角色判定（纯函数）：**preset / toolFilter / 只读闸门读同一份结论**。
+ *
+ * 缺陷根因（本批修复）：这三处此前各自重新查档位，且都只拿到 customRoles、漏了
+ * roleOverrides，于是 `roleOverrides: [{ name: "co-fixer", tier: "ro" }]` 对 preset 与工具裁剪
+ * 完全不生效；tools-only 自定义角色则被判成 tier=null 而按 rw-shell 扩权。
+ *
+ * @param roleName - 被派发的角色名
+ * @param opts.customRoles - 自定义角色表（同名时 tier / tools 优先）
+ * @param opts.roleOverrides - 内置角色覆盖表
+ */
+export function resolveRolePolicy(
+  roleName: string | undefined,
+  opts: { customRoles?: readonly CustomRoleConfig[]; roleOverrides?: readonly RoleOverride[] } = {},
+): EffectiveRolePolicy {
+  const key = (roleName ?? "").trim();
+  const declared = normalizeToolNames(
+    opts.customRoles?.find((role) => (role?.name ?? "").trim() === key)?.tools
+      ?? findRoleOverride(key, opts.roleOverrides)?.tools,
+  );
+  return policyOf(resolveTier(key, opts.customRoles, opts.roleOverrides), declared);
+}
+
+/** 快照条目 → 有效角色判定（preset / toolFilter / 只读闸门共用，避免三处各自解析） */
+export function policyFromRole(role: { tier: Tier | null; tools?: readonly string[] } | undefined): EffectiveRolePolicy | undefined {
+  if (role === undefined) return undefined;
+  return policyOf(role.tier, role.tools ?? []);
+}
+
 /** 自定义角色（用户配置里的 role 定义）；只声明档位 / 类型解析需要的最小字段 */
 export interface RoleSpec {
   /** 角色名（与内置角色同名即覆盖内置） */
@@ -394,6 +487,11 @@ export function presetForTier(tier: Tier): string {
 
 /** 自定义角色运行时配置（Config.customRoles 的元素；schema 已保证 name/description/prompt/tier 必填） */
 export interface CustomRoleConfig extends RoleSpec {
+  /**
+   * 显式工具集（Config.customRoles[i].tools）：非空时**优先于档位推导**，与 RoleOverride.tools 同规则。
+   * 不带 tier 的 tools-only 角色靠它定权限，因此必须在快照里保留——不能被同名覆盖分支丢弃。
+   */
+  readonly tools?: readonly string[];
   /** 一句话职责（进技能目录 / 工具 description；缺省用兜底文案） */
   readonly description?: string;
   /** 该角色的任务指令：作为子代理 brief 注入（替代内置技能的 brief） */
@@ -1017,6 +1115,10 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
       : "用户自定义角色 " + name;
     // 优先级：customRoles 自身的 tier > 同名 override 的 tier > 内置表（resolveTier 即此顺序）。
     const tier = isTier(raw.tier) ? raw.tier : resolveTier(name, undefined, overrides);
+    // 显式工具集：customRoles.tools > 同名 override.tools（与 tier 同一优先级链）。
+    // tools-only 角色**必须**把工具集带进快照：否则派发层按 tier=null 猜档位，既裁不出只读闸门
+    // （resolveSkillToolFilter 落到 UNIVERSAL_DENY），也会被 resolveSkillAgentPreset 按 rw-shell 扩权。
+    const explicitTools = normalizeToolNames(raw.tools);
     const at = position.get(name);
     if (at === undefined) {
       position.set(name, roles.length);
@@ -1024,10 +1126,13 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
         skill: { name, description, brief: prompt, source: CUSTOM_ROLE_SOURCE, content: prompt },
         tier,
         builtin: false,
+        ...(explicitTools.length > 0 ? { tools: explicitTools } : {}),
       });
     } else {
       const prev = roles[at]!;
-      // 同名覆盖：用户给的 prompt 为空时回落内置 brief/content，绝不把角色指令清空
+      // 同名覆盖：用户给的 prompt 为空时回落内置 brief/content，绝不把角色指令清空；
+      // 工具集同理——custom 没写 tools 时保留先一步由 override 算出的工具集（此前这里会丢）。
+      const tools = explicitTools.length > 0 ? explicitTools : prev.tools;
       roles[at] = {
         skill: {
           ...prev.skill,
@@ -1037,6 +1142,7 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
         },
         tier,
         builtin: false,
+        ...(tools !== undefined && tools.length > 0 ? { tools } : {}),
       };
     }
   }

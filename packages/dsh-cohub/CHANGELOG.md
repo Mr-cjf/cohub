@@ -2,6 +2,31 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.33] - 2026-12-02
+
+### 新增
+
+- **办公室视图（Office）前端接线**：客户端接入全局办公室与世界坐标缩放，`apply(ctx, integrations)` 取得宿主集成，设置页 hooks 暴露 `cohubOffice` 与 `openOffice` / `closeOffice` / `refreshOffice` / `selectOfficeRoot` / `selectOfficeTeam` / `selectOfficeRole`；`dsh.client.inject` 追加 `@deepseek-ai/dsh-client-ui-sidebar-right`，会话右侧栏与全局两处入口共用同一控制器状态。
+- **上游原生闭包 `src/client/office-upstream/`**：`OfficeRoot`（上游 Claude-Office 冻结契约）+ `run-adapter` / `dispatch-adapter` 把 CoHub 的 roles / runs 投影成办公室角色与动作帧，`model-skins` 负责皮肤包映射，`animated-idle-skin` 在资格规则放行时播放 idle 片段、否则回退原生静态帧。整个闭包以 CJS 工厂形式由 `scripts/build-office-upstream.js` 产出 `lib/office-upstream.js`，再由 `scripts/build-client.js` 在 `var React = require("react");` 之后内联进客户端 factory——`react` / `react-dom` 一律 external，**只有宿主那一份 React**，不新增全局变量，也不打进第二份 React。
+- **原生 Claude-Office vendor（MIT）**：`vendor/claude-office/` 收录上游源码、127 项位图素材（59 PNG + 68 WebP，19,168,048 B）与 `LICENSE` / `NOTICE.md` / `UPSTREAM.md` / `PATCHES.md`。上游为 https://github.com/W17ant/Claude-Office，固定 commit `ff2b52f530ebaa30ca8a48445ec7384d1fbf43a6`（v1.3.0），素材许可 MIT，版权 `Copyright (c) 2026 W17ANT`。`NOTICE.md` 明确排除 Dunder Mifflin 粉丝皮、`public/sprites/office/**` 与主题台词，这些均未被收录。
+- **素材白名单 `assets.generated.json`**：由 `scripts/gen-office-assets.mjs` 扫描 `vendor/claude-office/public/` 生成，127 条，字段 `{path,mime,bytes,sha256,source:"upstream"}`，是 host 侧逐条精确 allowlist 路由的唯一事实来源（`src/office-upstream-assets.ts`）。清单与磁盘字节数、sha256 逐条一致，无未列入的多余文件。
+- **Office 皮肤与待机动作的支持范围**：本版可加载 DeepSeek 与 GPT 的本地正面站定待机素材（GPT 皮肤前后端均已接入）。Gemini 及其他角色本版无新增待机素材；AI 娘行走 / 工作仍按三视图切换，不是独立动作；默认原生角色保留既有步行动作。此条只说明已实现的支持范围，不构成包级真实 Web 环境的验收结论。
+- **`build:office` 脚本**：`bun run build:office` 单独产出原生闭包；`build` 链在 `build-client.js` 之前接入它，`build-client.js` 在闭包缺失、缺 `require("react")`、含 ESM 语法或锚点不存在时直接抛错，不产出会白屏的客户端。
+
+### 修复
+
+- **job 行标签解析与跨行 code mask**：后台结果文本的 `<summary>` / `<changes>` / `<verification>` 行标签改走 `jobContractMarkdown`，按行遮罩代码块后再判定，围栏内的标签不再被当作段落边界；`jobCodeMask` 同时服务整篇遮罩与逐行放行，跨行代码块内外口径一致，行内反引号与缩进代码同样不再泄漏标签。
+
+### 变更
+
+- **分发边界收紧**：`files` 只追加 `assets.generated.json` 与 `vendor/claude-office/{LICENSE,NOTICE.md,UPSTREAM.md,PATCHES.md,public}`。社区绘制的立绘图集与角色 idle 动画（`assets/office-community/`、`assets/office-character-animation/`）原画许可 unknown，**不进 npm 包、不进 git**，仅作为本地试用素材由 host 侧固定路由可选加载：目录缺失时三张图集与两条动画路由返回受控 404「暂无资源」，办公室其余功能照常运行，客户端也不发多余请求。
+- **设置与既有界面保持完整**：设置页、角色库、结果分区（摘要 / 变更 / 验证）、Markdown / 原始文本切换、compact 与会话内上下文整理、toolview 详情等既有能力不变；新增样式追加在既有样式之后，不覆盖原有规则。
+
+### 可验证性
+
+- 新增 `scripts/build-office-upstream.js`、`scripts/gen-office-assets.mjs` 与 `build:office` 脚本，均为可复现构建步骤（`bun run build` 全链：生成技能 → 生成角色目录 → schema 校验 → host/co-cordis 打包 → 原生闭包 → 客户端内联）。
+- 办公室前端的 TypeScript 类型检查入口（`typecheck:office` + `test/tsconfig.typecheck.office.json`，以及 `tsconfig.typecheck.json` 的 `lib` / `jsx` / `include` 调整）随 `test/office-port/*` 用例一起，由后端改动方统一落地；本版不声明会指向缺失配置的脚本。
+
 ## [0.13.32] - 2026-12-01
 
 ### 新增

@@ -89,18 +89,51 @@ if (endMatch.index < beginMatch.index) {
 const block = `    const ROLE_CATALOG = ${jsonText};`;
 let outputText =
   `${source.slice(0, beginMatch.index + beginMatch[0].length)}\n${block}\n    ${source.slice(endMatch.index)}`;
-const compactPath = resolve(root, "src/client/compact-confirmation.js");
-const compactMarker = /\/\/ BEGIN COMPACT_CONFIRMATION[\s\S]*?\/\/ END COMPACT_CONFIRMATION/;
-if (!compactMarker.test(outputText)) throw new Error("缺少 COMPACT_CONFIRMATION 拼装标记");
-outputText = outputText.replace(compactMarker, () => readFileSync(compactPath, "utf8"));
 if (outputText.includes("const ROLE_CATALOG = { tiers: {}, roles: {}, builtinTeams: [] };")) {
   throw new Error("构建失败：占位块未被替换，产物会呈现空目录");
 }
 
+// ── 2b. 内联压缩确认弹窗脚本（COMPACT_CONFIRMATION）─────────────────────────
+const compactPath = resolve(root, "src/client/compact-confirmation.js");
+const compactMarker = /\/\/ BEGIN COMPACT_CONFIRMATION[\s\S]*?\/\/ END COMPACT_CONFIRMATION/;
+if (!existsSync(compactPath)) throw new Error(`构建失败：缺少压缩确认脚本 ${compactPath}`);
+if (!compactMarker.test(outputText)) throw new Error("缺少 COMPACT_CONFIRMATION 拼装标记");
+outputText = outputText.replace(compactMarker, () => readFileSync(compactPath, "utf8"));
+
+// ── 3. 内联上游办公室闭包（OfficeUpstream）─────────────────────────────────
+// 拼接点：factory 内 `var React = require("react");` 之后。这样 IIFE 里的
+// require("react") 落到宿主 require 上，只有一份 React，生产无新全局。
+// 默认入口依赖原生闭包；缺失时必须阻止产出白屏客户端。
+const officeBundlePath = resolve(root, "lib/office-upstream.js");
+let finalText = outputText;
+let withOffice = false;
+if (!existsSync(officeBundlePath)) throw new Error("构建失败：缺少原生闭包，请先 bun run build:office");
+if (existsSync(officeBundlePath)) {
+  const reactAnchor = '    var React = require("react");';
+  const anchorAt = finalText.indexOf(reactAnchor);
+  if (anchorAt < 0) {
+    throw new Error(`构建失败：客户端源缺少 \`${reactAnchor}\`，无法内联 OfficeUpstream`);
+  }
+  const officeBundle = readFileSync(officeBundlePath, "utf8");
+  if (!officeBundle.includes("var OfficeUpstream = (function () {")) {
+    throw new Error("构建失败：lib/office-upstream.js 不是预期的 CJS 包装（请重跑 bun run build:office）");
+  }
+  if (!/require\(["']react["']\)/.test(officeBundle)) {
+    throw new Error("构建失败：办公室闭包没有 require('react')，疑似打进了第二份 React");
+  }
+  if (/^\s*(?:import|export)\s/m.test(officeBundle)) {
+    throw new Error("构建失败：办公室闭包含 ESM 语法，无法内联进 factory");
+  }
+  const insertAt = anchorAt + reactAnchor.length;
+  finalText = `${finalText.slice(0, insertAt)}\n${officeBundle}${finalText.slice(insertAt)}`;
+  withOffice = true;
+}
+
 mkdirSync(dirname(output), { recursive: true });
-writeFileSync(output, outputText, "utf8");
+writeFileSync(output, finalText, "utf8");
 
 console.log(
-  `✅ built ${output}（${Buffer.byteLength(outputText, "utf8")} 字节；` +
-    `${roleNames.length} 角色包含 content 全文；generatedAt=${generatedAt}）`,
+  `✅ built ${output}（${Buffer.byteLength(finalText, "utf8")} 字节；` +
+    `${roleNames.length} 角色包含 content 全文；generatedAt=${generatedAt}；` +
+    `${withOffice ? "已内联 OfficeUpstream 上游原生闭包" : "未内联 OfficeUpstream（先跑 bun run build:office）"}）`,
 );

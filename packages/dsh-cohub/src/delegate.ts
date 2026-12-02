@@ -1,3 +1,4 @@
+import { evaluateInheritanceGate, shouldRetryWithoutPreset } from "./delegate-preset-gate.ts";
 // dsh-port/src/delegate.ts —— 专职代理委派工具（核心）
 // 按 skill 名路由到配置的 provider/model，并自动注入该 skill 的精简指令（brief）后 spawn 子代理。
 // 子代理不继承父上下文，因此 prompt 必须自包含（skill 精简指令 + 执行器环境契约（可选）+ 用户具体任务）。
@@ -27,13 +28,16 @@ import {
   isReadOnlyTier,
   isReadOnlyTierPresetId,
   isRoleAllowed,
+  policyFromRole,
   presetForTier,
+  resolveRolePolicy,
   resolveSkillSnapshot,
   resolveTeamFilter,
   resolveTier,
   TIER_TOOLS,
   type CustomRoleConfig,
   type ParentComposition,
+  type EffectiveRolePolicy,
   type ResolvedRole,
   type RoleOverride,
   type SkillSnapshot,
@@ -48,12 +52,16 @@ import {
   applyResultBudget,
   approxTokens,
   budgetResultWithSpill,
+  clipDiagnosticTrailer,
   resolveResultBudget,
   resolveSkillResultMaxChars,
   type ResultBudgetConfig,
 } from "./result-budget.ts";
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
 import { assertDualActivationSpec, describeActivationContractError } from "./contract-probe.ts";
+import { resolveRootSessionId } from "./review-collector.ts";
+import type { OfficeRunModel } from "./office-store.ts";
+import { cleanModelToken } from "./office-store.ts";
 import {
   resolveOutputContract,
   describeContractForPrompt,
@@ -158,12 +166,111 @@ export interface DelegateAttemptRecord {
   endedAt: number;
   outcome: "completed" | "failed" | "timeout" | "aborted";
   stopReason?: string;
+  /** 本次派发的唯一标识：observer 用它精确对齐 start/bind/finish，不按 skill+attempt 匹配。 */
+  dispatchId?: string;
+  /** 根会话（有血缘证据时上溯到真根）；未带时由 observer 兜底。 */
+  rootSessionId?: string;
+  /** 真实解析到的团队 id（未配置团队时 undefined）。 */
+  teamId?: string;
+  /** 本次派发实际交给 startActivation 的模型身份（只读元数据）。 */
+  model?: OfficeRunModel;
+}
+/** attempt 起点记录（P6 办公室）：spawn 之前就产生，用于显示 starting。 */
+export interface DelegateAttemptStartRecord {
+  skill: string;
+  attempt: number;
+  rootSessionId: string;
+  parentSessionId: string;
+  /** 已有任务短标题（角色名/调用方给的短标题），不承载完整 prompt。 */
+  task: string;
+  startedAt: number;
+  /** 本次派发的唯一标识（start / bind / finish 共用同一个）。 */
+  dispatchId?: string;
+  /** 真实解析到的团队 id。 */
+  teamId?: string;
+  /** 本次派发实际交给 startActivation 的模型身份（只读元数据，五个字段封顶）。 */
+  model?: OfficeRunModel;
+}
+
+/**
+ * 把「本次真的交给 startActivation 的 spec.agentOptions」翻译成 run.model 只读元数据。
+ *
+ * 取值纪律：
+ * - 只取 `provider` / `model` 两个身份字段——绝不含 endpoint / API key / token / 完整配置；
+ * - `source`：给出模型 id（`agentOptions.model`）才算 `activation`；没有 id 就是
+ *   `inherited-unresolved`（模型继承父会话，具体 id 本包解析不出来，绝不编造）；
+ * - `fallback: "catalog"`：仅当路由没配 model、实际用了 provider 目录首选模型时才标
+ *   （没有 provider 目录回退就不可能出现 model 字段，所以这就是唯一的证据口径）；
+ * - `inference: "unknown"`：宿主对最终推理是否再降级 / 别名转接，本包无从证实。
+ *
+ * provider 未注册（路由整条作废）时 buildAgentOptions 返回 undefined，
+ * 这里自然落到 `inherited-unresolved` —— 与真实派发行为一致。
+ */
+export function resolveActivationModel(
+  agentOptions: Record<string, unknown> | undefined,
+  route?: SkillRouteConfig,
+): OfficeRunModel {
+  const provider = cleanModelToken(agentOptions?.provider);
+  const id = cleanModelToken(agentOptions?.model);
+  if (id === undefined) {
+    return provider === undefined
+      ? { source: "inherited-unresolved", inference: "unknown" }
+      : { provider, source: "inherited-unresolved", inference: "unknown" };
+  }
+  const model: OfficeRunModel = { source: "activation", inference: "unknown" };
+  if (provider !== undefined) model.provider = provider;
+  model.id = id;
+  if (cleanModelToken(route?.model) === undefined) model.fallback = "catalog";
+  return model;
+}
+/** 绑定真实子会话 id 的时刻（startActivation 回执后）。 */
+export interface DelegateAttemptBindRecord {
+  skill: string;
+  attempt: number;
+  childSessionId: string;
+  /** 与 onAttemptStart 同一个 dispatchId。 */
+  dispatchId?: string;
 }
 /** 可选观测者：不传 = 完全零行为变化（所有调用点仅在非空时才执行）。 */
-export interface DelegateObserver { onAttempt?(r: DelegateAttemptRecord): void }
+export interface DelegateObserver {
+  onAttempt?(r: DelegateAttemptRecord): void;
+  /** 派发开始（spawn 前）；缺省 = 零行为变化。 */
+  onAttemptStart?(r: DelegateAttemptStartRecord): void;
+  /** 拿到真实 childSessionId 的时刻；缺省 = 零行为变化。 */
+  onAttemptBind?(r: DelegateAttemptBindRecord): void;
+  /** 观测者默认团队 id（真实团队应随事件 record.teamId 传入；缺省 undefined = 无团队）。 */
+  teamId?: string;
+}
+
+/**
+ * 本次派发的唯一 dispatchId（模块级单调序号 + 时间戳）：observer 用它精确定位记录，
+ * 不依赖用户 task.id，也不依赖 (skill, attempt) 的队列顺序。
+ */
+let officeDispatchSeq = 0;
+export function nextOfficeDispatchId(prefix: string): string {
+  officeDispatchSeq += 1;
+  return prefix + "-" + Date.now().toString(36) + "-" + officeDispatchSeq.toString(36);
+}
+
+/**
+ * 根会话判定：有 header.parentSession 血缘证据时上溯到真根（复用 review-collector 的共用判定），
+ * 拿不到证据就停在调用会话本身——绝不把「未经验证的父 id」直接当根。
+ */
+export function resolveOfficeRootSessionId(parent: any): string {
+  const session = parent?.session;
+  const selfId = String(session?.header?.id ?? "");
+  if (selfId === "") return "";
+  return resolveRootSessionId(selfId, (id) => {
+    if (id !== selfId) return null;
+    const up = session?.header?.parentSession;
+    return typeof up === "string" && up.length > 0 ? up : null;
+  });
+}
 
 /** delegate 工具配置（来自插件 Config 的 delegateEnvContract / delegateRetry；未配置时用内置保守默认） */
 export interface DelegateConfig {
+  /** P6（办公室）观测者：宿主注入；缺省 = 完全零行为变化。 */
+  observer?: DelegateObserver;
   /** P1-1 执行器环境契约注入：默认开、可关闭、文本可覆盖 */
   delegateEnvContract?: {
     enabled?: boolean;
@@ -212,8 +319,9 @@ export interface DelegateConfig {
   /** 当前团队 id（Config.activeTeam 透传）：空串 = 不限制；指向不存在的团队同样视为不限制。 */
   activeTeam?: string;
   /** 后台 job 模式（background delegate）：默认关闭 → 完全保持前台同步行为。
-   *  开启后 delegate 把这次运行注册为 DSH 后台 job 并立即返回 jobId，
-   *  主代理用 job_output 取结果（或等完成时自动唤醒），等待期间可并行推进其他工作。
+   *  开启后 delegate 把这次运行注册为 DSH 后台 job 并立即返回 jobId；
+   *  主代理默认等完成通知（完成通知与空闲唤醒由宿主及其配置决定，不承诺次数），
+   *  需要正文时非阻塞 job_output 读一次，显式阻塞依赖才 wait: true。等待期间可并行推进其他工作。
    *  jobs 服务不可用 / start() 拒绝时自动降级回前台同步（对该次调用完全透明）。 */
   delegateBackground?: {
     /** 缺省判定总开关：**只影响「未显式传 background」的那一档**
@@ -242,6 +350,32 @@ export const PARALLEL_TOOL_DISCIPLINE =
   + "否则其后调用另起一组、并发度归零（[read, bash, read] 并发度=1，[read, read, read, bash] 并发度=3）。"
   + "④ 不要依赖平台真并发：需要 N 个互不依赖的子任务时，优先用 delegate_batch"
   + "（内部 Promise.allSettled，不依赖 agent loop 调度；该工具可用时）。";
+
+/**
+ * 解析本次派发使用的**实时**角色表（customRoles / roleOverrides）。
+ *
+ * 单一出口：`createDelegateTool` / `createDelegateBatchTool` 每次 execute 只调一次，
+ * 单发、前台批量、后台批量都从这同一份结果继续往下走，避免三条路径各自读静态 config 而分叉。
+ *
+ * 读法优先级（缺一不可）：
+ *   1. `settingsNow.customRoles` / `settingsNow.roleOverrides` —— 插件 `currentSettings()`
+ *      每次 execute 现读的 volatile 快照（与 schedule / teams 同一出口，热改即生效）；
+ *   2. 静态 `config.customRoles` / `config.roleOverrides` —— 注册时 `readVolatile` 的快照值，
+ *      兼容不传 getSettings 的既有调用方（行为与改动前逐字一致）；
+ *   3. 逐字段回落：某一层只覆盖其中一个字段时，另一个继续往下一层取。
+ *
+ * **空数组是有效值**：`[]` 表示「用户清空了自定义角色 / 覆盖表」，必须原样使用；
+ * 只有 `undefined` / `null`（字段根本不存在）才回落下一层 —— 用 `??` 而不是 `||`。
+ */
+export function resolveRoleTables(config?: DelegateConfig, settingsNow?: any): {
+  customRoles: readonly CustomRoleConfig[] | undefined;
+  roleOverrides: readonly RoleOverride[] | undefined;
+} {
+  return {
+    customRoles: settingsNow?.customRoles ?? config?.customRoles,
+    roleOverrides: settingsNow?.roleOverrides ?? config?.roleOverrides,
+  };
+}
 
 /** delegate 委派时注入子代理的统一 persona 文本 */
 export const DELEGATE_PERSONA = "你是被委派的专职代理：严格遵循任务消息中的角色定义、关键约束、输出格式与工具指令，并完成末尾的具体任务。"
@@ -318,6 +452,8 @@ export const DEFAULT_FALLBACK_SKILL = "co-fixer";
  * @param enabled - 总开关（Config.toolFilter.enabled，默认 true）。
  * @param logger - 可选日志器（仅用于 warn）。
  * @param customRoles - 自定义角色表（其 tier 覆盖内置）；缺省 = 仅内置角色。
+ * @param roleOverrides - 内置角色字段级覆盖表（tier / tools）；缺省 = 无覆盖。
+ * @param policy - 调用方已解析的有效判定（与 preset 读同一份）；缺省 = 本函数自行解析。
  * @returns filter；undefined 表示不裁剪。
  */
 export function resolveSkillToolFilter(
@@ -325,6 +461,8 @@ export function resolveSkillToolFilter(
   enabled = true,
   logger?: { warn?: (...args: unknown[]) => void },
   customRoles?: readonly CustomRoleConfig[],
+  roleOverrides?: readonly RoleOverride[],
+  policy?: EffectiveRolePolicy,
 ): { deny: string[] } | undefined {
   if (!enabled) return undefined;
   try {
@@ -332,8 +470,10 @@ export function resolveSkillToolFilter(
     // co-orchestrator 本身是委派发起方，被委派时保留全部工具；名字不在已知表里
     // （拼错 / 新增 skill）时只裁通用项——宁可少裁，不可炸链。
     if (key === "co-orchestrator") return undefined;
-    const tier = resolveTier(key, customRoles);
-    const base = tier === null ? UNIVERSAL_DENY : TIER_TOOLS[tier].deny;
+    // 单一有效判定：调用方传入的那份 policy 优先（与 preset 同源）；否则自行解析
+    // （customRoles + roleOverrides 一起看；tools-only 角色按显式工具集收紧到只读档）。
+    const effective = policy ?? resolveRolePolicy(key, { customRoles, roleOverrides });
+    const base = effective.tier === null ? UNIVERSAL_DENY : TIER_TOOLS[effective.tier].deny;
     const deny = [...new Set<string>([...base, ...UNIVERSAL_DENY])];
     return deny.length > 0 ? { deny } : undefined;
   } catch (error) {
@@ -387,6 +527,8 @@ export const CORDIS_PRESET = "cohub-cordis";
  * @param enabled - 总开关（Config.delegateSubagentPreset.enabled，默认 true）。
  * @param customRoles - 自定义角色表（其 tier 覆盖内置）；缺省 = 仅内置角色。
  * @param _logger - 保留参数（签名不变以免破坏调用点）。
+ * @param roleOverrides - 内置角色字段级覆盖表（tier / tools）；缺省 = 无覆盖。
+ * @param policy - 调用方已解析的有效判定（与 toolFilter 读同一份）；缺省 = 本函数自行解析。
  * @returns preset id；undefined 表示不指定（继承父组合）。
  */
 export function resolveSkillAgentPreset(
@@ -394,13 +536,17 @@ export function resolveSkillAgentPreset(
   enabled = true,
   customRoles?: readonly CustomRoleConfig[],
   _logger?: { warn?: (...args: unknown[]) => void },
+  roleOverrides?: readonly RoleOverride[],
+  policy?: EffectiveRolePolicy,
 ): string | undefined {
   if (!enabled) return undefined;
   const key = (skillName ?? "").trim();
   // co-orchestrator 是委派发起方，被委派时继承父组合（不裁剪、不挂 preset）
   if (key === "co-orchestrator") return undefined;
-  const tier = resolveTier(key, customRoles);
-  return presetForTier(tier ?? "rw-shell");
+  // 与 toolFilter / 只读闸门读**同一份**判定：漏 roleOverrides 会把被覆盖成 ro 的内置角色
+  // 仍挂到写类 preset（preset 层挂的工具决定实际写能力，工具裁剪只是第二层保险）。
+  const effective = policy ?? resolveRolePolicy(key, { customRoles, roleOverrides });
+  return presetForTier(effective.tier ?? "rw-shell");
 }
 
 /**
@@ -697,6 +843,13 @@ export async function startSubagentRun(
   spec: SpawnRunSpec,
 ): Promise<SubagentRunHandle> {
   const composition = spec.parentComposition;
+  // 闸门输入：无 preset / 只读任务的硬拒绝与「去 preset 重试一次」共用同一份判定输入
+  const gateInput = {
+    label: spec.label,
+    ...(composition === undefined ? {} : { composition }),
+    ...(spec.taskTier === undefined ? {} : { taskTier: spec.taskTier }),
+    ...(spec.agentPreset === undefined ? {} : { agentPreset: spec.agentPreset }),
+  };
   // 本次子任务是否只读（ro / ro-net）：只读任务的隐式继承**一律禁止**——父组合即使是执行型，
   // 继承也会让只读子代理凭空拿到写盘 / shell（权限升级）。判定只依据真实 resolved tier 与
   // 确切只读 preset id，不看 prompt，也不依赖 delegateSubagentPreset 是否开启。
@@ -724,15 +877,20 @@ export async function startSubagentRun(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const aborted = spec.signal?.aborted === true || /abort/i.test(message);
-    // 非 preset 类错误 / 中止 → 原样抛出（不掩盖真实故障）
-    if (aborted || !PRESET_REJECTED.test(message)) throw error;
-    // 裁剪未能施加时子代理**已经创建**（applyChildToolFilterDirectly 内部已 dispose）：
-    // 这条通道绝不重试，否则等于对同一次派发重复启动（并且会掩盖真正的权限边界故障）。
-    if (isToolFilterEnforced(error)) throw error;
+    // 早退三态（原样抛出，绝不包装、绝不重复启动子代理）：
+    //   ① 中止 —— 不能把父轮次取消伪装成 preset 故障；
+    //   ② 非 preset 类错误 —— 真实故障，包装成「preset 不可用」只会掩盖它；
+    //   ③ 裁剪未能施加 —— 子代理**已经创建**（applyChildToolFilterDirectly 内部已 dispose），
+    //      这条通道绝不重试，否则等于对同一次派发重复启动（并掩盖真正的权限边界故障）。
+    // 其余**确认是 preset 被拒**的错误不再直接上抛裸宿主错误：能否「去 preset 继承父组合」
+    // 重试一次由 shouldRetryWithoutPreset 判定，不可重试的（只读任务 / 纯调度 / 只读 / 未知父）
+    // 一律走下面的 fail-closed 分支包装成 PresetUnavailableError（正式失败，不宽权降级）。
+    if (aborted || !PRESET_REJECTED.test(message) || isToolFilterEnforced(error)) throw error;
     const reason = describeDegradeReason(error);
     // ① 可证明的执行型父 + 任务本身不是只读：恢复「去掉 preset 继承父组合」重试，恰好一次。
     //    只读任务绝不能走这条：去掉只读档位 = 让只读任务继承执行型父的全量写权限。
-    if (composition === "exec" && !readOnlyTarget) {
+    //    纯调度 / 只读 / 取不到身份的父同样不走：继承父组合只会让子代理拿到没有执行工具的空壳。
+    if (shouldRetryWithoutPreset(gateInput, error)) {
       upsertDegradeNote(spec.degradeNotes, {
         id: "preset",
         what: "子代理 preset 不可用",
@@ -2379,6 +2537,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     // 子代理独立精简 preset：默认开启（settings 优先，config 兜底；缺省 true = 新行为）
     const presetCfg = settingsNow.delegateSubagentPreset ?? config.delegateSubagentPreset;
     const subagentPresetEnabled = presetCfg?.enabled ?? true;
+    // 角色表（customRoles / roleOverrides）：**每次 execute 只读一次**，本次派发的技能快照、
+    // 工具裁剪、preset、团队过滤全部用这同一份已解析快照 —— 三条路径（单发 / 前台批 / 后台批）
+    // 不再各自回头读静态 config，也就不会出现「快照看到新角色、preset 还是旧档位」的错配。
+    // 空数组是有效值（用户清空自定义角色）→ 原样使用，绝不 `||` 回落旧配置。
+    const roleTables = resolveRoleTables(config, settingsNow);
     // 团队过滤（Config.teams / activeTeam）：settings 优先，config 兜底。activeTeam 为空 →
     // 不限制（isRoleAllowed 恒 true），因此未配置团队的部署行为与接线前逐字一致。
     // T3：自定义角色表 / 角色覆盖同样 settings 优先、config 兜底。生产接线（index.ts 的
@@ -2393,7 +2556,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       roleOverrides,
       disabledSkills: config.disabledSkills,
     };
-    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides };
+    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables };
   }
 
   // P3-2（N1）：环境契约持久化配置归一（默认 auto；无缓存时行为不变；读写失败静默降级）
@@ -2432,6 +2595,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     ) {
       const parent = exec?.agent;
       if (!parent) throw new Error("delegate requires a calling agent (exec.agent was undefined)");
+      // P6（办公室）：宿主可经 config.observer 注入观测者；执行器形参优先，缺省时回落。
+      if (!observer) observer = (config as any)?.observer as DelegateObserver | undefined;
 
       // 嵌套委派守卫：depth ≥ MAX_DELEGATION_DEPTH（自己就是子代理）时直接拒绝，不再 spawn。
       // 拒绝必须是硬失败（抛错）——返回成功文本会让子代理误以为已派出，继续等一个不存在的子代理。
@@ -2451,7 +2616,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
-      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides } = resolveRuntimeConfig();
+      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
         + " wallMs=" + (schedule?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS));
@@ -2459,7 +2624,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       // ① 按 skill 名在**统一技能快照**（内置 ∪ config.customRoles）里匹配 + 查找路由配置。
       //    快照每次 execute 重建：customRoles 是 volatile 配置，热改后下一次派发即生效。
       const skillSnapshot = resolveSkillSnapshot({
-        customRoles: config.customRoles,
+        customRoles: roleTables.customRoles,
+        roleOverrides: roleTables.roleOverrides,
         disabledSkills: config.disabledSkills,
       });
       const { skill, role: skillRole, route, fallback: skillFallback, note: skillNote } =
@@ -2527,13 +2693,26 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         (note) => upsertDegradeNote(degradeNotes, note),
       );
 
+      // ④a' 模型身份（只读元数据）：取本次实际交给 startActivation 的 spec.agentOptions，
+      //     不含 endpoint / API key / token / 完整配置；派生不出模型 id 就记「继承未解析」，
+      //     绝不把 activation 谎称最终推理实证（inference 恒 unknown）。
+      const officeModel = resolveActivationModel(agentOptions, route);
+
       // ④b P1-1 子代理工具表裁剪：skill 名 → resolveTier → TIER_TOOLS[tier] 的 deny（开关默认开；
-      //     构造失败已在 resolveSkillToolFilter 内 fail-soft 成 undefined = 全量工具）
+      //     构造失败已在 resolveSkillToolFilter 内 fail-soft 成 undefined = 全量工具）。
+      //     角色表取本次 execute 已解析的 roleTables（不是注册时的静态 config）：
+      //     否则设置页把 co-fixer 覆盖成 ro 后，快照已是 ro 而裁剪仍按旧的写类档位算。
+      // ④a″ 一次解析有效角色判定（档位 + 显式工具集）：其后的 preset / 工具裁剪 / 只读闸门
+      //      全部读**同一份**结论。tools-only 角色（只写 tools、不写 tier）此前 tier=null，
+      //      闸门按「非只读」放行，开关一关就继承父代理的写盘 / shell（权限升级）。
+      const rolePolicy = policyFromRole(skillRole);
       const toolFilter = resolveSkillToolFilter(
         skill.name,
         config.toolFilter?.enabled ?? true,
         ctx.logger,
-        config.customRoles,
+        roleTables.customRoles,
+        roleTables.roleOverrides,
+        rolePolicy,
       );
 
       // ①b skill 名未匹配 / skill 缺失兜底：resolveSkillAndRoute 已把原因写进 note，
@@ -2558,11 +2737,14 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         subagentPresetEnabled,
         customRoles,
         ctx.logger,
+        roleTables.roleOverrides,
+        rolePolicy,
       );
-      // ④c″ 本次子任务的真实档位（roleOverrides 已在 skillRole.tier 合并）：只读任务（ro / ro-net）
-      //      即使父组合可证明是执行型，也不允许隐式继承——否则只读任务会凭空拿到写盘 / shell。
-      //      config 关闭 / preset 解析不出时也要带上，startSubagentRun 据此 fail-closed。
-      const taskTier = skillRole?.tier ?? null;
+      // ④c″ 本次子任务的真实档位（**同一份**有效判定）：只读任务（ro / ro-net，含 tools-only
+      //      角色派生出的只读档）即使父组合可证明是执行型，也不允许隐式继承——否则只读任务
+      //      会凭空拿到写盘 / shell。config 关闭 / preset 解析不出时也要带上，startSubagentRun
+      //      据此 fail-closed。
+      const taskTier = rolePolicy?.tier ?? null;
       const readOnlyTarget = isReadOnlyTier(taskTier) || isReadOnlyTierPresetId(String(agentPreset ?? ""));
       // ④c′ T3：拿不到独立子预设（开关关闭 / co-orchestrator）时，只有可证明的执行型父才允许
       //      隐式继承父组合。纯调度父 / 只读父 / 取不到身份的父在**创建子代理之前**就报可操作错误
@@ -2623,6 +2805,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           // 统一经 reportAttempt 上报，observer 缺省时该函数立即 return（零行为变化）。
           const attemptStartedAt = Date.now();
           const attemptNo = attempt + 1;
+          const dispatchId = nextOfficeDispatchId("delegate");
+          const officeRootId = resolveOfficeRootSessionId(parent);
+          const officeTeamId = teamScope.team?.id;
           const reportAttempt = (
             childSessionId: string,
             outcome: DelegateAttemptRecord["outcome"],
@@ -2639,6 +2824,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 endedAt: Date.now(),
                 outcome,
                 ...(stopReason === undefined ? {} : { stopReason }),
+                dispatchId,
+                rootSessionId: officeRootId,
+                ...(officeTeamId === undefined ? {} : { teamId: officeTeamId }),
+                model: officeModel,
               });
             } catch (error) {
               // 观测者抛错绝不能中断委派：只 warn，调用方的返回/抛错路径保持原样
@@ -2647,6 +2836,37 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             }
           };
           const stallNote = stallState.last ? "；停滞诊断：" + stallState.last.diagnostics : "";
+          // P6（办公室）：起点与绑定钩子。observer 缺省 / 无新方法时零行为变化。
+          // 任务短标题只用角色名/短标签，**不收集 prompt**（首行也可能含密钥或内部路径）。
+          const officeTask = skill.name;
+          const reportAttemptStart = (): void => {
+            if (!observer?.onAttemptStart) return;
+            try {
+              observer.onAttemptStart({
+                skill: skill.name,
+                attempt: attemptNo,
+                rootSessionId: officeRootId,
+                parentSessionId: officeRootId,
+                task: officeTask,
+                startedAt: attemptStartedAt,
+                dispatchId,
+                ...(officeTeamId === undefined ? {} : { teamId: officeTeamId }),
+                model: officeModel,
+              });
+            } catch (error) {
+              ctx.logger?.warn?.("[cohub observer] onAttemptStart 抛出异常（已忽略）："
+                + String((error as any)?.message ?? error));
+            }
+          };
+          const reportAttemptBind = (childSessionId: string): void => {
+            if (!observer?.onAttemptBind) return;
+            try {
+              observer.onAttemptBind({ skill: skill.name, attempt: attemptNo, childSessionId, dispatchId });
+            } catch (error) {
+              ctx.logger?.warn?.("[cohub observer] onAttemptBind 抛出异常（已忽略）："
+                + String((error as any)?.message ?? error));
+            }
+          };
           // 波3：契约重写迭代用专属说明（优先于中止重试说明——两者语义不同，不能混读）
           const retryNote = contractRewriteNote.length > 0 ? contractRewriteNote : attempt > 0
             ? "\n\n[重试 #" + attempt + "] 上一次执行中止，原因：" + lastReason
@@ -2656,10 +2876,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             : "";
           const promptText = buildDelegatePrompt({
             skill,
-            // Graphify 短提示按**实际最终档位**定权限：skillRole.tier 已合并 customRoles /
-            // roleOverrides（resolveSkillSnapshot），故把 co-fixer 覆盖成 ro 后不会仍提示 refresh。
-            // skillRole 缺失时省略该键 → 提示层回退内置档位，行为与接线前一致。
-            ...(skillRole === undefined ? {} : { tier: skillRole.tier }),
+            // Graphify 短提示按**实际最终档位**定权限：读本次唯一那份有效判定（rolePolicy，
+            // 含 customRoles / roleOverrides / tools-only 派生档），故把 co-fixer 覆盖成 ro
+            // 或给一个 tools-only 角色后不会仍提示 refresh。
+            // 判定缺失时省略该键 → 提示层回退内置档位，行为与接线前一致。
+            ...(rolePolicy === undefined ? {} : { tier: rolePolicy.tier }),
             // 自定义角色：注入其 prompt 作为角色指令（brief）；内置角色不传 → 逐字不变
             ...(skillRole !== undefined && !skillRole.builtin && skillRole.skill.brief.length > 0
               ? { customPrompt: skillRole.skill.brief }
@@ -2716,7 +2937,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
 
           // ⑦ spawn 子代理（startSubagentRun → startActivation；本包只支持 0.2.2-rc.1+，
           //    provider 参数是 transport 名，固定 "spawn"；agentOptions.provider 才是 LLM 供应商名，别搞混）
+          // T3（隔离增量）：调用前可判定的硬拒绝——早于 reportAttemptStart / 子代理创建
+          // 父组合沿用本次 execute 已判定的一份（含 teams / customRoles 快照），不在此重算
+          const presetGate = evaluateInheritanceGate({
+            label: "delegate:" + skillTag,
+            composition: parentComposition,
+            ...(taskTier === null ? {} : { taskTier }),
+            ...(agentPreset === undefined ? {} : { agentPreset }),
+          });
+          if (!presetGate.ok) {
+            ctx.logger?.warn?.("[cohub preset] " + presetGate.error.message);
+            throw presetGate.error;
+          }
           let run: any;
+          reportAttemptStart();
           try {
             run = await startSubagentRun(ctx, DEFAULT_SPAWN_TRANSPORT, {
               label: "delegate:" + skillTag,
@@ -2736,6 +2970,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               // preset / toolFilter 的 fail-soft 往这里登记降级原因（不传则仅 warn，旧行为）
               degradeNotes,
             });
+            reportAttemptBind(String(run?.id ?? ""));
           } catch (error) {
             // T3：spawn 前/期间中止（prePublicationAbort）可能使 start() 抛错——归一为 aborted 处理
             if (watchdog) watchdog.detach();
@@ -2892,7 +3127,14 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             // 放进再被裁剪的文本里就会被 applyResultBudget 切掉，等于又回到静默降级。
             // 无降级时 formatDegradeNotes 返回空串 → 正常路径返回文本逐字不变。
             // 契约标记同理：off / 合规时 contractMark === "" → 逐字不变。
-            return budgeted + formatDegradeNotes(degradeNotes) + contractMark;
+            // 尾段有界：降级提示拼在正文裁剪之后（否则会被从尾部切掉），代价是它自己没有
+            // 长度上界。这里补一档独立上限（默认 4000 字符，覆盖正常最坏值 → 正常路径逐字不变）。
+            // 契约标记 contractMark **不参与裁剪**：它是「是否违约」的可续跑依据。
+            const notesText = formatDegradeNotes(degradeNotes);
+            const clippedNotes = budget.enabled
+              ? clipDiagnosticTrailer(notesText, budget.diagnosticTrailerMaxChars).text
+              : notesText;
+            return budgeted + clippedNotes + contractMark;
           }
           lastReason = String(outcome?.stopReason ?? "unknown");
           // 兜底取真实错误（宿主把失败归一成 stopReason="error" 时 diagnostic 恒为 undefined）：
