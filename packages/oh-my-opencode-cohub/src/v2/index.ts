@@ -28,6 +28,9 @@ import {
 } from './adapt';
 import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
 import { setEffectiveRefreshPermission } from '../graphify/roles';
+import { applyCaptainGuardHook } from './captain-guard';
+import { withResolvedCallerAgent } from './tool-caller';
+import { listTeamMembers, isCaptain } from '../orchestrator-task-scope';
 import type { PortableToolDefinition } from '../tools/portable';
 import { z } from 'zod';
 import * as fs from 'node:fs';
@@ -73,6 +76,8 @@ interface V2Context {
   };
   session?: {
     hook: (name: string, fn: (input: unknown) => unknown) => Promise<unknown>;
+    /** 读取会话元数据（含绑定的 agent id），用于运行时队长守卫 */
+    get?: (input: { sessionID: string }) => Promise<Record<string, unknown> | undefined>;
   };
   shell?: {
     hook: (name: 'create.before', fn: (input: unknown) => unknown) => Promise<unknown>;
@@ -309,6 +314,50 @@ export function createV2Plugin(): V2PluginDefinition {
         });
       }
 
+      // ---------- 1.5 队长运行时守卫 ----------
+      // 宿主的 last-match-wins 求值会把**用户** opencode.json 里的全局/agent 级
+      // permission 追加在插件规则之后，使队长的 shell/edit/task deny 被打穿
+      // （真实宿主 2.3.2 实测）。agent.transform 无法压制随后追加的规则，
+      // 因此这里再挂一层官方 permission.evaluate hook：规则求值之后、放行之前
+      // 改写 effect。只对两位队长收紧，其他代理原样放行。
+      //
+      // fail-closed：受控动作（shell/edit/subagent/council_session）拿不到调用身份
+      // 时一律 deny，绝不把用户全局 allow 当默认放行（见 captain-guard.ts）。
+      const teamMembers = listTeamMembers(agentDefs as never);
+      const hasCaptain = agentDefs.some((d) => isCaptain(d.name));
+      const canHookPermission = !!ctx.permission && typeof ctx.permission.hook === 'function';
+      const canReadSessionAgent = !!ctx.session && typeof ctx.session.get === 'function';
+      diag(
+        `captainGuard members=${teamMembers.length} hasCaptain=${hasCaptain} permissionHook=${canHookPermission} sessionGet=${canReadSessionAgent}`,
+      );
+      if (hasCaptain && (!canHookPermission || !canReadSessionAgent)) {
+        // 明确报错而非静默失效：缺少 evaluate hook 或会话身份读取时，用户的全局
+        // allow 会直接打穿队长 deny，必须让宿主/用户看到具体缺失的能力。
+        throw new Error(
+          `[oh-my-opencode-cohub] 队长权限守卫不可用：需要 OpenCode V2.3+ 的 ctx.permission.hook('evaluate') 与 ctx.session.get()。` +
+            `当前 permissionHook=${canHookPermission} sessionGet=${canReadSessionAgent}。` +
+            `缺少这些能力时，用户 opencode.json 的全局 allow 会覆盖队长 deny，因此拒绝在不支持的宿主上静默运行。`,
+        );
+      }
+      if (canHookPermission) {
+        const permission = ctx.permission!;
+        const session = ctx.session!;
+        await permission.hook('evaluate', async (raw: unknown) => {
+          // 判定与 effect 改写都在 applyCaptainGuardHook 内（同一份实现被测到）
+          await applyCaptainGuardHook(raw, {
+            members: teamMembers,
+            getSessionAgent: async (sessionID) => {
+              const record = await session.get!({ sessionID });
+              return typeof record?.agent === 'string' ? record.agent : undefined;
+            },
+            onDiag: diag,
+          });
+          // 两种宿主取法都覆盖：原地已改写 input.effect，返回值也带回同一对象，
+          // 免得宿主只读返回值时拿到 undefined 又把结果退回 allow。
+          return raw;
+        });
+      }
+
       // ---------- 2. 工具注册 ----------
       const v1Tools = (hooks.portableTools ?? {}) as Record<string, PortableToolDefinition>;
       diag(`portableTools=${Object.keys(v1Tools).length} names=${Object.keys(v1Tools).join(',')} hasCtxTool=${!!ctx.tool}`);
@@ -323,7 +372,19 @@ export function createV2Plugin(): V2PluginDefinition {
               description: def.description,
               input: wrapToolInput(def.args),
               execute: async (input: unknown, toolCtx: unknown) => {
-                const result = await def.execute(input, toolCtx as never);
+                // 2.x 的工具上下文形状与 1.x 不完全一致；`agent` 缺失时用会话记录补出
+                // 调用身份，否则 council_session 的「必须明确是 co-council」会把真正的
+                // co-council 一并拒掉。补不出来就保持缺失，由工具层 fail-closed 拒绝。
+                const ctxArg = await withResolvedCallerAgent(toolCtx, {
+                  getSessionAgent:
+                    ctx.session && typeof ctx.session.get === 'function'
+                      ? async (sessionID) => {
+                          const record = await ctx.session!.get!({ sessionID });
+                          return typeof record?.agent === 'string' ? record.agent : undefined;
+                        }
+                      : undefined,
+                });
+                const result = await def.execute(input, ctxArg as never);
                 // v2 的 Result 用 content 承载文本
                 if (typeof result === 'string') return { content: result };
                 return { content: JSON.stringify(result) };

@@ -14,8 +14,32 @@
  * 这里只做单向转换（v1 → v2），保留 cohub 既有的配置表达能力，不引入第二套配置格式。
  */
 
-/** v1 的权限映射：工具名 → 效果 */
-export type V1Permission = Record<string, 'allow' | 'deny' | 'ask'>;
+/**
+ * v1 的权限映射：工具名 → 效果。
+ *
+ * 值也可以是「有序子映射」（OpenCode 的 `permission.task` 形态）：
+ * `{ '*': 'deny', 'co-fixer': 'allow' }`——最后匹配优先。
+ */
+export type V1PermissionValue = 'allow' | 'deny' | 'ask' | Record<string, 'allow' | 'deny' | 'ask'>;
+export type V1Permission = Record<string, V1PermissionValue>;
+
+/**
+ * v1 工具名 → v2 action 的词汇映射。
+ *
+ * v1 的委派权限键是 `task`，v2 同一动作叫 `subagent`；
+ * v1 的命令执行 `bash` 在 v2 叫 `shell`；v1 的 `write` / `patch`
+ * 在 v2 统一归入 `edit`（V1 的 `edit` 权限本身即覆盖 write/patch）。
+ * 未映射的旧 action 名在 v2 永不匹配，会把 deny 变成事实上的放行。
+ */
+const V1_TO_V2_ACTION: Record<string, string> = {
+  task: 'subagent',
+  bash: 'shell',
+  write: 'edit',
+  patch: 'edit',
+};
+
+/** 插件声明通配 deny 时需要清空宿主同 action 旧规则的边界动作 */
+const GUARDED_ACTIONS = new Set(['subagent', 'shell', 'edit']);
 
 /** v2 的权限条目 */
 export interface V2PermissionRule {
@@ -51,15 +75,38 @@ export function toV2Model(model: unknown): V2ModelRef | undefined {
  * v1 的 `permission: { tool: 'deny' }` → v2 的规则数组。
  *
  * v2 用 `action` 表达被判定的动作类别，用 `resource` 表达具体资源。
- * cohub 目前只按工具粒度授权，因此 `action` 取工具名、`resource` 取 `'*'`。
+ * - 扁平值（`{ bash: 'deny' }`）：action 取映射后的动作（`task` → `subagent`、
+ *   `bash` → `shell`、`write`/`patch` → `edit`），resource 取 `'*'`；
+ * - 嵌套值（`{ task: { '*': 'deny', 'co-fixer': 'allow' } }`）：按子映射的**插入顺序**
+ *   逐条展开，resource 取代理名。顺序是语义的一部分（最后匹配优先），因此不重排、不打乱。
  * `'ask'` 在 v2 里仍是合法效果（交给宿主的交互门），原样保留。
+ *
+ * V1 的 `edit` 是 write/patch 的统一权限键：一旦显式出现，就必须压过 legacy
+ * `write`/`patch` 键，否则 legacy 的 allow 可能排在统一 deny 之后重新打开编辑能力。
  */
 export function toV2Permissions(permission: unknown): V2PermissionRule[] {
   if (!permission || typeof permission !== 'object') return [];
+  const entries = Object.entries(permission as V1Permission);
+  const isEffect = (v: unknown): v is 'allow' | 'deny' | 'ask' =>
+    v === 'allow' || v === 'deny' || v === 'ask';
+  const hasUnifiedEdit = entries.some(([tool, value]) => tool === 'edit' && isEffect(value));
+  const hasUnifiedBash = entries.some(([tool, value]) => tool === 'bash' && isEffect(value));
   const out: V2PermissionRule[] = [];
-  for (const [action, effect] of Object.entries(permission as V1Permission)) {
-    if (effect !== 'allow' && effect !== 'deny' && effect !== 'ask') continue;
-    out.push({ action, resource: '*', effect });
+  for (const [tool, value] of entries) {
+    // 统一键优先：legacy write/patch 不得绕过显式 edit，V2 词汇 shell 不得绕过显式 bash。
+    if (hasUnifiedEdit && (tool === 'write' || tool === 'patch')) continue;
+    if (hasUnifiedBash && tool === 'shell') continue;
+    const action = V1_TO_V2_ACTION[tool] ?? tool;
+    if (typeof value === 'string') {
+      if (!isEffect(value)) continue;
+      out.push({ action, resource: '*', effect: value });
+      continue;
+    }
+    if (!value || typeof value !== 'object') continue;
+    for (const [resource, effect] of Object.entries(value as Record<string, unknown>)) {
+      if (!isEffect(effect)) continue;
+      out.push({ action, resource, effect });
+    }
   }
   return out;
 }
@@ -146,7 +193,8 @@ export function applyAgentDefinition(
 
   const permissions = toV2Permissions(config.permission);
   if (permissions.length > 0) {
-    // v2 的 permissions 是规则数组；与宿主既有规则合并：
+    // v2 的 permissions 是规则数组，按官方「last matching rule wins」求值：
+    // 宿主既有项在前、插件项在后，因此插件规则拥有最终判定权。合并细则：
     // - `cohub_graph_refresh`：**宿主既有规则优先**（用户的显式 deny / 只读覆盖必须保留，
     //   否则插件默认会把用户的拒绝改写回 allow）；
     // - 其它 action：同 action/resource 以插件声明为准（插件表达的是 cohub 的强制约束）。
@@ -159,7 +207,19 @@ export function applyAgentDefinition(
       ? permissions.filter((r) => r.action !== 'cohub_graph_refresh')
       : permissions;
     const incoming = new Map(incomingRules.map((r) => [key(r), r]));
-    const kept = existing.filter((r) => !incoming.has(key(r)));
+    // 插件对 subagent/shell/edit 声明通配 deny 时，清掉宿主同 action 的所有旧规则：
+    // 既覆盖同 key 的 allow，也避免宿主更宽的 allow 残留在规则链里。
+    // 队员通常没有这些 action 的插件规则，因此他们的既有权限不受影响。
+    const guarded = new Set(
+      incomingRules
+        .filter((r) => GUARDED_ACTIONS.has(r.action) && r.resource === '*' && r.effect === 'deny')
+        .map((r) => r.action),
+    );
+    const kept = existing.filter((r) => {
+      if (incoming.has(key(r))) return false;
+      if (guarded.has(r.action)) return false;
+      return true;
+    });
     target.permissions = [...kept, ...incomingRules];
   }
 }

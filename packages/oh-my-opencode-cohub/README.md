@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.22.1
+> 本文对应 v1.23.0
 
 ## 特性
 
@@ -27,15 +27,18 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 | OpenCode 版本 | 支持情况 | 入口 |
 |---|---|---|
 | 1.x | 完整支持（含 TUI 面板） | 根导出 `exports["."]` |
-| 2.x（≥ 2.0，实测 2.2.5） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
+| 2.x（≥ 2.3；本机目标宿主 CLI 2.3.2 / Desktop 2.4.3） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
+| 2.x（2.0 – 2.2.x） | **不支持**：缺少 `permission.hook('evaluate')` / `session.get()`，加载即报错拒绝运行 | — |
 
 同一 npm 包同时携带两代入口：2.x 优先解析 `./server`，1.x 只读根导出，无需安装两个版本。2.x 上代理注册、中文注入、Background Job Board、任务追踪、编排引擎、`council_session` / `close_job` 工具均可用；**TUI 侧边栏面板与包自带 CLI 在 2.x 上不可用**。
+
+> **2.x 最低版本为 2.3**：v1.23.0 起队长运行时守卫依赖 `ctx.permission.hook('evaluate')` 与 `ctx.session.get()`（`src/v2/index.ts` 的 fail-closed 判定 + `src/v2/captain-guard.ts`）。二者缺一，用户 `opencode.json` 的全局 `allow` 就会穿透队长 `shell` / `edit` / `subagent` / `council_session` 的 deny。**插件不会静默放宽权限**：能力缺失时加载期直接抛错（错误文案 `队长权限守卫不可用：需要 OpenCode V2.3+ ...`），诊断输出给出 `permissionHook=` / `sessionGet=` 实际取值。老 2.x 宿主请**先升级 OpenCode，再更新本插件**。
 
 ## 安装
 
 ### 前置条件
 
-- [OpenCode](https://opencode.ai) 已安装
+- [OpenCode](https://opencode.ai) 已安装：**1.x 需 ≥ 1.17；2.x 需 ≥ 2.3**（2.0–2.2.x 缺 `permission.hook('evaluate')` / `session.get()`，插件加载即报错，见上节兼容性说明）
 - [Bun](https://bun.sh) 已安装（隔离 HOME 检验与源码构建需要；官方插件安装不需要）
 
 ### 方式一：官方插件安装（推荐，真实 HOME）
@@ -335,6 +338,8 @@ bunx oh-my-opencode-cohub install
 > **注意**：上表模型为内置兜底值。安装时 CLI 会根据 `opencode.json` 中已配置的 provider 智能匹配并写入 `oh-my-opencode-cohub.json`；若 `opencode.json` 无 provider 则生成占位配置。最终生效模型以 `oh-my-opencode-cohub.json` 为准，也可通过下文「配置文件」或「自定义模型」章节手动覆盖。
 >
 > **工具权限**：`close_job` 仅 co-orchestrator 与 co-orchestrator-gpt 可调用；`council_session` 仅 co-council 可调用；其余代理配置层 deny，纵深防御。
+>
+> **队长委派与命令边界（v1.23.0）**：两位队长（co-orchestrator / co-orchestrator-gpt）**只能把 `task` 派给插件静态注册的队员**，不能创建智能体、不能派给列表外的代理名。委派白名单从注册数组同源派生（`src/orchestrator-task-scope.ts`），先 `'*': 'deny'` 再逐队员 `allow`；新增队员只需注册进 `agents` 即自动获得可委派资格。队长的 `bash` / `edit`（覆盖 write/patch）在注册装配与 config hook 两处强制 deny，legacy `tools` 同名开关同步压回 `false`。2.x 上另有 `permission.hook('evaluate')` 运行时守卫（**要求 OpenCode V2.3+**），压住用户 `opencode.json` 全局 allow 的穿透；**受控动作拿不到调用身份时一律 deny**，宿主缺少 `permission.hook` / `session.get` 时直接报错而非静默降级。
 
 ## 编排引擎
 
@@ -582,7 +587,7 @@ CoHub 采用 Wave 波次分组并行模式。并行与推进由**主代理显式
 
 ## 依赖
 
-- [OpenCode](https://opencode.ai) ≥ 1.17
+- [OpenCode](https://opencode.ai) ≥ 1.17（1.x）；2.x 需 ≥ 2.3——缺 `permission.hook('evaluate')` / `session.get()` 时插件拒绝加载并说明原因
 - 运行时依赖：
   - `@opencode-ai/plugin@^1.17.0`
   - `@opencode-ai/sdk@^1.3.17`
@@ -677,6 +682,7 @@ npm run build
 
 | 版本 | 日期 | 主要变更 |
 |------|------|---------|
+| 1.23.0 | 2026-12-02 | **队长委派边界与命令/编辑封锁**：新增 `src/orchestrator-task-scope.ts` 从 `agents` 注册数组同源派生队员名单，生成有序 `permission.task`（`'*': 'deny'` + 逐队员 `allow`），新增队员自动进白名单。V1 在注册装配与 config hook 两处对两位队长强制 `bash`/`edit` deny 并把 legacy `tools` 同名开关压回 false，顶层通配键固定到首位以保证 last-match 结果为 deny。V2 新增 `captain-guard.ts`（`permission.hook('evaluate')` 运行时改写 effect，fail-closed，缺 `permission.hook`/`session.get` 时直接抛错）与 `tool-caller.ts`（缺 `agent` 时用会话绑定身份补出）。`council_session` 身份缺失由放行改为拒绝。`v2/adapt.ts` 补 V1→V2 权限词汇映射（`task`→`subagent`、`bash`→`shell`、`write`/`patch`→`edit`）与嵌套有序子映射展开，修复 deny 在 v2 事实上失效。测试 672 pass / 0 fail；**本轮未做真实宿主验收** |
 | 1.21.0 | 2026-11-06 | **委派粒度「聚合上界」契约**：orchestrator 规则 3 补入聚合适用条件（证据重叠 / 结论互不依赖 / 无写冲突 / 未超上限）、单包硬上限（可独立判定诉求 ≤3、模块域 ≤2、跨模块交叉比对与多条件合成判定不入包）与派发前「粒度自检」；新增拆分维度优先级、跨包汇总归属规则（orchestrator 合成或单独 co-oracle 合成包置于 Wave 最后一层）、拆分不足与过度同属违规的对称声明。重写「并行退火警告」为「多派与聚合都是正常形态」，判断依据改为证据重叠度与是否超限；orchestrator 自检清单新增「包体量自检」；planner 限定为「不是拆分门槛，但是聚合上限」。`routing.test.ts` 新增「聚合上界契约」describe（6 个用例，含负向断言） |
 | 1.20.2 | 2026-11-03 | **修复 v2 子代理因无效 variant 加载失败**：OpenCode 2.x 宿主遇到模型未声明的 `variant` 会抛 `VariantUnavailableError` 导致子代理无法加载（1.x 静默降级）。新增 `src/v2/variant-backfill.ts`，把代理配置声明的 `variant` 补齐进宿主模型目录，请求体按 provider 包自动适配（`@ai-sdk/openai-compatible` → `reasoning_effort`、`@ai-sdk/openai` → `reasoning.effort`、`@ai-sdk/anthropic` → `output_config.effort`）；不创建空模型、不覆盖用户已声明的同 id variant、幂等。同时真正移除 2.x 逐工具/逐事件的临时诊断输出，补齐 1.x variant 注入日志。README 新增 variant 对齐要求、手动声明示例与排查步骤；AGENTS.md 测试清单由 13 校正为 25 |
 | 1.20.1 | 2026-11-03 | 文档补充 2.x 升级陷阱：全局 `opencode.json` 的 `agent` 块会在插件注入后覆盖 `oh-my-opencode-cohub.json` 的模型设置，需删除（`default_agent` 可保留）；同时补充 `plugin`→`plugins` 字段改名与残留插件目录清理。移除 2.x 入口的逐代理临时诊断日志（`COHUB_V2_DIAG=1` 汇总记录保留） |

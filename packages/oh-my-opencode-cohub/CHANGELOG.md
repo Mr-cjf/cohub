@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## [1.23.0] - 2026-12-02
+
+### 新增
+
+- **队长委派边界：只能派给静态注册队员**：新增 `src/orchestrator-task-scope.ts` 作为唯一判定入口，从 `src/index.ts` 的 `agents` 注册数组**同源派生**队员名单（只收 `mode === 'subagent'` 的静态项，队长自身与任意外部/虚构代理名排除），生成有序 `permission.task`——先 `'*': 'deny'` 封住任意代理名，再逐个已注册队员 `allow`。新增队员只需注册进 `agents` 即自动进入白名单，无需另改权限清单。
+- **V2 队长运行时守卫（`src/v2/captain-guard.ts`）**：挂官方 `ctx.permission.hook('evaluate')`，在宿主规则求值之后、放行之前改写 effect，压住用户 `opencode.json` 全局/agent 级 allow 对队长 `shell`/`edit`/`subagent`/`council_session` deny 的穿透。**fail-closed**：受控动作拿不到调用身份时一律 deny；宿主缺少 `permission.hook` 或 `session.get` 时**直接抛错**而不是静默降级（静默降级等于放行）。
+- **V2 调用身份补全（`src/v2/tool-caller.ts`）**：2.x 工具上下文缺 `agent` 时，用 `ctx.session.get()` 的会话绑定身份补出调用者，且不修改宿主传入对象；补不出就保持缺失，交由工具层拒绝。
+- **V1 队长命令/编辑硬 deny**：两位队长在注册装配与 `config` hook 两处强制 `bash: 'deny'`、`edit: 'deny'`（V1 的 `edit` 覆盖 `write`/`patch`），并同步把 legacy `tools` 的 `bash`/`edit`/`write`/`patch` 开关压回 `false`，防止旧宿主用 `tools: { bash: true }` 重新打开能力。合并用户权限时把顶层通配键固定到对象首位，具体拒绝键始终写在末尾，保证官方执行器「最后匹配优先」的结果仍为 deny。
+
+### 修复
+
+- **`council_session` 身份缺失由「放行」改为「拒绝」**：原先 `toolContext.agent` 为空时直接跳过专属校验，等于让任意代理绕过 co-council 专属契约。现在身份缺失（含空白串）一律拒绝，契约「仅 co-council 可调用」不变，只是缺失不再被当作无限制。
+- **V1 → V2 权限词汇错配导致 deny 事实上失效**：`src/v2/adapt.ts` 补 `V1_TO_V2_ACTION` 映射（`task` → `subagent`、`bash` → `shell`、`write`/`patch` → `edit`）。此前未映射的旧 action 名在 v2 永不匹配，队长的 `task` deny 会变成事实放行。同时支持 v1 的嵌套有序子映射（`{ task: { '*': 'deny', 'co-fixer': 'allow' } }`）按插入顺序展开为 `resource` 规则，顺序即语义，不重排。
+- **显式统一键被 legacy 键绕过**：一旦出现 `edit`（或 `bash`）标量键，legacy `write`/`patch`（或 v2 词汇 `shell`）条目被丢弃，避免 legacy `allow` 排在统一 `deny` 之后重新打开能力。
+- **宿主更宽的 allow 残留**：插件对 `subagent`/`shell`/`edit` 声明 `resource: '*'` 的 deny 时，清掉宿主同 action 的所有旧规则（不只同 key），防止规则链里残留更宽的 allow；队员通常没有这些 action 的插件规则，其既有权限不受影响。`cohub_graph_refresh` 保持「宿主既有规则优先」不变。
+
+### 变更
+
+- 队长提示词（`orchestrator.md` / `orchestrator-gpt.md`）补入委派边界说明：只能派给可用代理列表中的静态队员，不得创建智能体或派给列表外代理名。
+
+### 升级注意
+
+- **OpenCode 2.x 宿主最低版本升到 2.3**：V2 队长运行时守卫依赖 `ctx.permission.hook('evaluate')` 与 `ctx.session.get()`（`src/v2/index.ts:328-341` 的 fail-closed 判定，守卫实现见 `src/v2/captain-guard.ts`）。2.0–2.2.x 宿主缺这两个能力时，插件**在加载期直接抛错拒绝运行**，不会静默把用户 `opencode.json` 的全局 `allow` 当作放行。老 2.x 宿主请先升级 OpenCode（本机目标宿主：CLI 2.3.2 / Desktop 2.4.3），再更新本插件。
+- 1.x 宿主不受影响，行为与 1.22.x 一致。
+
+### 测试边界
+
+- 单测 `bun test ./src`：**672 pass / 0 fail**（35 个文件、1854 条断言），含新增 `captain-guard.test.ts`、`captain-guard-hook.test.ts`、`captain-scope-v2.test.ts`、`setup-guard.test.ts`、`tool-caller.test.ts`、`orchestrator-task-scope.test.ts`、`council-identity.test.ts`。
+- `tsc --noEmit`、`npm run build`、`npm pack --dry-run`、`git diff --check` 均通过。
+- **本轮未做真实宿主验收**：V1 宿主挂起问题未在本轮排障，未调用真实模型或凭据，因此不宣称 V1 或 LLM 端到端已通过；宿主侧生效性由后续独立验收任务确认。
+
 ## [1.22.1] - 2026-11-30
 
 ### 修复
