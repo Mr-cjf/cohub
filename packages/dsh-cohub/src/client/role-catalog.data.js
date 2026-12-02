@@ -4,7 +4,7 @@
 //          src/builtin-teams.ts（内置团队：只读展示 + 复制模板）
 // 浏览器消费：纯 ESM，无 import、无 Node API；由 scripts/build-client.js 拼进 lib/client.js。
 export const ROLE_CATALOG = {
-  "generatedAt": "2026-11-30T23:58:17.226Z",
+  "generatedAt": "2026-12-02T00:32:00.029Z",
   "tiers": {
     "ro": {
       "preset": "cohub-subagent-readonly",

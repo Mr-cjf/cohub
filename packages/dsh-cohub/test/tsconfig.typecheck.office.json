@@ -1,0 +1,29 @@
+{
+  // 办公室（Claude-Office 上游闭包）测试的类型门禁，独立于 test/ 全量门禁。
+  //
+  // 为什么单列：这些测试是 JS 风格脚本（`.find()` 直接取用、`check(name, fn)` 无注解、
+  // 断言动作联合体时按运行时形状取字段），同时又真实 import 上游 vendor 的 TS 模块。
+  // 因此**只对这几个文件**关闭两项「脚本风格相关」检查：
+  //   - noImplicitAny: 测试回调/命名参数不写注解；
+  //   - strictNullChecks: `.find()` 结果直接解引用（继承自 runtime-0.2 的 strict 家族）。
+  // 生产源码仍由 typecheck:src（全 strict，0 错误）把关。
+  //
+  // 修复：`extends` 曾被写进上一行注释里，于是 target/module 退回默认 ES3+CJS，
+  // 造成 MapIterator/import.meta/JSON import 的伪错误；这里显式继承并补齐编译选项。
+  "extends": "./tsconfig.runtime-0.2.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "target": "es2020",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "jsx": "react",
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": false,
+    "noImplicitAny": false,
+    "noEmit": true
+  },
+  "include": ["office-*.ts", "office-port/**/*.ts", "types/*.ts", "../types/*.d.ts"]
+}

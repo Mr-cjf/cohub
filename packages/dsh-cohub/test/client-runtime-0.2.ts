@@ -27,9 +27,13 @@ function check(name: string, cond: boolean) {
   console.log("===== 层 1：manifest 客户端注入声明 =====");
   const manifest = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8"));
   const injectPkgs: string[] = manifest.dsh?.client?.inject ?? [];
+  // 办公室视图的真实依赖：src/client/index.js:8288 注入 sidebar.panellist、
+  // :8321 注入 sidebar.right.pane.tab、:8308 调用 ctx.sidebarRightTabs.register，
+  // 因此 manifest 必须声明 sidebar-right 注入包（不是冗余项）。
   const required = [
     "@deepseek-ai/dsh-client-locale",
     "@deepseek-ai/dsh-client-ui-settings",
+    "@deepseek-ai/dsh-client-ui-sidebar-right",
     "@deepseek-ai/dsh-api-remotes",
   ];
   for (const pkg of required) {
@@ -68,12 +72,42 @@ function check(name: string, cond: boolean) {
 interface El { type: any; props: Record<string, any>; children: any[] }
 const renderShim = {
   createElement: (type: any, props: any, ...children: any[]): El => ({ type, props: props ?? {}, children }),
+  // vendor 的 officeSpriteOverride 在模块顶层建 React Context（useOfficeAssets 消费），
+  // 因此 shim 必须提供 React 18 的 createContext/useContext 两件套：
+  // 本测试不建立真实渲染树，Context 只保留默认值语义，Provider/Consumer 仅透传 children，
+  // 元素树在 elementText/walkElements 里照常可见（不改变任何既有断言口径）。
+  createContext: (defaultValue: any) => {
+    const context: any = {
+      _currentValue: defaultValue,
+      defaultValue,
+      Provider: (props: any) => props?.children,
+      Consumer: (props: any) => (typeof props?.children === "function" ? props.children(context._currentValue) : props?.children),
+    };
+    return context;
+  },
+  useContext: (context: any) => context?._currentValue,
+  // Fragment / memo / useRef / useId / useLayoutEffect 是 office vendor 组件的真实依赖集
+  // （Character 等用 memo 包裹；列表 key 用 useId）。语义按「无真实渲染树」的最小合理实现：
+  // Fragment 只是占位 type（children 照常遍历）、memo 恒等包装、useRef 返回可变盒、
+  // useId 返回稳定序号、useLayoutEffect 等同 effect。不新增任何 hook 之外的运行时行为。
+  Fragment: Symbol.for("react.fragment"),
+  memo: (component: any) => {
+    const wrapped = (props: any) => (typeof component === "function" ? component(props) : component);
+    (wrapped as any).displayName = component?.displayName ?? component?.name ?? "Memo";
+    return wrapped;
+  },
+  useRef: (initial: any) => ({ current: initial }),
+  useId: (() => { let seq = 0; return () => ":" + ++seq + ":"; })(),
+  useLayoutEffect: () => {},
   useState: (value: any) => [value, () => {}],
   useEffect: () => {},
   useCallback: (fn: any) => fn,
   useMemo: (fn: () => any) => fn(),
   useSyncExternalStore: (subscribe: () => any) => subscribe(),
 };
+// CJS interop：bun 产物用 `import_reactN.default.memo` / `.default.createElement` 的形状访问，
+// shim 自引用 default 才能被同一份产物代码消费（与真实 react 的 CJS 导出形状一致）。
+(renderShim as Record<string, any>).default = renderShim;
 function walkElements(node: any, visit: (el: El) => void) {
   if (node === null || node === undefined) return;
   if (Array.isArray(node)) { for (const item of node) walkElements(item, visit); return; }
@@ -361,8 +395,10 @@ let zhDict: Record<string, string> = {};
   let spec: any = null;
   (globalThis as any).window = { __ModuleLoader__: { load: (s: any) => { spec = s; } } };
   new Function(src)();
+  // 与层 2/3 复用同一 shim：同一份产物在模块顶层就会建 Context / memo 包装，
+  // 纯函数层也绕不开这次模块求值，因此 stub 必须提供同一套 React 18 面。
   const mod = spec.factory((id: string): unknown => {
-    if (id === "react") return { createElement: () => null };
+    if (id === "react") return renderShim;
     throw new Error("不应 require: " + id);
   });
   const internals = mod.__internals;

@@ -1,7 +1,7 @@
 {
   "name": "dsh-cohub",
-  "version": "0.13.32",
-  "description": "DeepSeek Harness 版 CoHub：中文智能体编排——用户可选 2 种工作模式（co-orchestrator 纯调度 / cohub-cordis 创造模式）+ 13 个专职代理技能 + 多模型共识；另由 cohub-subagent-readonly / cohub-subagent-write 两个支撑 preset 实现子代理读写硬隔离（共 4 个 preset）",
+  "version": "0.13.33",
+  "description": "DeepSeek Assistant 版 CoHub：中文智能体编排——用户可选 2 种工作模式（co-orchestrator 纯调度 / cohub-cordis 创造模式）+ 13 个专职代理技能 + 多模型共识；另由 cohub-subagent-readonly / cohub-subagent-write 两个支撑 preset 实现子代理读写硬隔离（共 4 个 preset）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -19,7 +19,14 @@
     "lib",
     "lib/client.js",
     "cordis.patch.yml",
-    "presets"
+    "presets",
+    "assets.generated.json",
+    "scripts/save-office-local-assets.mjs",
+    "vendor/claude-office/LICENSE",
+    "vendor/claude-office/NOTICE.md",
+    "vendor/claude-office/UPSTREAM.md",
+    "vendor/claude-office/PATCHES.md",
+    "vendor/claude-office/public"
   ],
   "dsh": {
     "bundle": {
@@ -29,13 +36,14 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-api-remotes"
       ],
       "platform": "web"
     }
   },
   "scripts": {
-    "build": "bun run scripts/generate-skills.ts && bun run scripts/generate-role-catalog.ts && bun run scripts/guard-schema.ts && bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-tools --external @deepseek-ai/dsh-system-prompt --external @deepseek-ai/dsh-skill --external @deepseek-ai/dsh-home-paths --external @deepseek-ai/dsh-typert-protocol && bun build src/co-cordis-plugin.ts --outdir lib --target node --format esm --external @deepseek-ai/dsh-tools && bun run scripts/build-client.js",
+    "build": "bun run scripts/generate-skills.ts && bun run scripts/generate-role-catalog.ts && bun run scripts/guard-schema.ts && bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-tools --external @deepseek-ai/dsh-system-prompt --external @deepseek-ai/dsh-skill --external @deepseek-ai/dsh-home-paths --external @deepseek-ai/dsh-typert-protocol && bun build src/co-cordis-plugin.ts --outdir lib --target node --format esm --external @deepseek-ai/dsh-tools && bun run scripts/build-office-upstream.js && bun run scripts/build-client.js",
     "lint:schema": "bun run scripts/guard-schema.ts",
     "test:runtime": "node test/runtime-0.2.ts",
     "test:host": "node test/host-integration.ts",
@@ -44,7 +52,9 @@
     "typecheck:0.2": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.runtime-0.2.json",
     "typecheck:test": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.typecheck.test.json",
     "typecheck:src": "bunx typescript@5.9.3 --noEmit -p tsconfig.typecheck.json",
-    "typecheck": "bun run typecheck:src && bun run typecheck:0.2 && bun run typecheck:test",
+    "typecheck:office": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.typecheck.office.json",
+    "typecheck": "bun run typecheck:src && bun run typecheck:0.2 && bun run typecheck:test && bun run typecheck:office",
+    "build:office": "bun run scripts/build-office-upstream.js",
     "prepublish-check": "bun run scripts/prepublish-check.ts",
     "prepublishOnly": "npm run build",
     "build:client": "bun run scripts/build-client.js",
@@ -52,16 +62,16 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/schemastery": "^3.19.0",
-    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-skill": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.1"
+    "@deepseek-ai/dsh-skill": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1",
+    "@deepseek-ai/schemastery": "^3.19.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -82,27 +92,29 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/schemastery": "3.19.0",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-skill": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-home-paths": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-subagent": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-settings": "0.2.2-rc.1",
-    "@deepseek-ai/dsh-session-projection": "0.2.2-rc.1",
+    "@deepseek-ai/cordis-plugin-group": "1.1.0",
+    "@deepseek-ai/cordis-plugin-include": "1.1.0",
+    "@deepseek-ai/cordis-plugin-loader": "1.1.0",
+    "@deepseek-ai/cordis-plugin-timer": "1.2.0",
     "@deepseek-ai/dsh-app-boot": "0.2.2-rc.1",
     "@deepseek-ai/dsh-config-editor": "0.2.2-rc.1",
     "@deepseek-ai/dsh-fs": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-home-paths": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-session-projection": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-settings": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-skill": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-subagent": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
     "@deepseek-ai/dsh-working-directory": "0.2.2-rc.1",
-    "@deepseek-ai/cordis-plugin-loader": "1.1.0",
-    "@deepseek-ai/cordis-plugin-include": "1.1.0",
-    "@deepseek-ai/cordis-plugin-group": "1.1.0",
-    "@deepseek-ai/cordis-plugin-timer": "1.2.0",
-    "@types/node": "^24.0.0"
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@types/node": "^24.0.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
   },
   "license": "MIT",
   "keywords": [
-    "deepseek-harness",
+    "deepseek-assistant",
     "dsh",
     "plugin",
     "chinese",

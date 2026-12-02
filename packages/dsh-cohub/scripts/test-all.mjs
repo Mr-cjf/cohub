@@ -4,7 +4,7 @@
 // 用法：node scripts/test-all.mjs [名字过滤子串]
 //
 // 行为：
-//   1. 列出 test/ 顶层所有 *.ts / *.mjs 测试脚本（天然排除 test/types/ 与 tsconfig）；
+//   1. 列出 test/ 顶层所有 *.ts / *.mjs / *.cjs 测试脚本（天然排除 test/types/ 与 tsconfig）；
 //   2. 串行逐个用当前 node 原生剥离类型运行（node >= 24 默认支持，无需 loader）；
 //   3. 每文件记录 PASS / FAIL 与耗时，失败时打印其输出末尾；
 //   4. 汇总并让退出码真实反映结果（任一失败即 exit 1）。
@@ -21,7 +21,7 @@ const testDir = path.join(pkgRoot, "test");
 const filter = process.argv.slice(2).find((a) => !a.startsWith("-")) ?? "";
 
 const files = readdirSync(testDir)
-  .filter((name) => name.endsWith(".ts") || name.endsWith(".mjs"))
+  .filter((name) => name.endsWith(".ts") || name.endsWith(".mjs") || name.endsWith(".cjs"))
   .filter((name) => !name.startsWith("tsconfig"))
   .filter((name) => name.includes(filter))
   .sort();
