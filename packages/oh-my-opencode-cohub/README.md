@@ -27,15 +27,18 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 | OpenCode 版本 | 支持情况 | 入口 |
 |---|---|---|
 | 1.x | 完整支持（含 TUI 面板） | 根导出 `exports["."]` |
-| 2.x（≥ 2.0，实测 2.2.5） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
+| 2.x（≥ 2.3；本机目标宿主 CLI 2.3.2 / Desktop 2.4.3） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
+| 2.x（2.0 – 2.2.x） | **不支持**：缺少 `permission.hook('evaluate')` / `session.get()`，加载即报错拒绝运行 | — |
 
 同一 npm 包同时携带两代入口：2.x 优先解析 `./server`，1.x 只读根导出，无需安装两个版本。2.x 上代理注册、中文注入、Background Job Board、任务追踪、编排引擎、`council_session` / `close_job` 工具均可用；**TUI 侧边栏面板与包自带 CLI 在 2.x 上不可用**。
+
+> **2.x 最低版本为 2.3**：v1.23.0 起队长运行时守卫依赖 `ctx.permission.hook('evaluate')` 与 `ctx.session.get()`（`src/v2/index.ts` 的 fail-closed 判定 + `src/v2/captain-guard.ts`）。二者缺一，用户 `opencode.json` 的全局 `allow` 就会穿透队长 `shell` / `edit` / `subagent` / `council_session` 的 deny。**插件不会静默放宽权限**：能力缺失时加载期直接抛错（错误文案 `队长权限守卫不可用：需要 OpenCode V2.3+ ...`），诊断输出给出 `permissionHook=` / `sessionGet=` 实际取值。老 2.x 宿主请**先升级 OpenCode，再更新本插件**。
 
 ## 安装
 
 ### 前置条件
 
-- [OpenCode](https://opencode.ai) 已安装
+- [OpenCode](https://opencode.ai) 已安装：**1.x 需 ≥ 1.17；2.x 需 ≥ 2.3**（2.0–2.2.x 缺 `permission.hook('evaluate')` / `session.get()`，插件加载即报错，见上节兼容性说明）
 - [Bun](https://bun.sh) 已安装（隔离 HOME 检验与源码构建需要；官方插件安装不需要）
 
 ### 方式一：官方插件安装（推荐，真实 HOME）
@@ -336,7 +339,7 @@ bunx oh-my-opencode-cohub install
 >
 > **工具权限**：`close_job` 仅 co-orchestrator 与 co-orchestrator-gpt 可调用；`council_session` 仅 co-council 可调用；其余代理配置层 deny，纵深防御。
 >
-> **队长委派与命令边界（v1.23.0）**：两位队长（co-orchestrator / co-orchestrator-gpt）**只能把 `task` 派给插件静态注册的队员**，不能创建智能体、不能派给列表外的代理名。委派白名单从注册数组同源派生（`src/orchestrator-task-scope.ts`），先 `'*': 'deny'` 再逐队员 `allow`；新增队员只需注册进 `agents` 即自动获得可委派资格。队长的 `bash` / `edit`（覆盖 write/patch）在注册装配与 config hook 两处强制 deny，legacy `tools` 同名开关同步压回 `false`。2.x 上另有 `permission.hook('evaluate')` 运行时守卫，压住用户 `opencode.json` 全局 allow 的穿透；**受控动作拿不到调用身份时一律 deny**，宿主缺少 `permission.hook` / `session.get` 时直接报错而非静默降级。
+> **队长委派与命令边界（v1.23.0）**：两位队长（co-orchestrator / co-orchestrator-gpt）**只能把 `task` 派给插件静态注册的队员**，不能创建智能体、不能派给列表外的代理名。委派白名单从注册数组同源派生（`src/orchestrator-task-scope.ts`），先 `'*': 'deny'` 再逐队员 `allow`；新增队员只需注册进 `agents` 即自动获得可委派资格。队长的 `bash` / `edit`（覆盖 write/patch）在注册装配与 config hook 两处强制 deny，legacy `tools` 同名开关同步压回 `false`。2.x 上另有 `permission.hook('evaluate')` 运行时守卫（**要求 OpenCode V2.3+**），压住用户 `opencode.json` 全局 allow 的穿透；**受控动作拿不到调用身份时一律 deny**，宿主缺少 `permission.hook` / `session.get` 时直接报错而非静默降级。
 
 ## 编排引擎
 
@@ -584,7 +587,7 @@ CoHub 采用 Wave 波次分组并行模式。并行与推进由**主代理显式
 
 ## 依赖
 
-- [OpenCode](https://opencode.ai) ≥ 1.17
+- [OpenCode](https://opencode.ai) ≥ 1.17（1.x）；2.x 需 ≥ 2.3——缺 `permission.hook('evaluate')` / `session.get()` 时插件拒绝加载并说明原因
 - 运行时依赖：
   - `@opencode-ai/plugin@^1.17.0`
   - `@opencode-ai/sdk@^1.3.17`

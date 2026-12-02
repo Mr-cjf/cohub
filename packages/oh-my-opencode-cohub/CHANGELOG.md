@@ -20,6 +20,11 @@
 
 - 队长提示词（`orchestrator.md` / `orchestrator-gpt.md`）补入委派边界说明：只能派给可用代理列表中的静态队员，不得创建智能体或派给列表外代理名。
 
+### 升级注意
+
+- **OpenCode 2.x 宿主最低版本升到 2.3**：V2 队长运行时守卫依赖 `ctx.permission.hook('evaluate')` 与 `ctx.session.get()`（`src/v2/index.ts:328-341` 的 fail-closed 判定，守卫实现见 `src/v2/captain-guard.ts`）。2.0–2.2.x 宿主缺这两个能力时，插件**在加载期直接抛错拒绝运行**，不会静默把用户 `opencode.json` 的全局 `allow` 当作放行。老 2.x 宿主请先升级 OpenCode（本机目标宿主：CLI 2.3.2 / Desktop 2.4.3），再更新本插件。
+- 1.x 宿主不受影响，行为与 1.22.x 一致。
+
 ### 测试边界
 
 - 单测 `bun test ./src`：**672 pass / 0 fail**（35 个文件、1854 条断言），含新增 `captain-guard.test.ts`、`captain-guard-hook.test.ts`、`captain-scope-v2.test.ts`、`setup-guard.test.ts`、`tool-caller.test.ts`、`orchestrator-task-scope.test.ts`、`council-identity.test.ts`。
