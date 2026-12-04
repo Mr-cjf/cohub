@@ -27,10 +27,16 @@ import {
   type V1AgentLike,
 } from './adapt';
 import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
+import { watchConfigFiles } from './hot-reload';
 import { setEffectiveRefreshPermission } from '../graphify/roles';
 import { applyCaptainGuardHook } from './captain-guard';
 import { withResolvedCallerAgent } from './tool-caller';
 import { listTeamMembers, isCaptain } from '../orchestrator-task-scope';
+import {
+  USER_CONFIG_PATH,
+  PROJECT_CONFIG_RELATIVE,
+  type AgentOverride,
+} from '../config/loader';
 import type { PortableToolDefinition } from '../tools/portable';
 import { z } from 'zod';
 import * as fs from 'node:fs';
@@ -67,8 +73,20 @@ interface V2Context {
   catalog?: {
     transform(fn: (catalog: CatalogView) => unknown): Promise<unknown> | unknown;
   };
+  /**
+   * 真实宿主的模型目录域（OpenCode 2.3.2 实测有 `model`、**没有** `catalog`）。
+   * 形状按官方文档 `ctx.model.transform(fn)` 声明；`reload()` 用于目录变更后重放。
+   */
+  model?: {
+    transform?: (fn: (catalog: CatalogView) => unknown) => Promise<unknown> | unknown;
+    reload?: () => Promise<unknown> | unknown;
+    list?: () => unknown;
+    default?: (input?: unknown) => Promise<unknown> | unknown;
+  };
   agent?: {
     transform: (fn: (editor: V2AgentEditor) => void) => Promise<unknown>;
+    /** 重放已注册的 transform（不会重跑 setup），配置热重载依赖它 */
+    reload?: () => Promise<unknown> | unknown;
   };
   tool?: {
     transform: (fn: (editor: V2ToolEditor) => void) => Promise<unknown>;
@@ -122,8 +140,15 @@ interface V1Hooks {
     output: { system: string[] },
   ) => Promise<void>;
   dispose?: () => Promise<void>;
+  /**
+   * 配置热重载钩子（**v2 入口专用**，v1 宿主不消费）。
+   *
+   * 重新读取配置文件、按与首次加载相同的规则重算覆盖项并写回 agents，
+   * 返回本次生效的覆盖映射（诊断用）。调用后需要 `ctx.agent.reload()`
+   * 让 transform 重放，改动才会落到宿主状态。
+   */
+  reloadConfig?: (projectDir?: string) => Record<string, AgentOverride>;
 }
-
 interface V1ToolInput {
   tool: string;
   sessionID: string;
@@ -256,15 +281,35 @@ export function createV2Plugin(): V2PluginDefinition {
       // ---------- 1. 代理注册 ----------
       // v2 的 AgentEditor 没有 add()，但 update() 对未知 id 会创建条目
       // （已用 OpenCode 2.2.5 真实二进制验证）。因此 13 个代理逐个 update 即可。
+      //
+      // ⚠️ 热重载关键：`agentDefs` 是 **可变引用**（const 数组、内容可改）。
+      // host 的 `agent.reload()` 只重放 transform、**不重跑 setup**，所以配置变更
+      // 必须写进这些对象，重放时才能读到新值（实测见 hot-reload 的探针结论）。
       const agentDefs = Object.values(hooks.agent ?? {});
       diag(`agentDefs=${agentDefs.length} names=${agentDefs.map((d) => d.name).join(',')}`);
+
+      // 从宿主读一次真实上下文，用于把变更事实交给上游
+      const projectDirectory = ctx.location?.directory;
+
+      // 快照「配置只写了哪些字段」，用于判断某代理是否被用户覆盖（诊断/统计用）
+      let activeOverrides: Record<string, AgentOverride> = {};
 
       // ---------- 补齐 agent 声明的 variant ----------
       // v2 宿主遇到 model.variants 里不存在的 variant 会抛 VariantUnavailableError
       // （v1 只是静默降级），导致子代理加载失败。
-      // 这里把 agent 配置声明的 variant 直接补进 catalog，让宿主能找到它。
+      // 这里把 agent 配置声明的 variant 直接补进 model 目录，让宿主能找到它。
       // 幂等：每次目录物化都会重放，已存在则跳过。
-      if (ctx.catalog && typeof ctx.catalog.transform === 'function') {
+      //
+      // ⚠️ 真实宿主（2.3.2 实测）**没有** `ctx.catalog` 域，模型目录挂在 `ctx.model`
+      // 上。两处都接：有 catalog 用 catalog，否则退回 model。
+      const catalogDomain =
+        ctx.catalog ??
+        (ctx.model as { transform?: (fn: (catalog: CatalogView) => unknown) => Promise<unknown> } | undefined);
+      const collectDeclaredVariants = (): Array<{
+        providerID: string;
+        modelID: string;
+        variant: string;
+      }> => {
         const declared: Array<{ providerID: string; modelID: string; variant: string }> = [];
         for (const def of agentDefs) {
           const cfg = resolveConfig(def);
@@ -274,11 +319,15 @@ export function createV2Plugin(): V2PluginDefinition {
           if (typeof variant !== 'string' || variant.length === 0) continue;
           declared.push({ providerID: ref.providerID, modelID: ref.id, variant });
         }
+        return declared;
+      };
 
-        if (declared.length > 0) {
+      if (catalogDomain && typeof catalogDomain.transform === 'function') {
+        if (collectDeclaredVariants().length > 0) {
           try {
-            await ctx.catalog.transform((catalog: CatalogView) => {
-              backfillVariants(catalog, declared, diag);
+            await catalogDomain.transform((catalog: CatalogView) => {
+              // 在重放时重新收集：热重载改了 model/variant 后，补齐也要跟上
+              backfillVariants(catalog, collectDeclaredVariants(), diag);
             });
           } catch {
             // catalog 不可用：不阻断代理注册。此时 variant 保持原样下发，
@@ -312,6 +361,51 @@ export function createV2Plugin(): V2PluginDefinition {
             editor.default('co-orchestrator');
           }
         });
+      }
+
+      // ---------- 1.2 配置热重载 ----------
+      // 宿主只把 `opencode.json(c)` 当配置输入（`config/discovery.ts` 的 names），
+      // cohub 自有的 `oh-my-opencode-cohub.json` 不在任何监听目标内；插件本身又只在
+      // setup 期读一次配置。于是"改完模型要 `opencode reload` 甚至重启"。
+      //
+      // 这里补上：监听文件 → 重读 → 写回 `agentDefs` → `ctx.agent.reload()`。
+      // 官方明确支持在 setup 之外调用（reload 只重放 transform、不重跑 setup），
+      // 所以配置必须落在**可变引用**里，不能是闭包快照。
+      let watcher: { close(): void; watchedDirectories(): string[] } | undefined;
+      if (typeof hooks.reloadConfig === 'function') {
+        const configFiles = [
+          USER_CONFIG_PATH,
+          ...(typeof projectDirectory === 'string'
+            ? [path.join(projectDirectory, PROJECT_CONFIG_RELATIVE)]
+            : []),
+        ];
+        try {
+          watcher = watchConfigFiles({
+            files: configFiles,
+            onDiag: diag,
+            onChange: (file) => {
+              // 去抖与内容比较已在热重载模块内完成，这里只做"重读 + 重放"
+              try {
+                activeOverrides = hooks.reloadConfig?.(projectDirectory) ?? {};
+                diag(`配置已重读: ${file} overrides=${Object.keys(activeOverrides).length}`);
+              } catch (error) {
+                // 配置写坏时保留上一份有效配置，绝不让插件因此不可用
+                diag(
+                  `配置重读失败，保留旧配置: ${error instanceof Error ? error.message : String(error)}`,
+                );
+                return;
+              }
+              // reload 是异步的；不 await 以免阻塞 watcher 回调（宿主自己会串行化重放）
+              void Promise.resolve(ctx.agent?.reload?.()).catch((error: unknown) => {
+                diag(`agent.reload 失败: ${error instanceof Error ? error.message : String(error)}`);
+              });
+            },
+          });
+          diag(`热重载已启用，监听目录=${watcher.watchedDirectories().join(' | ')}`);
+        } catch (error) {
+          // 监听不可用不应阻断插件（例如受限容器里 fs.watch 被禁）
+          diag(`热重载不可用: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
 
       // ---------- 1.5 队长运行时守卫 ----------
@@ -534,6 +628,12 @@ export function createV2Plugin(): V2PluginDefinition {
 
       // ---------- 6. 卸载 ----------
       return () => {
+        // 先停监听再释放业务资源：否则卸载过程中还能触发一次 reload
+        try {
+          watcher?.close();
+        } catch {
+          // 关闭失败不影响插件卸载
+        }
         void hooks.dispose?.();
       };
     },

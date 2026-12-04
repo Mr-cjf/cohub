@@ -31,15 +31,18 @@ export interface CoHubConfig {
   diag?: CtxDiagConfig;
 }
 
-/** 配置文件路径 */
-const USER_CONFIG_PATH = path.join(os.homedir(), '.config', 'opencode', 'oh-my-opencode-cohub.json');
+/** 用户级配置文件路径（导出：v2 入口的配置热重载需要监听它） */
+export const USER_CONFIG_PATH = path.join(os.homedir(), '.config', 'opencode', 'oh-my-opencode-cohub.json');
+
+/** 项目级配置文件相对项目根的路径（导出原因同上） */
+export const PROJECT_CONFIG_RELATIVE = path.join('.opencode', 'oh-my-opencode-cohub.json');
 
 /** 加载用户配置（项目级优先覆盖用户级） */
 export function loadCoHubConfig(projectDir?: string): CoHubConfig {
   const base = readJSON(USER_CONFIG_PATH) as CoHubConfig;
   if (!projectDir) return base;
 
-  const projectPath = path.join(projectDir, '.opencode', 'oh-my-opencode-cohub.json');
+  const projectPath = path.join(projectDir, PROJECT_CONFIG_RELATIVE);
   const project = readJSON(projectPath) as CoHubConfig;
   if (!project || Object.keys(project).length === 0) return base;
 

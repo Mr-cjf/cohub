@@ -21,7 +21,7 @@ import { assessQuality, isQualityEnabled } from './task-manager/quality';
 import { ContextEngine } from './context/engine';
 import { resolveStrategy } from './context/strategy';
 import type { ContextStrategy } from './context/types';
-import { loadCoHubConfig, resolveReuseBudget, type AgentOverride } from './config/loader';
+import { loadCoHubConfig, resolveReuseBudget, type AgentOverride, type CoHubConfig } from './config/loader';
 import { appendCtxDiag, appendTaskDiag, resolveCtxDiagSettings } from './context/diag-log';
 import { createCouncilTool, CouncilManager } from './tools/council';
 import { createCloseJobTool } from './tools/job-control';
@@ -363,7 +363,47 @@ const CoHubPlugin: Plugin = async (input, options) => {
   ];
 
   // ===== 加载用户配置覆盖 =====
+  // 内置基线：记下「没有任何用户配置时」的样子，供热重载回滚。
+  // 没有它的话，用户删掉某条覆盖后旧模型会一直残留到下次进程重启。
+  const builtinAgentSettings = new Map<string, { model?: unknown; variant?: unknown; prompt?: unknown }>();
+  for (const agent of agents) {
+    const cfg = agent.config as Record<string, unknown>;
+    builtinAgentSettings.set(agent.name, {
+      model: cfg.model,
+      variant: cfg.variant,
+      prompt: cfg.prompt,
+    });
+  }
+
+  /**
+   * 把一份配置的 `agents` 覆盖应用到内置 agents 上（先回滚基线，再叠加覆盖）。
+   * 首次加载与配置热重载共用这一条路径，保证两者的合并结果不会分叉。
+   */
+  const applyAgentOverrides = (config: CoHubConfig): Record<string, AgentOverride> => {
+    const applied: Record<string, AgentOverride> = {};
+    for (const agent of agents) {
+      const cfg = agent.config as Record<string, unknown>;
+      const builtin = builtinAgentSettings.get(agent.name);
+      if (builtin) {
+        if (builtin.model === undefined) delete cfg.model;
+        else cfg.model = builtin.model;
+        if (builtin.variant === undefined) delete cfg.variant;
+        else cfg.variant = builtin.variant;
+        if (builtin.prompt === undefined) delete cfg.prompt;
+        else cfg.prompt = builtin.prompt;
+      }
+      const override = config.agents?.[agent.name];
+      if (!override) continue;
+      if (override.model) cfg.model = override.model;
+      if (override.variant) cfg.variant = override.variant;
+      if (override.prompt) cfg.prompt = override.prompt;
+      applied[agent.name] = override;
+    }
+    return applied;
+  };
+
   const userConfig = loadCoHubConfig(projectDir);
+  applyAgentOverrides(userConfig);
   // 软复用预算（默认开启 200K；非法字段消费侧回退默认；关闭时不影响既有任务追踪）
   const reuseBudget = resolveReuseBudget(userConfig.reuseBudget);
   /**
@@ -391,16 +431,6 @@ const CoHubPlugin: Plugin = async (input, options) => {
   };
   // 诊断开关（缺省关闭）：在初始化时求值一次，热路径只读常量
   const ctxDiag = resolveCtxDiagSettings(userConfig.diag);
-  if (userConfig.agents) {
-    for (const agent of agents) {
-      const override = userConfig.agents[agent.name];
-      if (override) {
-        if (override.model) (agent.config as Record<string, unknown>).model = override.model;
-        if (override.variant) (agent.config as Record<string, unknown>).variant = override.variant;
-        if (override.prompt) agent.config.prompt = override.prompt;
-      }
-    }
-  }
 
   syncAgentConfig();  // 写入 agent 配置供 TUI 面板读取（覆盖完成后执行）
 
@@ -870,11 +900,24 @@ const CoHubPlugin: Plugin = async (input, options) => {
     agentConfigs[agent.name] = base;
   }
 
+  // 供 v2 入口做配置热重载：重新读取配置文件后按同一份规则重算覆盖项，
+  // 并把结果直接写回 `agent.config`（v2 的 transform 重放时读的就是这些对象）。
+  // 与首次加载共用 `applyAgentOverrides`，两者不会分叉。
+  const reloadUserConfig = (projectDirOverride?: string): Record<string, AgentOverride> => {
+    const fresh = loadCoHubConfig(projectDirOverride ?? projectDir);
+    const applied = applyAgentOverrides(fresh);
+    syncAgentConfig();
+    return applied;
+  };
+
   return {
     name: 'oh-my-opencode-cohub',
 
     // 方式一：直接返回 agent 字段（HTTP 服务器模式更可靠）
     agent: agentConfigs,
+
+    // v2 入口用：配置热重载钩子（重新加载 JSON 并重算覆盖项）
+    reloadConfig: reloadUserConfig,
 
     // 工具：council_session（多模型并行共识）+ close_job（中止卡住子任务）
     tool: await wrapPortableTools({ ...councilTools, ...jobTools, ...graphifyTools }),
