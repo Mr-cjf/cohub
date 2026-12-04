@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## [1.24.0] - 2026-12-04
+
+### 新增
+
+- **配置热重载（2.x 入口）**：`~/.config/opencode/oh-my-opencode-cohub.json` 与项目级 `.opencode/oh-my-opencode-cohub.json` 保存后**自动生效**，不再需要 `opencode reload` 或重启。实现分三层：
+  - `src/v2/hot-reload.ts`（新增）：`watchConfigFiles({ files, onChange })` 监听配置文件所在**目录**而非文件本身（编辑器用 rename 替换目标文件时文件级监听会失效，且文件可能尚不存在）。用 `byDirectory: Map<string, Map<string,string>>` 记录**原始路径**作为键（`path.join` 在 Windows 上会把 `/` 换成 `\`，导致键对不上），只在内容真正变化时才回调；200ms 去抖，`timer.unref()` 不阻止进程退出；监听目录不存在只写诊断不抛错；`close()` 幂等。
+  - `src/index.ts`：新增 `builtinAgentSettings` 记录 13 个代理「无用户配置时」的 model/variant/prompt 基线，抽出 `applyAgentOverrides(config)` 统一「先回滚基线、再叠加覆盖」（**没有基线回滚的话，用户删掉某条覆盖后旧模型会残留到下次进程重启**）。首次加载与热重载共用这一条路径，两者不会分叉。导出 `reloadConfig` 钩子供 v2 入口调用。
+  - `src/v2/index.ts`：setup 末尾起 watcher，回调里 `reloadConfig()` 重读配置并写回 `agentDefs`（**必须是可变引用**），再调 `ctx.agent.reload()` 重放已注册的 transform。配置解析失败时**保留上一份有效配置**（插件不会因配置写坏而不可用）；`fs.watch` 不可用只写诊断、不阻断插件；卸载时先 `watcher.close()` 再 `dispose()`，避免卸载过程中再触发一次 reload。
+- **`variant` 补齐跟随热重载**：原先 variant 只按 setup 期的 `agentDefs` 快照补齐；现在改为在 `catalog.transform` 回调内**重新收集**，改配置里的 `variant` 后补齐结果同步更新，不会因目录里缺 variant 抛 `VariantUnavailableError`。
+- **`ctx.model` 兜底**：真实宿主（OpenCode 2.3.2 实测）**没有** `ctx.catalog` 域，模型目录挂在 `ctx.model` 上。现在 `ctx.catalog ?? ctx.model` 两处都接。
+
+### 修复
+
+- **`src/v2/index.ts` 的 `AgentEditor.default()` 与 `agentDefs` 顺序**：重排后 `projectDirectory` / `activeOverrides` 在 agent 注册之前声明，避免热重载回调读到 `undefined`。
+
+### 变更
+
+- **`src/config/loader.ts`**：导出 `USER_CONFIG_PATH` 与 `PROJECT_CONFIG_RELATIVE`，供 v2 入口监听（此前是模块私有常量）。
+
+### 测试边界
+
+- 单测 `bun test ./src`：**683 pass / 0 fail**（36 个文件、1872 条断言），含新增 `src/v2/hot-reload.test.ts`（11 例：内容未变不回调、去抖合并、rename 替换后仍能捕获、监听目录不存在不抛错、多个文件分别触发、`close()` 幂等、`filename: null` 时保守复查、回调抛错被捕获等）。
+- `tsc --noEmit`、`npm run build` 通过；`dist/v2/index.js` 中 `@opencode-ai/plugin` **仅**出现在 `loadV1Tool()` 内的动态 `await import`（1 处），无静态 import。
+- 离线端到端脚本（fake ctx + 构建产物）验证：`plugin id = oh-my-opencode-cohub`、setup 完成、写配置后 `reloadConfig` 被调用、`ctx.agent.reload()` 触发 1 次。
+- **本轮未做真实宿主端到端验收**：未在运行中的 OpenCode 里用真实模型验证改配置后的实际生效链路。
+
 ## [1.23.0] - 2026-12-02
 
 ### 新增
