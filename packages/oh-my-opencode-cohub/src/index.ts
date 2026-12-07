@@ -21,7 +21,13 @@ import { assessQuality, isQualityEnabled } from './task-manager/quality';
 import { ContextEngine } from './context/engine';
 import { resolveStrategy } from './context/strategy';
 import type { ContextStrategy } from './context/types';
-import { loadCoHubConfig, resolveReuseBudget, type AgentOverride, type CoHubConfig } from './config/loader';
+import {
+  loadCoHubConfig,
+  loadCoHubConfigStrict,
+  resolveReuseBudget,
+  type AgentOverride,
+  type CoHubConfig,
+} from './config/loader';
 import { appendCtxDiag, appendTaskDiag, resolveCtxDiagSettings } from './context/diag-log';
 import { createCouncilTool, CouncilManager } from './tools/council';
 import { createCloseJobTool } from './tools/job-control';
@@ -435,16 +441,21 @@ const CoHubPlugin: Plugin = async (input, options) => {
   syncAgentConfig();  // 写入 agent 配置供 TUI 面板读取（覆盖完成后执行）
 
   // ===== 应用文件级覆盖（优先级：文件替换 > 文件追加 > JSON 配置 > 内置常量） =====
-  for (const agent of agents) {
-    const override = fileOverrides[agent.name];
-    if (override) {
+  //
+  // 幂等前提：调用前 `agent.config.prompt` 必须是「内置基线 + JSON 覆盖」的样子
+  // （即先跑 `applyAgentOverrides`），否则重复 reload 会把 append 片段叠加多次。
+  const applyFileOverrides = (overrides: PromptOverrides): void => {
+    for (const agent of agents) {
+      const override = overrides[agent.name];
+      if (!override) continue;
       agent.config.prompt = resolvePrompt(
         agent.config.prompt as string,
         override.replace,
         override.append,
       );
     }
-  }
+  };
+  applyFileOverrides(fileOverrides);
 
   // ===== Council 初始化（无配置时使用内置默认预设） =====
   const DEFAULT_COUNCIL_CONFIG = {
@@ -900,13 +911,48 @@ const CoHubPlugin: Plugin = async (input, options) => {
     agentConfigs[agent.name] = base;
   }
 
+  /**
+   * 把「可热更新字段」从 `agent.config` 同步到对外快照 `agentConfigs`。
+   *
+   * 为什么必须同步：`agentConfigs[name]` 是 `{ ...agent.config, ... }` 的**浅拷贝**，
+   * 装配时还叠加了 permission/tools 等由本插件强制的字段。v2 入口在 setup 期
+   * 用 `Object.values(hooks.agent)` 抓到这批对象后，只靠 `ctx.agent.reload()`
+   * 重放 transform 读它们（reload 不会重跑 setup）。若不同步，`agent.config`
+   * 已经换成新模型，派发用的仍是旧快照 —— 表现为"面板显示新模型、实际仍旧模型"，
+   * 必须新开主会话才生效。
+   *
+   * 只搬 model/variant/prompt 三个字段，**绝不整体替换**：整体替换会丢掉
+   * 上面装配阶段加工出来的 permission/tools 约束（队长 bash/edit deny 等）。
+   * 三个字段在快照里缺失时显式 delete，保证"用户删掉覆盖"能回到无键状态。
+   */
+  const syncAgentSnapshots = (): void => {
+    for (const agent of agents) {
+      const snapshot = agentConfigs[agent.name] as Record<string, unknown> | undefined;
+      if (!snapshot) continue;
+      const cfg = agent.config as Record<string, unknown>;
+      for (const key of ['model', 'variant', 'prompt'] as const) {
+        if (cfg[key] === undefined) delete snapshot[key];
+        else snapshot[key] = cfg[key];
+      }
+    }
+  };
+  // 首次装配后即对齐一次，让 setup 期抓到的快照与 `agent.config` 同源
+  syncAgentSnapshots();
+
   // 供 v2 入口做配置热重载：重新读取配置文件后按同一份规则重算覆盖项，
-  // 并把结果直接写回 `agent.config`（v2 的 transform 重放时读的就是这些对象）。
-  // 与首次加载共用 `applyAgentOverrides`，两者不会分叉。
+  // 并把结果写回 `agent.config` + 对外快照 `agentConfigs`（v2 的 transform
+  // 重放时读的就是快照对象）。与首次加载共用 `applyAgentOverrides`，两者不会分叉。
+  //
+  // 用严格加载：配置写坏时抛错，调用方（v2 watcher）保留上一份有效配置；
+  // 宽松加载会把坏 JSON 当成"空配置"，反而把已生效的 model/variant 回滚成内置值。
   const reloadUserConfig = (projectDirOverride?: string): Record<string, AgentOverride> => {
-    const fresh = loadCoHubConfig(projectDirOverride ?? projectDir);
+    const targetDir = projectDirOverride ?? projectDir;
+    const fresh = loadCoHubConfigStrict(targetDir);
     const applied = applyAgentOverrides(fresh);
+    // 文件级覆盖要跟着重算：否则 reload 会把上一次的 append 片段叠加进 prompt
+    applyFileOverrides(loadFileOverrides(targetDir));
     syncAgentConfig();
+    syncAgentSnapshots();
     return applied;
   };
 

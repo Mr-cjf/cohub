@@ -39,11 +39,28 @@ export const PROJECT_CONFIG_RELATIVE = path.join('.opencode', 'oh-my-opencode-co
 
 /** 加载用户配置（项目级优先覆盖用户级） */
 export function loadCoHubConfig(projectDir?: string): CoHubConfig {
-  const base = readJSON(USER_CONFIG_PATH) as CoHubConfig;
+  return loadCoHubConfigInternal(projectDir, false);
+}
+
+/**
+ * 严格版加载：文件**存在但内容不是合法 JSON**（或读取失败）时抛错，
+ * 而不是当成"空配置"。
+ *
+ * 为什么需要：热重载把"读不到配置"等同于"用户删掉了全部覆盖"，会把已经生效的
+ * model/variant 回滚成内置默认值——编辑到一半的半截 JSON 就会造成这种误回滚。
+ * 热重载用本函数，出错时调用方保留上一份有效配置；首次加载仍用宽松版，
+ * 保证坏配置不会让插件构造直接失败（宿主里插件加载失败比旧配置更糟）。
+ */
+export function loadCoHubConfigStrict(projectDir?: string): CoHubConfig {
+  return loadCoHubConfigInternal(projectDir, true);
+}
+
+function loadCoHubConfigInternal(projectDir: string | undefined, strict: boolean): CoHubConfig {
+  const base = readJSON(USER_CONFIG_PATH, strict) as CoHubConfig;
   if (!projectDir) return base;
 
   const projectPath = path.join(projectDir, PROJECT_CONFIG_RELATIVE);
-  const project = readJSON(projectPath) as CoHubConfig;
+  const project = readJSON(projectPath, strict) as CoHubConfig;
   if (!project || Object.keys(project).length === 0) return base;
 
   // 项目级覆盖用户级（shallow merge per-agent）
@@ -86,12 +103,19 @@ export function resolveReuseBudget(config?: Partial<ReuseBudgetConfig> | null): 
   return { enabled, maxInputTokens };
 }
 
-function readJSON(filePath: string): Record<string, unknown> | null {
+function readJSON(filePath: string, strict = false): Record<string, unknown> | null {
   try {
     if (!fs.existsSync(filePath)) return {};
     const raw = fs.readFileSync(filePath, 'utf-8');
     return JSON.parse(raw) as Record<string, unknown>;
-  } catch {
+  } catch (error) {
+    // 宽松模式（首次加载）保持原有"坏配置=无配置"行为，插件仍能起来；
+    // 严格模式（热重载）必须把错误交回调用方，绝不能静默回滚用户已生效的覆盖。
+    if (strict && fs.existsSync(filePath)) {
+      throw new Error(
+        `配置文件不是合法 JSON: ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     return {};
   }
 }
