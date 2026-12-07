@@ -7,6 +7,8 @@
     "build:dsh": "cd packages/dsh-cohub && npm run build",
     "build:codex": "npm --prefix packages/oh-my-codex-cohub run build",
     "test:codex": "npm --prefix packages/oh-my-codex-cohub test",
-    "install:codex": "npm --prefix packages/oh-my-codex-cohub run install:local"
+    "install:codex": "npm --prefix packages/oh-my-codex-cohub run install:local",
+    "config:web": "node packages/cohub-settings/src/cli.mjs",
+    "test:settings": "node --test packages/cohub-settings/test/*.test.mjs"
   }
 }

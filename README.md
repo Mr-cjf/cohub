@@ -12,6 +12,7 @@
 |--------|------|----------|------|
 | `packages/oh-my-opencode-cohub` | OpenCode 插件 | [CHANGELOG](packages/oh-my-opencode-cohub/CHANGELOG.md) | 已迁入，可构建 |
 | `packages/dsh-cohub` | DeepSeek Harness 插件 | [CHANGELOG](packages/dsh-cohub/CHANGELOG.md) | 已迁入，可构建 |
+| `packages/cohub-settings` | Codex / OpenCode 共用的本机浏览器设置页 | [README](packages/cohub-settings/README.md) | 源码随仓库交付（非 npm 包） |
 
 ## 目录结构
 
@@ -19,12 +20,24 @@
 |------|------|
 | `packages/dsh-cohub` | DSH 插件（13 个 skill、council 工具、orchestrator preset） |
 | `packages/oh-my-opencode-cohub` | OpenCode 插件（12 专职代理 + 1 个 GPT 变体、中文注入、TUI 面板） |
+| `packages/cohub-settings` | 两平台共用的浏览器设置页（仅绑定 127.0.0.1，`private: true`，零运行时依赖） |
 | `cohub-shared` | 跨包共享的零平台依赖纯逻辑单一真源，经 `sync.ts` 复制到各包 `src/shared/` |
 | `normify-cohub` | 本仓库自身的架构结构图（Normify 模块树 + 交互式 HTML） |
 | `docs` | 仓库级文档，如 `npm-release-setup.md` |
 | `.github` | 仓库根 CI/CD，如 `workflows/publish.yml` |
 
-根 `package.json` 提供两个便捷脚本：`npm run build:opencode` / `build:dsh`。
+根 `package.json` 提供便捷脚本：`npm run build:opencode` / `build:dsh`，以及设置页的
+`npm run config:web`（本机预览）与 `npm run test:settings`（设置包测试）。
+
+## 共用设置页
+
+`packages/cohub-settings` 是 Codex 与 OpenCode 共用的本机设置界面，**随 GitHub 源码交付**：
+包内 `private: true`，不发布 npm 包、不新增 npm payload，只通过源码运行。
+
+- 运行时要求 **Node.js ≥ 20**（使用 `node:test`、`node --test` 与 `fs.promises` 相关 API），无第三方依赖。
+- 平台：Windows 与 macOS/Linux 均支持；服务只绑定本机回环地址，令牌走 URL fragment。
+- 入口：`npm run config:web -- --project <项目目录>`（省略则用当前工作目录）。
+- 测试：`npm run test:settings`。
 
 ## 开发约定
 

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>cohub · 本地设置</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">跳到角色设置</a>
+  <header class="topbar">
+    <a class="brand" href="#workspace" aria-label="cohub 设置工作台">cohub<span>本地设置</span></a>
+    <span class="local-badge"><span aria-hidden="true">●</span> 本机工作台</span>
+  </header>
+  <main>
+    <section class="context" aria-label="配置位置">
+      <div class="intro"><div><p class="eyebrow">工作台 / 代理配置</p><h1>角色与模型</h1></div><p class="intro-note">为每个角色选择模型和推理选项。<br>更改只写入当前选择的配置层。</p></div>
+      <div class="selectors">
+        <fieldset><legend>平台</legend><div class="segmented" id="platform-control"><label><input type="radio" name="platform" value="codex" checked><span>Codex</span></label><label><input type="radio" name="platform" value="opencode"><span>OpenCode</span></label></div></fieldset>
+        <fieldset><legend>配置范围</legend><div class="segmented" id="scope-control"><label><input type="radio" name="scope" value="user" checked><span>用户</span></label><label><input type="radio" name="scope" value="project"><span>项目</span></label></div></fieldset>
+        <div class="target"><span class="small-label">目标文件</span><code id="target-path">等待读取配置…</code></div>
+      </div>
+    </section>
+    <div id="status" class="notice" role="status" aria-live="polite">正在连接本地配置…</div>
+    <div id="warnings" class="warnings" aria-label="配置提醒" hidden></div>
+    <div id="conflict" class="conflict" hidden><p>配置已被其他进程修改。你的草稿仍在页面中。重读会丢弃草稿并载入最新配置。</p><button id="conflict-reload" type="button">重读最新配置…</button></div>
+    <section id="workspace" class="workspace" aria-labelledby="roles-title" tabindex="-1">
+      <div class="workspace-head"><div><h2 id="roles-title">角色设置 <span id="role-count" class="count">—</span></h2><p id="field-guide">每项可设置本层值，或移除覆盖以使用合并后的配置。</p></div><label class="search"><span>查找角色</span><input id="search" type="search" placeholder="输入角色名称或 ID" autocomplete="off" aria-keyshortcuts="Control+K Meta+K"></label></div>
+      <div class="column-guide" aria-hidden="true"><span>角色 / 本层设置</span><span>右侧显示当前合并值与来源</span></div>
+      <form id="settings-form" novalidate><div id="roles" aria-busy="true"><p class="empty">正在读取角色…</p></div></form>
+      <div id="empty-filter" class="empty" hidden><strong>没有匹配的角色</strong><p>试试角色 ID，或清空查找条件。</p><button id="clear-search" type="button">清空查找</button></div>
+    </section>
+    <footer class="savebar"><div><strong id="draft-count">尚无更改</strong><span id="save-hint">保存后，请在新会话或重启宿主后确认生效。</span></div><div class="actions"><button id="reload" type="button">重新读取</button><button id="undo" type="button" disabled>撤销更改</button><button id="save" class="primary" type="submit" form="settings-form" disabled>保存更改</button></div></footer>
+  </main>
+  <dialog id="confirm-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description"><h2 id="dialog-title">放弃未保存的更改？</h2><p id="dialog-description">此操作会丢弃当前草稿。</p><div class="actions"><button id="dialog-cancel" type="button">保留草稿</button><button id="dialog-confirm" class="primary" type="button">放弃并继续</button></div></dialog>
+</body>
+</html>
