@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## [1.25.0] - 2026-12-07
+
+### 修复
+
+- **配置热重载后「同一个主会话」派发仍用旧模型**：`src/index.ts` 用
+  `{ ...agent.config, name, description }` 生成对外快照 `agentConfigs`（= 工厂返回的
+  `hooks.agent`）。v2 入口在 setup 期用 `Object.values(hooks.agent)` 抓住这批对象，
+  之后只靠 `ctx.agent.reload()` 重放 transform 读它们（reload **不会**重跑 setup）。
+  旧实现里 `reloadConfig` 只更新 `agent.config`、没有回写快照，于是面板显示新模型、
+  实际派发仍旧模型 —— 表现为「改完配置必须新开主会话才生效」。
+  - 新增 `syncAgentSnapshots()`：把 `agent.config` 的 `model` / `variant` / `prompt`
+    **原地**同步到快照对象（缺失键显式 `delete`，让「用户删掉覆盖」能回到无键状态）。
+    只搬这三个字段、绝不整体替换，装配期加工出的 `permission` / `tools` 约束
+    （队长 bash/edit deny、council_session / close_job 边界）完整保留。
+  - 首次装配后立即对齐一次；`reloadConfig` 末尾再对齐一次，因此同一个 V2 实例后续
+    派发从最新定义读取，无需新开会话。
+- **坏配置不再静默回滚**：`src/config/loader.ts` 新增 `loadCoHubConfigStrict()`，
+  文件存在但内容不是合法 JSON 时抛错（`loadCoHubConfig()` 首次加载仍保持宽松语义，
+  插件不会因坏配置构造失败）。热重载改用严格加载，watcher 捕获异常后保留上一份有效
+  配置，编辑到一半的半截 JSON 不会把已生效的 model/variant 打回内置默认值。
+- **文件级提示词覆盖跟随热重载**：抽出 `applyFileOverrides()`，reload 时按
+  `loadFileOverrides()` 重算，避免 `*_append.md` 片段在多次 reload 后重复叠加。
+
+### 测试
+
+- 新增 `src/v2/hot-reload-agent-sync.test.ts`（真实 v1 工厂 + 真实 `applyAgentDefinition`，
+  在临时 HOME 子进程内隔离运行，不启动宿主、不调用模型、不读真实配置）：
+  reload 后快照与内部配置一致、transform 读到新 provider/model/variant、
+  权限字段不被整体替换、删覆盖后旧键被清除、坏 JSON 抛错且保留上一份有效配置、
+  V1 config hook 读到同步后的值。
+
 ## [1.24.0] - 2026-12-04
 
 ### 新增

@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.24.0
+> 本文对应 v1.25.0
 
 ## 特性
 
@@ -53,7 +53,9 @@ opencode plugin oh-my-opencode-cohub@<精确版本号> --global --force
 2. 插件运行时写入默认配置文件 `~/.config/opencode/oh-my-opencode-cohub.json`
 3. **重启 OpenCode 后生效**——已运行的会话不会热切加载新版本，需用户重启
 
-> **v1.24.0+：改 `oh-my-opencode-cohub.json` 不用再重启**（仅 2.x 入口）。插件会监听用户级与项目级配置文件，保存后约 200ms 自动重读并重放代理配置，当前会话在下一个 step 边界即可用上新模型；`variant` 的自动补齐也会同步跟上。三种情况仍需重启：
+> **v1.24.0+：改 `oh-my-opencode-cohub.json` 不用再重启**（仅 2.x 入口）。插件会监听用户级与项目级配置文件，保存后约 200ms 自动重读并重放代理配置；`variant` 的自动补齐也会同步跟上。三种情况仍需重启：
+>
+> 注：1.24.0 的 reload 只更新了内部配置，v2 入口持有的 agent 快照没有跟着变，表现为「面板里是新的、实际派发还是旧模型，必须新开主会话」——1.25.0 起把 model / ariant / prompt 同步进同一份快照（装配期加工的权限边界原样保留），当前主会话在下一个 step 边界就能用上新定义。
 >
 > - 用的是 **1.x 宿主**（只有 2.x 入口带热重载）
 > - 改的是 `opencode.json` 本身（`provider` / `models` / `plugins` 等，这类变更由宿主自己管，仍走 `opencode reload`）
