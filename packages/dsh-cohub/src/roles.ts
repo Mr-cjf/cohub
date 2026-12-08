@@ -721,31 +721,41 @@ export interface DispatchOnlySnapshot {
 }
 
 /**
- * 该 preset id 是否「纯调度主代理」。
+ * 该 presetId 是否为**纯调度主代理**——即其工具面不应挂执行类工具
+ * （文件 / Shell / 联网检索；联网检索由 co-librarian 代劳，见 lead-guard 的 `LEAD_EXEC_TOOL_DENY`）。
  *
- * 三条命中路径（与运行时人格、团队限员同源）：
- *   ① `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）—— 内置主调度者 preset；
- *   ② 团队预设（`cohub-team-<id>` 或团队自定义 `presetId`）且该团队的队长 kind 为 `lead`；
- *   ③ ②的特例：内置 dev 团队直接复用 `presetId: "co-orchestrator"`，被 ①覆盖。
+ * 命中路径（按优先级，与运行时人格 / 团队限员同源，全部复用既有判定，不复刻第二套规则）：
+ *   ⓪ **快照中的团队显式占用该 preset id**（`teams[].presetId`）→ 以
+ *      {@link resolveSessionTeam} 解析出的**实际队长**为准。`co-orchestrator` 不是保留字：
+ *      team-presets.ts 的「id 冲突时用户优先」与 resolveSessionTeam 的「用户团队优先」
+ *      都允许用户用自己的团队接管它，此时团队语义（队长是谁）优先于「静态主预设」默认身份。
+ *      注：team-presets 侧快照是「用户 ∪ 内置」，故内置 dev 复用该 id 时也走本档，
+ *      但 resolveSessionTeam 解析出的正是 dev 的 `lead: co-orchestrator`，结果同为纯调度；
+ *   ① `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）且**没有**用户团队占用该 id
+ *      —— 静态主预设；内置 dev 团队复用同一 id（`dev.presetId`）不算用户覆盖，仍是纯调度；
+ *   ② 其它团队预设（`cohub-team-<id>` 或团队显式 `presetId`）且该团队队长
+ *      `resolveRoleKind(...) === "lead"`。
  *
- * 判定为 false 的情形（**故意不判为纯调度**）：
- *   · presetId 为空 —— 拿不到 preset 身份（旧宿主 / preset-free 组合），无法判定，按通用
- *     编码代理对待（它不是「纯调度」，不该被剥夺执行工具）；
- *   · 执行型队长的团队（`lead` 回退到 co-fixer 之类的 member）—— 这个队长要自己干活；
- *   · 任意子代理档位 preset（`cohub-subagent-*`）与官方 code preset。
+ * 不命中（返回 false）：空 / 纯空白 presetId、执行型队长团队（队长回退到 co-fixer 之类 member 角色，
+ * **含用户团队接管 co-orchestrator 的情形**）、`cohub-subagent-*` 档位预设、官方 code preset
+ * ——它们要么有自己的执行职责，要么根本不需要联网。
  */
-export function isDispatchOnlyPresetId(
-  presetId: string,
-  snapshot: DispatchOnlySnapshot = {},
-): boolean {
+export function isDispatchOnlyPresetId(presetId: string | undefined, snapshot: DispatchOnlySnapshot = {}): boolean {
   const id = (presetId ?? "").trim();
   if (id.length === 0) return false;
+  // ⓪ 快照中有团队显式占用该 id → 团队语义优先（例：用户把 co-orchestrator 挂成 lead=co-fixer 的
+  //    实施团队，它就是执行型主代理，不该被当作纯调度裁掉执行工具）。
+  const ownedByTeam = (snapshot.teams ?? []).some((team) => teamPresetId(team) === id);
+  if (ownedByTeam) {
+    const owned = resolveSessionTeam(snapshot, id);
+    if (owned !== null) {
+      return resolveRoleKind(owned.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
+    }
+  }
+  // ① 静态主预设（内置 dev 团队复用该 id 也走这里：内置不算覆盖，默认恒纯调度）
   if (id === PRIMARY_AGENT_ROLE) return true;
-  // 团队预设：先按 presetId 命中团队，再由**队长角色种类**决定（与 team-presets.ts 的
-  // buildTeamDef / index.ts 的人格注入同源）。resolveSessionTeam 返回的 lead 已经过
-  // resolveTeamLead 的回退规则（显式 lead 必须在成员表里且 kind=lead，否则回退
-  // co-orchestrator → members[0]），所以这里只判 kind，不重复实现回退。
-  const team = resolveSessionTeam({ teams: snapshot.teams, customRoles: snapshot.customRoles }, id);
+  // ② 团队预设：队长解析与运行时完全同源（用户团队优先、再内置团队、lead 回退规则一并生效）
+  const team = resolveSessionTeam(snapshot, id);
   if (team === null) return false;
   return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
 }

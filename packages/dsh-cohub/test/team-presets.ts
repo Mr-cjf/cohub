@@ -285,6 +285,87 @@ check("跳过未知成员（共 2 人，无该名字）",
 check("打印 skip 日志",
   ghostLogs.some((line) => line.includes("[cohub/team-preset] persona skip unknown member=no-such-role")));
 
+// ── ⑪ 保留 ID `co-orchestrator` 被用户团队抢占：纯调度 vs 执行型 ───────────────
+// 背景：`co-orchestrator` 是静态主预设 id，但**不是保留字**——用户团队可用 `presetId` 接管它
+//       （team-presets.ts「id 冲突时用户优先」，内置 dev 团队该条整体跳过，见源码 ② 段）。
+//       此时「纯不纯调度」必须按**用户团队的真实队长**判定，而不是按 id 静态认定：
+//       否则用户挂一个 lead=co-fixer 的实施型团队到该 id，就会被误裁掉执行/联网工具。
+// 两类都断言「确实用的是用户定义」：团队名（persona 首行 label）、队长、成员行、order 段位。
+// 断言口径：preset 组装结果（buildTeamPresetDefs）里 tool-web 行是否存在——与 lead-guard 的
+//       restricted 白名单同源（roles.isDispatchOnlyPresetId 是唯一判定入口）。
+console.log("===== ⑪ 保留 ID co-orchestrator 被用户团队抢占：纯调度 / 执行型两类 =====");
+{
+  /** 递归收集插件行 id（delegation 是 cordis:group，子行在 config 里） */
+  const collectRowIds = (lines: any[]): string[] =>
+    lines.flatMap((line) => [line.id, ...(Array.isArray(line.config) ? collectRowIds(line.config) : [])]);
+  const findDef = (teams: any[], id: string) => buildTeamPresetDefs({ teams }).find((def: any) => def.id === id)!;
+  const personaOf = (def: any): string => def.plugins.find((line: any) => line.id === "persona").config.prefix;
+
+  // ① 纯调度用户团队占用保留 id：队长 co-orchestrator（kind=lead）→ 仍判纯调度
+  const pureTeam = {
+    id: "hijack-pure",
+    name: "接管纯调度组",
+    members: ["co-orchestrator", "co-librarian"],
+    lead: "co-orchestrator",
+    presetId: "co-orchestrator",
+  };
+  const pureDef = findDef([pureTeam], "co-orchestrator");
+  const pureIds = collectRowIds(pureDef.plugins);
+  const purePersona = personaOf(pureDef);
+  check("① 纯调度抢占：预设 id 就是保留 id co-orchestrator", pureDef.id === "co-orchestrator");
+  check("① 纯调度抢占：确实用的是用户定义（persona 首行 label 报用户团队名与用户队长）",
+    purePersona.startsWith("你是 cohub 团队「接管纯调度组」的主代理（团队 id hijack-pure；队长 co-orchestrator）。"));
+  check("① 纯调度抢占：order 落在用户团队段位（非内置 40/41）",
+    pureDef.order >= TEAM_PRESET_ORDER_BASE);
+  check("① 纯调度抢占：不挂 tool-web（联网一律派 co-librarian）", !pureIds.includes("tool-web"));
+  check("① 纯调度抢占：不挂原生 subagent / subagent_fork",
+    !pureIds.includes("tool-subagent") && !pureIds.includes("tool-subagent-fork"));
+  check("① 纯调度抢占：内置 dev 版本被用户版整体覆盖（同名只留 1 条，且是用户版）",
+    buildTeamPresetDefs({ teams: [pureTeam] }).filter((def: any) => def.id === "co-orchestrator").length === 1);
+
+  // ② 执行型用户团队占用保留 id：队长 co-fixer（kind=member，回退规则不触发）→ 不得判纯调度
+  const execTeam = {
+    id: "hijack-exec",
+    name: "接管执行组",
+    members: ["co-fixer", "co-oracle"],
+    lead: "co-fixer",
+    presetId: "co-orchestrator",
+  };
+  const execDef = findDef([execTeam], "co-orchestrator");
+  const execIds = collectRowIds(execDef.plugins);
+  const execPersona = personaOf(execDef);
+  check("② 执行型抢占：预设 id 同样是保留 id co-orchestrator", execDef.id === "co-orchestrator");
+  check("② 执行型抢占：确实用的是用户定义（persona 首行 label 报用户团队名与用户队长）",
+    execPersona.startsWith("你是 cohub 团队「接管执行组」的主代理（团队 id hijack-exec；队长 co-fixer）。"));
+  check("② 执行型抢占：队长未被回退（仍是 co-fixer，不是 members[0] 之外的角色）",
+    resolveActiveTeam({ teams: [execTeam as any], activeTeam: "hijack-exec" })?.lead === "co-fixer");
+  check("② 执行型抢占：挂 tool-web（执行型主代理自己可以联网）", execIds.includes("tool-web"));
+  check("② 执行型抢占：挂原生 subagent / subagent_fork（与执行型队长一致）",
+    execIds.includes("tool-subagent") && execIds.includes("tool-subagent-fork"));
+
+  // ③ 两组同快照：重复 preset id 的既有语义（先到先得）不得影响单组语义正确性
+  //    实测既有语义：同一快照里两个用户团队都用 presetId=co-orchestrator 时，按 config.teams 顺序
+  //    **先到先得**——排前者占用保留 id，排后者**整条不产出**（不是降级成推导 id）。
+  //    这是 buildTeamPresetDefs 的既有去重行为，不在本版变更；本版只保证「幸存的保留 id 仍按
+  //    自己的真实队长判定」，两种排序各验一次。UI 侧拦截重复 presetId 属配置层职责，不在本断言范围。
+  const bothPureFirst = buildTeamPresetDefs({ teams: [pureTeam, execTeam] });
+  const bothExecFirst = buildTeamPresetDefs({ teams: [execTeam, pureTeam] });
+  check("③ 二元快照里保留 id 只产出 1 条",
+    bothPureFirst.filter((def: any) => def.id === "co-orchestrator").length === 1
+    && bothExecFirst.filter((def: any) => def.id === "co-orchestrator").length === 1);
+  check("③ 后位团队整条不产出（既有先到先得语义，不降级成推导 id）",
+    !bothPureFirst.some((def: any) => def.id === "cohub-team-hijack-exec")
+    && !bothExecFirst.some((def: any) => def.id === "cohub-team-hijack-pure"));
+  const survivorPure = bothPureFirst.find((def: any) => def.id === "co-orchestrator")!;
+  check("③ 纯调度组先到 → 幸存者是纯调度（不挂 tool-web，persona 报用户团队与用户队长）",
+    !collectRowIds(survivorPure.plugins).includes("tool-web")
+    && personaOf(survivorPure).startsWith("你是 cohub 团队「接管纯调度组」的主代理（团队 id hijack-pure；队长 co-orchestrator）。"));
+  const survivorExec = bothExecFirst.find((def: any) => def.id === "co-orchestrator")!;
+  check("③ 执行型组先到 → 幸存者是执行型（挂 tool-web，persona 报用户团队与用户队长）",
+    collectRowIds(survivorExec.plugins).includes("tool-web")
+    && personaOf(survivorExec).startsWith("你是 cohub 团队「接管执行组」的主代理（团队 id hijack-exec；队长 co-fixer）。"));
+}
+
 console.log("");
 console.log(`=== team-presets：PASS ${pass}，FAIL ${fail} ===`);
 if (fail > 0) process.exit(1);

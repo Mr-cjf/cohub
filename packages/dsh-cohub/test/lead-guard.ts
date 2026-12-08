@@ -29,6 +29,7 @@ import ToolRuntime from "@deepseek-ai/dsh-tools";
 import { ToolExecutionPipeline, executeToolBatch } from "@deepseek-ai/dsh-tools/pipeline";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import {
+  LEAD_DENIED_WEB_TOOL_NAMES,
   LEAD_DENIED_TRANSPORT_TOOL_NAMES,
   LEAD_EXEC_TOOL_DENY,
   LEAD_SCHEDULER_TOOL_ALLOW,
@@ -172,10 +173,28 @@ function makePluginCtx(presetId: string | undefined) {
     "delegate", "delegate_batch", "todo_write", "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
-    "workflow", "ralph", "present", "web_search", "web_fetch",
+    "workflow", "ralph", "present",
     "compress", "decompress", "search_context", "acp_status", "acp_cache",
   ]) {
     check("调度类工具在白名单：" + name, allow.has(name));
+  // 联网检索：主代理**不得**亲自联网（查事实是 co-librarian 的本职）。三处必须同时成立：
+  // ① 不在白名单（restrict 会把它裁掉）；② isSchedulerToolName 为 false（dispatch 守卫会拒）；
+  // ③ 拒绝文案明确指向 delegate → co-librarian（模型知道下一步该派谁）。
+  for (const name of LEAD_DENIED_WEB_TOOL_NAMES) {
+    check("联网工具不在白名单：" + name, !allow.has(name));
+    check("isSchedulerToolName(" + name + ") → false", isSchedulerToolName(name) === false);
+    check("isSchedulerToolName 对带空白的 " + name + " 也不放行", isSchedulerToolName(" " + name + " ") === false);
+    const reason = leadDenyReason(name);
+    check("拒绝文案指向 delegate → co-librarian：" + name,
+      reason.includes("delegate") && reason.includes("co-librarian") && reason.includes("联网"));
+    check("拒绝文案不再退化为通用「不在调度白名单内」：" + name, !reason.includes("不在调度白名单内"));
+  }
+  check("联网拒绝名单恰好是 web_search / web_fetch",
+    LEAD_DENIED_WEB_TOOL_NAMES.length === 2
+    && LEAD_DENIED_WEB_TOOL_NAMES.includes("web_search") && LEAD_DENIED_WEB_TOOL_NAMES.includes("web_fetch"));
+  check("联网拒绝名单与白名单零交集", LEAD_DENIED_WEB_TOOL_NAMES.every(name => !allow.has(name)));
+  check("联网工具同时登记在执行黑名单（诊断日志能点出被裁掉的联网工具）",
+    LEAD_DENIED_WEB_TOOL_NAMES.every(name => deny.has(name)));
   }
   // T3 包B：宿主原生创建入口（subagent / subagent_fork）不得放行——本组合未启用
   // agent_preset 模型参数，省略即继承父组合；纯调度父没有执行工具 → 空壳子代理。

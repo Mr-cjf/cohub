@@ -18,7 +18,7 @@
 // fail-soft：没有 agentPresets 服务、单个团队注册失败 → 只 warn，绝不抛（不阻断插件启动）。
 
 import { BUILTIN_TEAMS } from "./builtin-teams.ts";
-import { resolveRoleKind, resolveSkillSnapshot, resolveTeamLead } from "./roles.ts";
+import { isDispatchOnlyPresetId, resolveRoleKind, resolveSkillSnapshot, resolveTeamLead } from "./roles.ts";
 import type { RoleOverride, RoleSpec } from "./roles.ts";
 import type { CohubPresetDef } from "./preset-runtime";
 
@@ -184,6 +184,11 @@ export interface BuildTeamPresetPluginsOptions {
    * **不挂**文件 / 文件搜索 / Shell 执行工具行。缺省 false（执行型队长的行为一字不变）。
    */
   readonly leadOnly?: boolean;
+  /**
+   * true = 纯调度队长：**不挂** tool-web（外部检索一律派 co-librarian，走 cohub-subagent-readonly-net，
+   * 该档位独立挂 tool-web 且 fetch:true）。缺省 false（保留，向后兼容）。
+   */
+  readonly dispatchOnly?: boolean;
 }
 
 /** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长一律不挂 */
@@ -220,6 +225,7 @@ const EXEC_TOOL_LINES: readonly unknown[] = [
  */
 export function buildTeamPresetPlugins(persona: string, options: BuildTeamPresetPluginsOptions = {}): unknown[] {
   const leadOnly = options.leadOnly === true;
+  const dispatchOnly = options.dispatchOnly === true;
   const plugins: unknown[] = [
     { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix: persona } },
     {
@@ -252,19 +258,38 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
   ];
   // ── 执行工具行：只有执行型队长才挂（纯调度队长拿不到 read / write / edit / shell）──
   if (!leadOnly) plugins.push(...EXEC_TOOL_LINES);
-  plugins.push(
-    { id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } },
-    { id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem" },
-  );
+  // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（只读+Web 档位 cohub-subagent-readonly-net
+  // 独立挂 tool-web 且 fetch:true），主代理自己不需要联网工具；执行型队长仍保留。
+  if (!dispatchOnly) plugins.push({ id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } });
+  plugins.push({ id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem" });
   return plugins;
 }
 
 /** 单个团队 → 预设定义（内置团队与用户团队共用同一组装逻辑，避免两套分支漂移） */
-function buildTeamDef(team: TeamPresetSource, order: number, customRoles: readonly TeamPresetCustomRole[], roleOverrides: readonly RoleOverride[] = []): CohubPresetDef {
+/**
+ * 单个团队 → 预设定义（内置团队与用户团队共用同一组装逻辑，避免两套分支漂移）。
+ *
+ * @param allTeams 全量团队快照（用户团队 ∪ 内置团队）：纯调度判定要能按 preset id 反查团队，
+ *   只传当前团队会漏掉「用户用 presetId 接管内置团队」的场景。
+ */
+function buildTeamDef(
+  team: TeamPresetSource,
+  order: number,
+  customRoles: readonly TeamPresetCustomRole[],
+  roleOverrides: readonly RoleOverride[] = [],
+  allTeams: readonly TeamPresetSource[] = [],
+): CohubPresetDef {
   const teamId = typeof team.id === "string" ? team.id.trim() : "";
   const members = cleanMembers(team);
   // 队长判定与运行时同源（roles.ts 的 resolveTeamLead）：lead 指向队员类型时同样回退
   const lead = resolveTeamLead(team, members, customRoles);
+  // 是否纯调度队长：与 lead-guard 共用 roles.ts 的同一判定（团队占用 preset id 时以真实 lead 为准），
+  // 避免「运行时拦、preset 放」两套标准。
+  const dispatchOnly = isDispatchOnlyPresetId(teamPresetId(team), {
+    teams: allTeams.length > 0 ? allTeams : [team],
+    customRoles,
+    roleOverrides,
+  });
   // 纯调度队长（co-orchestrator / co-team-lead，kind=lead）→ 不挂执行工具行；
   // 执行型队长（回退到成员，如 co-fixer 当 lead）→ 保留执行行，否则队长自己干不了活。
   const leadOnly = resolveRoleKind(lead, customRoles, roleOverrides) === "lead";
@@ -276,7 +301,7 @@ function buildTeamDef(team: TeamPresetSource, order: number, customRoles: readon
     name,
     description,
     order,
-    plugins: buildTeamPresetPlugins(buildTeamPersona(team, members, lead, customRoles, roleOverrides), { leadOnly }),
+    plugins: buildTeamPresetPlugins(buildTeamPersona(team, members, lead, customRoles, roleOverrides), { leadOnly, dispatchOnly }),
   };
 }
 
@@ -297,6 +322,8 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
   const teams = readList<TeamPresetSource>(config?.teams as never);
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);
   const roleOverrides = readList<RoleOverride>(config?.roleOverrides as never);
+  // 纯调度判定的全量团队快照（用户 ∪ 内置）：判定要按 preset id 反查团队，缺一条就会误判
+  const allTeams: readonly TeamPresetSource[] = [...teams, ...BUILTIN_TEAMS];
 
   // ① 用户团队（先算出 id 集合，供 ② 判冲突）
   const userDefs: CohubPresetDef[] = [];
@@ -313,7 +340,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       continue;
     }
     used.add(id);
-    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides));
+    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
   }
 
   // ② 内置团队（用户优先：id 已被用户占用 → 跳过该条内置团队）
@@ -324,7 +351,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       logger?.info?.(`cohub: 团队 ${team.id} 已被用户配置的同名团队覆盖（预设 id ${id}），跳过内置版本`);
       continue;
     }
-    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides));
+    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
   }
 
   return [...builtinDefs, ...userDefs];

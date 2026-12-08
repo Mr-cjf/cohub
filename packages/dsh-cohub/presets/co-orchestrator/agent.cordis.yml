@@ -100,10 +100,9 @@
 # 这里**故意不挂** tool-bash / tool-pwsh / tool-fs / tool-fs-search：
 # 主代理是纯调度角色，read / write / edit / grep / glob / shell 一律由子代理
 # 在自己的独立 preset 里持有（见 src/lead-guard.ts 与上方「工具面即真隔离」）。
-- id: tool-web
-  name: '@deepseek-ai/dsh-tool-web'
-  config:
-    fetch: false
+# 这里**同样不挂** tool-web：纯调度主代理不亲自联网（web_search / web_fetch 已在 lead-guard
+# 的 LEAD_DENIED_WEB_TOOL_NAMES 里被拒），要查官方文档 / API / GitHub / 网页原文一律
+# 委派 co-librarian，走 cohub-subagent-readonly-net（该档位独立挂 tool-web 且 fetch:true）。
 
 - id: skill-filesystem
   name: '@deepseek-ai/dsh-skill-filesystem'

@@ -66,6 +66,23 @@ export const LEAD_DENIED_TRANSPORT_TOOL_NAMES: readonly string[] = ["run_code"];
 const DENIED_TRANSPORT_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_TRANSPORT_TOOL_NAMES);
 
 /**
+ * 纯调度主代理**不得亲自联网**的工具名（精确名字，不是通配）。
+ *
+ * 这两个工具曾经在白名单里（理由是「只读检索不算执行」），但那是把「查事实」和「编排」混为一谈：
+ *   · 主代理一旦自己 web_search / web_fetch，就等于在会话里直接产出事实结论 —— 没有经过
+ *     co-librarian 的来源甄别、没有引用链接、也不进入任何可复核的委派记录；
+ *   · 编排体系的边界是「主代理只调度，事实由专职代理产出」，联网恰恰是 co-librarian 的本职
+ *     （它持有 web_search / web_fetch 与来源链接纪律）；
+ *   · 与 run_code 同理，restrict 的白名单减法一旦放行就再无二次裁决点，故必须在白名单里删掉。
+ *
+ * 保留 co-librarian 的联网能力：本清单只约束**主代理自己的** scope，子代理 scope 是独立根
+ * （见文件头「不泄漏到子代理」），co-librarian 的 preset 不受影响。
+ */
+export const LEAD_DENIED_WEB_TOOL_NAMES: readonly string[] = ["web_search", "web_fetch"];
+
+const DENIED_WEB_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_WEB_TOOL_NAMES);
+
+/**
  * 纯调度主代理**允许**持有的工具（精确白名单，`tools.restrict({ allow })` 的唯一输入）。
  *
  * 分组说明（每一组都必须能在「不亲自操作」的前提下完成调度）：
@@ -77,8 +94,10 @@ const DENIED_TRANSPORT_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_TRANS
  *     present（交付物呈现）；
  *   · 后台作业：job_list / job_output / job_kill；
  *   · 用户交互与技能：ask_user_question、skill；
- *   · 只读检索：web_search / web_fetch（不改本地源码、不跑命令，属「查事实」而非「执行」）；
- *     session_*（只读查历史会话）；
+ *   · 只读检索：session_*（只读查历史会话，读的是本机会话库，不是外部世界）；
+ *   · **联网检索不放行**：web_search / web_fetch 已从白名单移除（见
+ *     {@link LEAD_DENIED_WEB_TOOL_NAMES}）。主代理亲自联网＝自己「查事实」，与「只编排不操作」
+ *     的边界冲突；查事实统一委派 co-librarian（它持有 web_search / web_fetch）；
  *   · 团队任务板：team_task_*（多人协作时写的是任务条目，不是代码）；
  *   · 只读诊断：cordis_inspect_*。
  *
@@ -133,9 +152,7 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "search_context",
   "acp_status",
   "acp_cache",
-  // 只读检索
-  "web_search",
-  "web_fetch",
+  // 只读检索（本机会话历史；**不含** web_search / web_fetch，见 LEAD_DENIED_WEB_TOOL_NAMES）
   "session_search",
   "session_event_search",
   "session_trace",
@@ -163,6 +180,7 @@ export function isSchedulerToolName(name: string): boolean {
   const trimmed = (name ?? "").trim();
   if (trimmed.length === 0) return false;
   if (DENIED_TRANSPORT_TOOL_SET.has(trimmed)) return false;
+  if (DENIED_WEB_TOOL_SET.has(trimmed)) return false;
   return SCHEDULER_TOOL_ALLOW_SET.has(trimmed);
 }
 
@@ -177,12 +195,18 @@ export function isSchedulerToolName(name: string): boolean {
  */
 const NATIVE_SPAWN_TOOL_SET: ReadonlySet<string> = new Set(["subagent", "subagent_fork"]);
 
-/** dispatch 拒绝文案（传输通道单独说明原因，避免模型以为「换个名字就能跑」） */
+/** dispatch 拒绝文案（传输通道 / 联网各自说明原因与替代路径，避免模型以为「换个名字就能跑」） */
 export function leadDenyReason(name: string): string {
   if (NATIVE_SPAWN_TOOL_SET.has(name)) {
     return "cohub: 纯调度主代理不得使用原生 \"" + name + "\" 创建子代理"
       + "（该工具在本组合里未启用 agent_preset 模型参数，省略就会继承你这个纯调度组合，派出的子代理没有执行工具）。"
       + "要派活请用 delegate({ skill, prompt }) 或 delegate_batch —— 它们会给子代理显式独立预设。";
+  }
+  if (DENIED_WEB_TOOL_SET.has(name)) {
+    return "cohub: 纯调度主代理不得亲自联网 \"" + name + "\""
+      + "（联网查事实是 co-librarian 的本职，主代理只负责编排，避免绕过来源甄别与引用纪律）。"
+      + "要查官方文档 / API / GitHub / 网页原文请委派：delegate({ skill: \"co-librarian\", prompt })"
+      + "（可配合 delegate_batch 并行多路）；要本地改动请委派 co-explorer / co-fixer。";
   }
   if (DENIED_TRANSPORT_TOOL_SET.has(name)) {
     return "cohub: 纯调度主代理不得使用 \"" + name + "\" 传输通道"
@@ -234,6 +258,9 @@ export const LEAD_EXEC_TOOL_DENY: readonly string[] = [
   "office_recalculate",
   "load_workspace_dependencies",
   "working_directory",
+  // 联网检索（不是「执行」，但主代理同样不得亲自做——查事实是 co-librarian 的本职）
+  "web_search",
+  "web_fetch",
 ];
 
 /** 判定所需的配置快照（每次新 agent 创建时现取，支持设置页热改） */
@@ -246,10 +273,13 @@ export interface LeadGuardSnapshot {
 /**
  * 该 preset id 是否「纯调度主代理」。
  *
- * 三条命中路径（与运行时人格、团队限员同源）：
- *   ① `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）—— 内置主调度者 preset；
- *   ② 团队预设（`cohub-team-<id>` 或团队自定义 `presetId`）且该团队的队长 kind 为 `lead`；
- *   ③ ②的特例：内置 dev 团队直接复用 `presetId: "co-orchestrator"`，被 ①覆盖。
+ * 命中路径（与运行时人格、团队限员同源）：
+ *   ① **用户团队显式占用该 preset id**（`teams[].presetId`）→ 以该团队实际队长为准
+ *      （用户可接管 `co-orchestrator`：team-presets.ts「id 冲突时用户优先」+ resolveSessionTeam
+ *      「用户团队优先」）。执行型队长接管时本函数返回 false —— 它是实施者，不该被裁执行工具；
+ *   ② `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）且无用户团队占用 —— 内置主调度者 preset；
+ *      内置 dev 团队复用 `presetId: "co-orchestrator"` 属包内数据、不算用户覆盖，仍走这里；
+ *   ③ 其它团队预设（`cohub-team-<id>` 或团队自定义 `presetId`）且该团队的队长 kind 为 `lead`。
  *
  * 判定为 false 的情形（**故意不裁**）：
  *   · presetId 为空 —— 拿不到 preset 身份（旧宿主 / preset-free 组合），无法判定，按通用

@@ -990,14 +990,6 @@ export function apply(ctx: any, config: any) {
   //    注册包在 effect 内并返回 off → 插件卸载时自动摘监听（todo-gate.ts 的 ⑧）。
   //    纯副作用增强：内部全程 try/catch 吞错，任何失败都不得影响 turn 关闭。
   ctx.effect(() => registerTodoGate(ctx), "cohub.todoGate()");
-  // ⑬ 主代理工具面兜底：agent/created + session/event(agent-preset/selected) 存量补裁 + 插件级 tools.guard。
-  //    子代理（origin=subagent / depth>=1）与执行型父（preset 非纯调度）不裁；同一 agent 幂等
-  //    （appliedGuards 台账），换 preset 切出走 revoke。能力缺失仅 warn 降级。
-  ctx.effect(() => installLeadToolGuard(ctx, () => ({
-    teams: readVolatile(config.teams),
-    customRoles: readVolatile(config.customRoles),
-    roleOverrides: readVolatile(config.roleOverrides),
-  })), "cohub.leadGuard()");
   // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
   //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
   //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
