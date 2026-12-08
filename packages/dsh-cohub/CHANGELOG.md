@@ -2,6 +2,14 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.34] - 2026-12-09
+
+### 变更
+
+- **网页检索统一委派给 `co-librarian`**：纯调度队长（`co-orchestrator` / `co-team-lead`）不再直接调用 `web_search` / `web_fetch` 两件联网检索工具，改为把检索委派给 `co-librarian`，由它取回带链接的来源后再汇总进方案；调度队长的工具面里不再有联网入口，「绝不亲自操作」由此覆盖到联网检索。
+- **普通 Agent 与执行型队长保留网页工具**：普通角色（`co-explorer` / `co-oracle` / `co-fixer` / `co-librarian` 等）与带执行工具的队长继续保留网页检索能力，可直接联网核对文档与 API，不受本次收窄影响。
+- 对使用者的影响：纯调度队长在需要外部资料时会先起一个 `co-librarian` 子任务，拿到的是带引用链接的检索结论而不是原始网页；执行型角色行为不变，无需改配置。
+
 ## [0.13.33] - 2026-12-02
 
 ### 新增
