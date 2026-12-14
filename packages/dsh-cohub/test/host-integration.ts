@@ -611,8 +611,21 @@ async function registerParentAgent(root: any, id: string) {
   // 失败原文必须是**准确原文**：真实出口在 aborted 且无子会话原文时给中止文案
   // （不是旧兜底「子会话异常结束」，也不是 generic `stopped with reason` 模板）；
   // 失败语义仍是 throw（execOutcome.ok === false），不把异常改成 success。
-  check("delegate 取消链: 错误原文 === 中止文案（含 aborted 与子会话 ID）",
-    execOutcome?.ok === false && execOutcome?.error?.message === failureAbortedText("delegate-mid"));
+  // 新契约（路由回执）：无预选路由也必须在真实子会话上展示实际路由，因此原文尾部允许
+  // 恰好追加一段 `\n\n[路由回执 child=…]`——原文本身仍逐字保留在最前面，断言改为
+  // 「以中止文案开头 + 其后只可能是回执尾段」，语义（准确原文）不变，只放开尾部附加。
+  const abortText = failureAbortedText("delegate-mid");
+  const delegateMessage = execOutcome?.ok === false ? String(execOutcome?.error?.message ?? "") : "";
+  check("delegate 取消链: 错误原文以中止文案开头（含 aborted 与子会话 ID）",
+    delegateMessage.startsWith(abortText));
+  check("delegate 取消链: 中止文案本身含 aborted 与子会话 ID",
+    abortText.includes("aborted") && abortText.includes("delegate-mid"));
+  check("delegate 取消链: 原文之后只允许路由回执尾段（不夹带其他内容）",
+    delegateMessage === abortText || delegateMessage.slice(abortText.length).startsWith("\n\n[路由回执 "));
+  check("delegate 取消链: 路由回执按本 run 的 childId 归属",
+    typeof execOutcome?.error?.cause?.routeReceipt === "object"
+      && execOutcome?.error?.cause?.routeReceipt !== null
+      && String(execOutcome?.error?.cause?.routeReceipt?.childId) === "delegate-mid");
   check("delegate 取消链: cause.failureSource=diagnostic（内部 raced-abort 诊断）",
     execOutcome?.ok === false && execOutcome?.error?.cause?.failureSource === "diagnostic");
   // 内部合成诊断不进人话原文，但必须留在结构化 cause 里（调试可见，不丢证据）

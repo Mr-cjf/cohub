@@ -83,6 +83,32 @@ export const LEAD_DENIED_WEB_TOOL_NAMES: readonly string[] = ["web_search", "web
 const DENIED_WEB_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_WEB_TOOL_NAMES);
 
 /**
+ * 纯调度主代理**不得亲自检索历史会话**的工具名（精确名字，不是通配）。
+ *
+ * 这五个工具（`session_search` / `session_event_search` / `session_event_read` /
+ * `session_event_trace` / `session_trace`）曾经在白名单里（理由是「读本机会话库、不碰文件系统」），
+ * 但那把「只读」当成了「允许」：
+ *   · 它们是**证据生产工具**：直接查会话库会得到未经甄别、没有 path:line 锚点、也不进任何
+ *     委派记录的零散历史，主代理据此下结论就等于自己「查事实」，与 run_code / web_* 同一个洞；
+ *   · 纯编排的边界是「主代理只调度，事实由专职代理产出」。历史会话同样是证据源，交只读专职代理
+ *     （co-explorer 的 grep/glob + 会话排查）产出结论，需要落盘改动才升级到 co-fixer；
+ *   · 白名单减法一旦放行就再无二次裁决点（restrict 只看 allow 集合），故必须从白名单删掉并
+ *     在这里显式登记，让 dispatch 守卫也拒（own 层 / 存量 / 切换窗口同样生效）。
+ *
+ * 子代理不受影响：子代理 scope 是独立根（见文件头「不泄漏到子代理」），它们自己的 preset 决定
+ * 各自能看哪些工具。
+ */
+export const LEAD_DENIED_SESSION_TOOL_NAMES: readonly string[] = [
+  "session_search",
+  "session_event_search",
+  "session_event_read",
+  "session_event_trace",
+  "session_trace",
+];
+
+const DENIED_SESSION_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_SESSION_TOOL_NAMES);
+
+/**
  * 纯调度主代理**允许**持有的工具（精确白名单，`tools.restrict({ allow })` 的唯一输入）。
  *
  * 分组说明（每一组都必须能在「不亲自操作」的前提下完成调度）：
@@ -94,17 +120,20 @@ const DENIED_WEB_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_WEB_TOOL_NA
  *     present（交付物呈现）；
  *   · 后台作业：job_list / job_output / job_kill；
  *   · 用户交互与技能：ask_user_question、skill；
- *   · 只读检索：session_*（只读查历史会话，读的是本机会话库，不是外部世界）；
  *   · **联网检索不放行**：web_search / web_fetch 已从白名单移除（见
  *     {@link LEAD_DENIED_WEB_TOOL_NAMES}）。主代理亲自联网＝自己「查事实」，与「只编排不操作」
  *     的边界冲突；查事实统一委派 co-librarian（它持有 web_search / web_fetch）；
+ *   · **历史会话检索同样不放行**：session_search / session_event_search / session_event_read /
+ *     session_event_trace / session_trace 已从白名单移除（见
+ *     {@link LEAD_DENIED_SESSION_TOOL_NAMES}）。它们是证据生产工具而不是调度能力——
+ *     只读排查统一委派 co-explorer，确认需要写入才升级 co-fixer；
  *   · 团队任务板：team_task_*（多人协作时写的是任务条目，不是代码）；
  *   · 只读诊断：cordis_inspect_*。
  *
  * 明确**不在**白名单里的（= 会被裁掉）：read / write / edit / apply_patch / read_image /
  * str_replace_editor / glob / grep / bash / pwsh / terminal_* / create_worktree /
- * office_* / working_directory / load_workspace_dependencies，以及所有 `mcp__*`、
- * `browser_*`、侧栏类运行期工具。
+ * office_* / working_directory / load_workspace_dependencies、session_*（历史会话检索）、
+ * web_search / web_fetch，以及所有 `mcp__*`、`browser_*`、侧栏类运行期工具。
  *
  * 注意 **不要**把 "run_code" 写进来：`restrict()` 对 reserved 传输名是 loud 报错
  * （dsh-tools lib/index.js:463）；更重要的是它**不在放行集合里**——PTC runtime 支持
@@ -152,12 +181,6 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "search_context",
   "acp_status",
   "acp_cache",
-  // 只读检索（本机会话历史；**不含** web_search / web_fetch，见 LEAD_DENIED_WEB_TOOL_NAMES）
-  "session_search",
-  "session_event_search",
-  "session_trace",
-  "session_event_trace",
-  "session_event_read",
   // 团队任务板
   "team_task_create",
   "team_task_list",
@@ -181,6 +204,7 @@ export function isSchedulerToolName(name: string): boolean {
   if (trimmed.length === 0) return false;
   if (DENIED_TRANSPORT_TOOL_SET.has(trimmed)) return false;
   if (DENIED_WEB_TOOL_SET.has(trimmed)) return false;
+  if (DENIED_SESSION_TOOL_SET.has(trimmed)) return false;
   return SCHEDULER_TOOL_ALLOW_SET.has(trimmed);
 }
 
@@ -195,25 +219,36 @@ export function isSchedulerToolName(name: string): boolean {
  */
 const NATIVE_SPAWN_TOOL_SET: ReadonlySet<string> = new Set(["subagent", "subagent_fork"]);
 
-/** dispatch 拒绝文案（传输通道 / 联网各自说明原因与替代路径，避免模型以为「换个名字就能跑」） */
+/** dispatch 拒绝文案（传输通道 / 联网 / 历史会话各自说明原因与替代路径，避免模型以为「换个名字就能跑」） */
 export function leadDenyReason(name: string): string {
-  if (NATIVE_SPAWN_TOOL_SET.has(name)) {
-    return "cohub: 纯调度主代理不得使用原生 \"" + name + "\" 创建子代理"
+  // 与 isSchedulerToolName 同一口径先归一化：否则 " session_search " 会漏到通用文案，
+  // 模型看到「不在调度白名单内」就不知道真正该派谁。
+  const tool = (name ?? "").trim();
+  if (NATIVE_SPAWN_TOOL_SET.has(tool)) {
+    return "cohub: 纯调度主代理不得使用原生 \"" + tool + "\" 创建子代理"
       + "（该工具在本组合里未启用 agent_preset 模型参数，省略就会继承你这个纯调度组合，派出的子代理没有执行工具）。"
       + "要派活请用 delegate({ skill, prompt }) 或 delegate_batch —— 它们会给子代理显式独立预设。";
   }
-  if (DENIED_WEB_TOOL_SET.has(name)) {
-    return "cohub: 纯调度主代理不得亲自联网 \"" + name + "\""
+  if (DENIED_WEB_TOOL_SET.has(tool)) {
+    return "cohub: 纯调度主代理不得亲自联网 \"" + tool + "\""
       + "（联网查事实是 co-librarian 的本职，主代理只负责编排，避免绕过来源甄别与引用纪律）。"
       + "要查官方文档 / API / GitHub / 网页原文请委派：delegate({ skill: \"co-librarian\", prompt })"
       + "（可配合 delegate_batch 并行多路）；要本地改动请委派 co-explorer / co-fixer。";
   }
-  if (DENIED_TRANSPORT_TOOL_SET.has(name)) {
-    return "cohub: 纯调度主代理不得使用 \"" + name + "\" 传输通道"
+  if (DENIED_SESSION_TOOL_SET.has(tool)) {
+    return "cohub: 纯调度主代理不得亲自检索历史会话 \"" + tool + "\""
+      + "（会话历史是证据源，和 files / web 一样：只读排查统一委派 co-explorer，"
+      + "确认需要落盘改动才升级 co-fixer——主代理只编排，避免产出未经甄别的零散历史结论）。"
+      + "要查历史 / 配置证据请委派：delegate({ skill: \"co-explorer\", prompt })"
+      + "（只读；它的 preset 若没挂会话工具，让它如实回报「证据不可得」；可配合 delegate_batch 并行多路）；"
+      + "需要写入再派 co-fixer。";
+  }
+  if (DENIED_TRANSPORT_TOOL_SET.has(tool)) {
+    return "cohub: 纯调度主代理不得使用 \"" + tool + "\" 传输通道"
       + "（该运行时支持 await import，可直接加载 node:fs / node:child_process，绕过工具白名单）。"
       + "要事实 / 要改动请走委派：delegate({ skill, prompt }) 或 delegate_batch。";
   }
-  return "cohub: 纯调度主代理不得执行 \"" + name + "\"（不在调度白名单内）。"
+  return "cohub: 纯调度主代理不得执行 \"" + tool + "\"（不在调度白名单内）。"
     + "要事实 / 要改动请走委派：delegate({ skill, prompt }) 或 delegate_batch。";
 }
 
@@ -261,6 +296,12 @@ export const LEAD_EXEC_TOOL_DENY: readonly string[] = [
   // 联网检索（不是「执行」，但主代理同样不得亲自做——查事实是 co-librarian 的本职）
   "web_search",
   "web_fetch",
+  // 历史会话检索（同样不是「执行」，但证据生产统一走委派：只读排查 co-explorer → 写入 co-fixer）
+  "session_search",
+  "session_event_search",
+  "session_event_read",
+  "session_event_trace",
+  "session_trace",
 ];
 
 /** 判定所需的配置快照（每次新 agent 创建时现取，支持设置页热改） */

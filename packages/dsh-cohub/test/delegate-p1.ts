@@ -294,7 +294,9 @@ function check(name: string, cond: boolean) {
   const ctx = makeCtx(start, [{ id: "ghost" }], { ghost: new Error("listModels boom") });
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "ghost" }]);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
-  check("listModels 抛错时委派仍成功", out === "OK");
+  // 路由回执（0.13.34）会在正文后追加 `\n\n[路由回执 …]` 尾段：正文语义不变，断言行首即可。
+  check("listModels 抛错时委派仍成功",
+    out === "OK" || (typeof out === "string" && out.startsWith("OK\n\n[路由回执")));
   check("降级为不传 model（provider 仍覆盖）", captured?.agentOptions?.provider === "ghost" && captured?.agentOptions?.model === undefined);
 }
 
@@ -350,7 +352,9 @@ function check(name: string, cond: boolean) {
   tool = createDelegateTool(ctx, () => [{ name: "co-planner", provider: "p1", model: "m2", reasoningEffort: "low" }]);
   const outUnsupported = await tool.execute({ skill: "co-planner", prompt: "任务" }, makeExec());
   check("模型无 reasoning 元数据 → 丢弃强度但保留 provider/model",
-    outUnsupported === "OK" && captured?.agentOptions?.provider === "p1"
+    (outUnsupported === "OK"
+      || (typeof outUnsupported === "string" && outUnsupported.startsWith("OK\n\n[路由回执")))
+    && captured?.agentOptions?.provider === "p1"
     && captured?.agentOptions?.model === "m2" && captured?.agentOptions?.reasoningEffort === undefined);
   check("丢弃强度时记录告警", warns.some(w => w.includes("不支持推理强度")));
 
@@ -414,7 +418,8 @@ function check(name: string, cond: boolean) {
 
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "deepseek-official", model: "m1" }]);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
-  check("delegate 正常返回结果", out === "0.2.1 完成");
+  check("delegate 正常返回结果",
+    out === "0.2.1 完成" || (typeof out === "string" && out.startsWith("0.2.1 完成\n\n[路由回执")));
   check("spawn 次数 = 1", spawnCount === 1);
 
   const spec = rawSpecs[0];

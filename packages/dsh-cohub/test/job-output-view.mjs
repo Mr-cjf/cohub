@@ -234,3 +234,14 @@ test('使用不同于默认0的低优先级；inject返回disposer并清理样�
   api.registerJobOutputView(ctx); const stop = callback();
   assert.equal(options.key, 'job_output'); assert.equal(options.priority, -10); assert.equal(component, api.JobOutputView); stop(); assert.equal(disposed, true);
 });
+
+test('后台路由回执原样保留：同名换商的实际路由不被吞、正文顺序不变', () => {
+  // 与 src/route-receipt.ts 的 renderRouteReceiptLine 同形：job_output 渲染的就是 job.result 正文。
+  const body = 'OK 子任务完成';
+  const line = '[路由回执 child=s1：预选 pa/m1 → 实际 pb/m1（confirmed · 来源 子会话 request/header · 实际≠预选：provider）]';
+  const out = api.jobResultMarkdown(body + '\n\n' + line);
+  assert.ok(out.startsWith(body), '正文仍在回执之前');
+  assert.ok(out.includes('实际 pb/m1'), '实际路由不得被吞');
+  assert.ok(out.includes('实际≠预选：provider'), 'mismatch 标记保留');
+  assert.ok(!BARE_CONTRACT.test(out), '不产生裸契约标签');
+});

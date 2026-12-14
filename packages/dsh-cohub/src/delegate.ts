@@ -19,6 +19,16 @@ import { evaluateInheritanceGate, shouldRetryWithoutPreset } from "./delegate-pr
 // > DEFAULT_ENV_CONTRACT（探针式）；use="off" 不读不写；读写失败静默降级，行为不劣化。
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { formatBackgroundSubmittedNotice } from "./background-notice.ts";
+import {
+  buildRouteReceipt,
+  captureRouteEpoch,
+  formatRouteReceipt,
+  proposalFromRoute,
+  renderRouteReceiptLine,
+  RouteEpochObserver,
+  type RouteCapture,
+  type RouteReceipt,
+} from "./route-receipt.ts";
 import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
@@ -390,6 +400,13 @@ export interface SubagentRunHandle {
   id: string;
   result: Promise<any>;
   dispose: () => Promise<void>;
+  /**
+   * 派发前安装的路由观察器（{@link RouteEpochObserver}）：它在 `startActivation` **之前**订阅
+   * `session/event`，因此能在 rc.5「result 之前自动释放子会话」的时序下仍然拿到本次 owned child
+   * 自己产生的 request/header 快照。宿主无事件总线时为 undefined（调用方回退活会话读）。
+   * 生命周期跟随 `dispose()`：dispose 时退订并清表。
+   */
+  routeObserver?: RouteEpochObserver;
 }
 
 // ── P1-1 子代理工具表裁剪 ────────────────────────────────────────────────
@@ -1251,6 +1268,101 @@ function applyChildToolFilterDirectly(
   }
 }
 
+/** 宿主 agent 创建事件名（dsh-agent AgentRegistry.announce: `ctx.serial(carrier, "agent/created", …)`） */
+const AGENT_CREATED_EVENT = "agent/created";
+
+/** 生成预绑 childId（与宿主 `brandString(randomUUID())` 同形：纯 uuid 字符串） */
+function randomChildId(): string {
+  const uuid = (globalThis as { crypto?: { randomUUID?: () => string } })?.crypto?.randomUUID?.();
+  if (typeof uuid === "string" && uuid.length > 0) return uuid;
+  return "cohub-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+/**
+ * 早鸟裁剪句柄：在 `startActivation` 返回**之前**把 restrict 施加到即将创建的子代理 scope 上。
+ *
+ * 为什么必须早于 `startActivation` 返回（首步窗口，rc.1/rc.3/rc.5 同构）：
+ *   宿主 `startLocalNamed` 的顺序是
+ *     materialize(→ agents.create → register → announce("agent/created")) → submitMaterialized(首条 prompt)
+ *     → return receipt                       （rc.5 manager.ts:1491-1573；rc.1 lib/index.js:1397-1474 同构）
+ *   即「子代理的第一条 prompt 在 startActivation resolve 之前就已进入它的 inbox」。等拿到 receipt 再
+ *   restrict，子代理首步已经在用父组合的全量工具表（唯一例外是实现恰好没在首个 turn 之前读 schema）。
+ *   而 `agents.create()` 内部的 `announce` 是 serial + await（dsh-agent lib/index.js:698-705），
+ *   `agent/created` 在 create 返回前就已送达 —— 所以在这里施加就没有窗口。
+ *
+ * 为什么能提前拿到 childId：两版宿主都支持显式 `spec.childId`
+ *   （rc.5 manager.ts:1495 / rc.1 lib/index.js:1403 `spec.childId ?? brandString(randomUUID())`）。
+ *   预绑一个 uuid 传下去，就能在「还不知道 receipt」的时候认出这个 child。
+ *
+ * 失败语义：监听器里 restrict 抛错 → 记录并**原样抛出**，让 `agents.create()` 失败
+ *   （于是 startActivation reject、本次派发 fail-closed），绝不放行未裁剪的子代理。
+ *   `applied()` 为 false 时调用方必须回退到「拿到 receipt 再裁剪」的旧路径（多裁不漏裁）。
+ */
+export interface EarlyChildToolFilterHandle {
+  /** 预绑给宿主的 childId */
+  readonly childId: string;
+  /** 是否已在 agent/created 里施加成功 */
+  readonly applied: () => boolean;
+  /** 监听器里捕获到的施加失败（fail-closed 用） */
+  readonly error: () => unknown;
+  /** 退订（一次性句柄，派发结束必须调用） */
+  readonly dispose: () => void;
+}
+
+/** 订阅 `agent/created`，在目标 child 首次出现时立刻施加工具裁剪（见 {@link EarlyChildToolFilterHandle}） */
+export function armEarlyChildToolFilter(
+  ctx: any,
+  filter: { allow?: string[]; deny?: string[] } | undefined,
+  degradeNotes: DegradeNote[] | undefined,
+  childId: string = randomChildId(),
+): EarlyChildToolFilterHandle {
+  let applied = false;
+  let failure: unknown;
+  const onCreated = (payload: any): void => {
+    if (applied || failure !== undefined) return;
+    const agent = payload?.agent ?? payload;
+    const id = typeof agent?.id === "string" ? agent.id : agent?.session?.id;
+    if (id !== childId) return;
+    try {
+      applyChildToolFilterDirectly(ctx, childId, filter, degradeNotes);
+      applied = true;
+    } catch (error) {
+      failure = error;
+      throw error;
+    }
+  };
+  const unsubscribe = typeof ctx?.on === "function" ? ctx.on(AGENT_CREATED_EVENT, onCreated) : undefined;
+  return {
+    childId,
+    applied: () => applied,
+    error: () => failure,
+    dispose: () => {
+      try {
+        if (typeof unsubscribe === "function") unsubscribe();
+      } catch {
+        /* 退订失败不影响派发结果 */
+      }
+    },
+  };
+}
+
+/**
+ * `startActivation` 失败的归因包装（原始 message 一律保留）。
+ *
+ * 宿主若再迁一层/改字段名，会抛裸 TypeError；describeActivationContractError 只对
+ * 「读 undefined 的 id/parent/prompt」这类特征返回归因文本。既有测试把报错原文当契约，
+ * 且吞掉原文会让现场排查失去宿主侧的准确信息 —— 故只追加归因，不改原文。
+ */
+function wrapActivationError(err: unknown): unknown {
+  const attribution = describeActivationContractError(err);
+  if (attribution === undefined) return err;
+  const original = err instanceof Error ? err.message : String(err);
+  const wrapped = new Error(`cohub: startActivation 失败：${original}\n${attribution}`);
+  // 保留 stack 便于定位（原错误对象上的 stack 比包装栈更有用）
+  if (err instanceof Error && typeof err.stack === "string") wrapped.stack = err.stack;
+  return wrapped;
+}
+
 /**
  * spawn 子代理的实际实现（单一路径：startActivation）。
  *
@@ -1305,6 +1417,20 @@ async function startSubagentRunOnce(
   // 外部 backend 路径 startExternalNamed(:1598) 会把剩余字段 `...request` 透传给 provider.start，
   // 但 assertCapabilities(:3270-3286) 与 provider 均按名取键，未知键无副作用 → 保留双写。
   // spec 上并无 maxDepth / outputSchema 字段，故不凭空加（与改造前一致，走 provider-managed 默认）。
+  //
+  // 首步窗口修复：先预绑 childId 并订阅 `agent/created`（见 armEarlyChildToolFilter），
+  // 让 restrict 落在子代理第一条 prompt 之前；childId 与 parent/prompt 一样双写（rc.3 读顶层、
+  // rc.1 读 request.*）。
+  const earlyFilter = spec.toolFilter !== undefined && Object.keys(spec.toolFilter).length > 0
+    ? spec.toolFilter
+    : undefined;
+  // childId **无条件**预分配（不只在有 toolFilter 时）：路由观察器也要用它，
+  // 否则 startActivation 返回前无从判断「哪条 session/event 是自己这个 child」，
+  // 并发时别家 child 的 request/header 会先把 16 格填满并把本 run 那条按 FIFO 淘汰。
+  const earlyChildId = randomChildId();
+  const early = earlyFilter !== undefined
+    ? armEarlyChildToolFilter(ctx, earlyFilter, spec.degradeNotes, earlyChildId)
+    : undefined;
   const activationSpec = {
     provider,
     label: spec.label,
@@ -1312,12 +1438,15 @@ async function startSubagentRunOnce(
     parent: spec.parent,
     ...(spec.agentPreset !== undefined ? { agentPreset: spec.agentPreset } : {}),
     ...(spec.agentOptions !== undefined ? { agentOptions: spec.agentOptions } : {}),
+    // 预绑 childId（本地 backend 才支持；外部 backend 抛 UNSUPPORTED_CAPABILITY → 下面回退）
+    ...(earlyChildId !== undefined ? { childId: earlyChildId } : {}),
     // 旧形状（0.2.2-rc.1 宿主读取）：与上面顶层的同一份数据
     request: {
       prompt,
       parent: spec.parent,
       ...(spec.agentPreset !== undefined ? { agentPreset: spec.agentPreset } : {}),
       ...(spec.agentOptions !== undefined ? { agentOptions: spec.agentOptions } : {}),
+      ...(earlyChildId !== undefined ? { childId: earlyChildId } : {}),
     },
     ...(signal !== undefined ? { signal } : {}),
     delivery: "caller",
@@ -1327,28 +1456,65 @@ async function startSubagentRunOnce(
   // 目的不是探测宿主，而是把「我们自己的双写被改坏」在派发前变成可读错误，
   // 而不是等宿主读到 undefined 抛裸 TypeError（Cannot read properties of undefined (reading 'id')）。
   assertDualActivationSpec(activationSpec, spec.label);
+  // 路由观察器：**必须在 startActivation 之前**订阅 `session/event`。
+  // rc.5 的 finishDisposal 先 await dispose() 再 resolve(result)（dsh-subagent/src/manager.ts:1077-1114），
+  // 等调用方拿到 run.result 时子会话早已释放，「result 之后回读」拿不到任何东西 —— 只有「子会话
+  // 自己提交 request/header 的那一刻」还在释放之前，所以观察必须前置。订阅只收 request/header、
+  // 只留折好的 RouteEpochView（无原始 header / 无 session 引用），绑定后只认自己那个 childId；
+  // dispose 时退订清表（见下方返回句柄的 dispose 包装），不扫盘、不枚举会话。
+  // 预分配 id 立刻登记：窗口期（startActivation resolve 之前）就把它标成「本 run 的」，
+  // 观察器淘汰时永远不选它 → 并发里别家 child 的 header 再多也挤不掉自己那条。
+  // 这里**不 bind**：外部 backend 会忽略 spec.childId（rc.5 manager.ts:457），真实 id 由回执给出，
+  // 过早 bind 会把「我自己那条真 header」也挡在门外；回执到手后再 bind 收敛。
+  const routeObserver = RouteEpochObserver.attach(ctx);
+  routeObserver?.expect(earlyChildId);
   let receipt: any;
   try {
     receipt = await subagents.startActivation(activationSpec);
   } catch (err) {
-    // A · 失败归因增强：宿主若再迁一层/改字段名，仍会抛裸 TypeError。
-    // describeActivationContractError 只对「读 undefined 的 id/parent/prompt」这类特征返回归因文本；
-    // **原始 message 一律保留**（由调用方拼在本条错误尾部）——既有测试把报错原文当契约，
-    // 且吞掉原文会让现场排查失去宿主侧的准确信息。
-    const attribution = describeActivationContractError(err);
-    if (attribution === undefined) throw err;
-    const original = err instanceof Error ? err.message : String(err);
-    const wrapped = new Error(`cohub: startActivation 失败：${original}\n${attribution}`);
-    // 保留 stack 便于定位（原错误对象上的 stack 比包装栈更有用）
-    if (err instanceof Error && typeof err.stack === "string") wrapped.stack = err.stack;
-    throw wrapped;
+    // 预绑 childId 的兼容回退：外部 backend（provider 无 prepareContinuable）不支持
+    // 「reserved child ids」（rc.1 lib/index.js:3053 / rc.5 manager.ts:1527-1532 前后的能力校验）。
+    // 这类环境拿不到提前窗口，退化为旧路径（receipt 之后裁剪）比直接派发失败更可取；
+    // restrict 的 fail-closed 语义仍由后面的施加失败分支保证。
+    const message = err instanceof Error ? err.message : String(err);
+    if (/UNSUPPORTED_CAPABILITY|reserved child ids|local backend/i.test(message)) {
+      early?.dispose();
+      delete (activationSpec as { childId?: string }).childId;
+      delete (activationSpec.request as { childId?: string }).childId;
+      try {
+        receipt = await subagents.startActivation(activationSpec);
+      } catch (retryError) {
+        routeObserver?.close();
+        throw wrapActivationError(retryError);
+      }
+    } else {
+      routeObserver?.close();
+      throw wrapActivationError(err);
+    }
   }
-  // SubagentStartRequest 已无 toolFilter 字段（0.2.2-rc.1），startActivation 内的
-  // composition 也只组装 { agentPreset: request.agentPreset }，没有可透传的裁剪通道；
-  // 所以必须由 cohub 自己拿到 childId 后对子 scope 施加 restrict
-  // —— 见 applyChildToolFilterDirectly 的长注释。
+  // A · 失败归因增强：宿主若再迁一层/改字段名，仍会抛裸 TypeError。
+  // describeActivationContractError 只对「读 undefined 的 id/parent/prompt」这类特征返回归因文本；
+  // **原始 message 一律保留**（由调用方拼在本条错误尾部）——既有测试把报错原文当契约，
+  // 且吞掉原文会让现场排查失去宿主侧的准确信息。
+  // 绑定本次 owned child：此后只保留它的快照（别家会话事件直接丢弃），并发批量不会串线。
+  // 回执上的 id 才是权威（宿主可能忽略预分配 childId —— rc.5 外部 backend 直接把 childId
+  // 从 spec 里丢掉，manager.ts:457）：与预分配 id 不同就换绑，两个 id 都留在 expected 里。
+  const actualChildId = typeof receipt?.childId === "string" && receipt.childId.length > 0
+    ? receipt.childId
+    : undefined;
+  if (actualChildId !== undefined) {
+    routeObserver?.expect(actualChildId);
+    routeObserver?.bind(actualChildId);
+  }
   try {
-    applyChildToolFilterDirectly(ctx, receipt.childId, spec.toolFilter, spec.degradeNotes);
+    // 早鸟监听是否已经把 restrict 落到了子代理首步之前：
+    //   - 是 → 不再重复施加（restrict 是层追加，重复会叠两层 allow，语义虽然相同但台账会脏）；
+    //   - 否 → 回退旧路径，用 receipt.childId 立刻补（宿主忽略了预绑 id / 事件没送达都在这里兜住）。
+    const earlyError = early?.error?.();
+    if (earlyError !== undefined) throw earlyError;
+    if (early?.applied?.() !== true) {
+      applyChildToolFilterDirectly(ctx, receipt.childId, spec.toolFilter, spec.degradeNotes);
+    }
   } catch (error) {
     // fail-closed：档位子代理的权限边界只由裁剪决定，裁剪没施加上就回收子运行并让派发失败，
     // 绝不放行（放行 = 子代理带着父组合的全量工具跑，只读代理也能写盘/跑 shell）。
@@ -1357,12 +1523,23 @@ async function startSubagentRunOnce(
     } catch {
       /* 回收失败不掩盖原始错误 */
     }
+    routeObserver?.close();
     throw error;
+  } finally {
+    early?.dispose();
   }
   return {
     id: receipt.childId,
     result: receipt.result,
-    dispose: () => receipt.dispose(),
+    // 观察器的生命周期跟随句柄：dispose 后不再需要 request/header 证据 → 同一时刻退订清表。
+    dispose: async () => {
+      try {
+        await receipt.dispose();
+      } finally {
+        routeObserver?.close();
+      }
+    },
+    routeObserver,
   };
 }
 
@@ -2698,6 +2875,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       //     绝不把 activation 谎称最终推理实证（inference 恒 unknown）。
       const officeModel = resolveActivationModel(agentOptions, route);
 
+      // ④a″ 路由回执的「预选」视图：本次 dispatch 交给子会话的提案（宿主可能改写它，
+      //      所以实际值必须另行从子会话读，不能把这里当成结果回包）。
+      //      只收本包真的指定了的字段；未配路由 → undefined → 回执行恒为空串（返回文本逐字不变）。
+      const selectedRoute = proposalFromRoute(route);
+
       // ④b P1-1 子代理工具表裁剪：skill 名 → resolveTier → TIER_TOOLS[tier] 的 deny（开关默认开；
       //     构造失败已在 resolveSkillToolFilter 内 fail-soft 成 undefined = 全量工具）。
       //     角色表取本次 execute 已解析的 roleTables（不是注册时的静态 config）：
@@ -2790,6 +2972,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         let lastOutcome: any;
         // 子会话 id 同理：run 声明在 for 循环体内，循环外不可见 → 单独记一份
         let lastRunId = "";
+        // 路由快照同理：必须在 dispose 前同步捕获（dispose 后会话已不在内存注册表），
+        // 成功出口在 finally 之后才执行，所以只能靠这份循环外变量带过去。
+        let lastRouteCapture: RouteCapture | undefined;
         // 停滞信息经可变状态对象承载：直接 let 声明会在闭包/循环内被 TS 流分析收窄为 never
         // （循环头声明值为 null 时，三元判断的真分支类型为 never），对象属性则保持 StallInfo | null。
         const stallState: { last: StallInfo | null } = { last: null };
@@ -3056,9 +3241,26 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 sanitize: maskSecrets,
               });
               const hostMessage = String((error as any)?.message ?? error);
-              // 原文就是宿主这句本身时保留原错误对象（栈与既有语义逐字不变）
-              if (failure.text === hostMessage) throw error;
-              const err: any = new Error(failure.text);
+              // 路由回执（宿主 reject 路径）：主通道是派发前的 session/event 快照（rc.5 上 result
+              // 结算时子会话已释放，回读必空），兜底才是尚未 dispose 的活会话；按本次 run 的
+              // childId 归属，失败原因不变、绝不伪造实际值。
+              const rejectReceipt = buildRouteReceipt({
+                childId: rejectRunId,
+                selected: selectedRoute,
+                capture: captureRouteEpoch(ctx, parent, rejectRunId, run?.routeObserver),
+              });
+              // 原文就是宿主这句本身时保留原错误对象（栈与既有语义逐字不变）：
+              // message 一律不改（归因保护），只把结构化回执挂到 cause 供排查。
+              if (failure.text === hostMessage) {
+                if (rejectReceipt !== undefined && error !== null && typeof error === "object") {
+                  const prior = (error as any).cause;
+                  (error as any).cause = prior !== null && typeof prior === "object"
+                    ? { ...prior, routeReceipt: rejectReceipt }
+                    : { routeReceipt: rejectReceipt };
+                }
+                throw error;
+              }
+              const err: any = new Error(failure.text + formatRouteReceipt(rejectReceipt));
               err.cause = {
                 // 本路径的失败语义恒为 error（aborted / timeout 已在上面原样上抛）
                 stopReason: "error",
@@ -3068,6 +3270,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 retries,
                 ...(failure.childSessionId === undefined ? {} : { childSessionId: failure.childSessionId }),
                 ...(failure.readFailed === undefined ? {} : { readFailed: failure.readFailed }),
+                ...(rejectReceipt === undefined ? {} : { routeReceipt: rejectReceipt }),
               };
               throw err;
             }
@@ -3082,6 +3285,12 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             if (onExecAbort && outerSignal) outerSignal.removeEventListener("abort", onExecAbort);
             // 与 :1859 的 onExecAbort 同处清理：竞速 handler 共用同一引用，移除防监听器泄漏
             if (abortHandler && signal) signal.removeEventListener("abort", abortHandler);
+            // 路由快照：**主通道是派发前安装的观察器**（routeObserver 在 startActivation 之前
+            // 订阅 session/event，rc.5 即便在 resolve(result) 前就 dispose 了子会话，快照也已落袋）；
+            // 兜底才是「此刻仍存活」的活会话同步读（老宿主 / 无事件总线）。
+            // 零 IO：只带 provider/model/effort/maxTokens + adapterDefaults 标记，不读盘、不枚举会话。
+            lastRouteCapture = captureRouteEpoch(ctx, parent, String(run?.id ?? ""), run?.routeObserver);
+            // safeDispose → run.dispose() → 观察器退订清表（见 startSubagentRunOnce 的句柄包装）。
             await safeDispose();
           }
 
@@ -3134,7 +3343,22 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             const clippedNotes = budget.enabled
               ? clipDiagnosticTrailer(notesText, budget.diagnosticTrailerMaxChars).text
               : notesText;
-            return budgeted + clippedNotes + contractMark;
+            // 路由回执（成功出口）：用 finally 里**dispose 之前**捕获的快照（同一份数据，
+            // 不再回读会话）。未配路由但有实际值时也上报（父会话继承 / 目录回退都要看得见）。
+            const routeReceipt = buildRouteReceipt({
+              childId: String(run?.id ?? ""),
+              selected: selectedRoute,
+              capture: lastRouteCapture,
+            });
+            // 严格正文契约（lite / strict 且登记了 schema）激活时正文必须保持可解析：
+            // 不追加文本尾段，回执只进结构化日志 —— 保留正文不等于漏报。
+            if (contractActive) {
+              if (routeReceipt !== undefined) {
+                ctx.logger?.info?.("[cohub route] " + renderRouteReceiptLine(routeReceipt));
+              }
+              return budgeted + clippedNotes + contractMark;
+            }
+            return budgeted + clippedNotes + formatRouteReceipt(routeReceipt) + contractMark;
           }
           lastReason = String(outcome?.stopReason ?? "unknown");
           // 兜底取真实错误（宿主把失败归一成 stopReason="error" 时 diagnostic 恒为 undefined）：
@@ -3204,7 +3428,14 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         const errText = lastReason === "aborted" && (failure.source === "fallback" || racedAbortDiagnostic)
           ? failureAbortedText(failure.childSessionId)
           : failure.text;
-        const err: any = new Error(errText);
+        // 路由回执（失败出口）：失败同样要能回看「预选 vs 实际」，用 dispose 前捕获的同一份快照
+        // 按本 run 的 childId 归属。读不到就如实标 unconfirmed，绝不拿预选值冒充「实际值」。
+        const failureReceipt = buildRouteReceipt({
+          childId: lastRunId,
+          selected: selectedRoute,
+          capture: lastRouteCapture,
+        });
+        const err: any = new Error(errText + formatRouteReceipt(failureReceipt));
         err.cause = {
           stopReason: lastReason,
           ...(lastDiagnostic === undefined ? {} : { diagnostic: lastDiagnostic }),
@@ -3219,6 +3450,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           failureSource: failure.source,
           ...(failure.childSessionId === undefined ? {} : { childSessionId: failure.childSessionId }),
           ...(failure.readFailed === undefined ? {} : { readFailed: failure.readFailed }),
+          // 结构化回执（与文本尾段同一份数据；无路由时为 undefined，不新增字段）
+          ...(failureReceipt === undefined ? {} : { routeReceipt: failureReceipt }),
         };
         throw err;
       };
@@ -3352,7 +3585,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           }
           if (jobId !== undefined) {
             ctx.logger?.info?.("[cohub background] delegate 已注册为后台 job：" + jobId + "（skill=" + skill.name + "）");
-            return formatBackgroundSubmittedNotice(skill.name, jobId);
+            // 路由回执（后台刚提交）：此刻 job 还没派发，子会话不存在 → 实际 epoch 无证据。
+            // phase 固定为 selected 并标注「待 job 运行时解析」，不拿预选值冒充实际值。
+            const pendingReceipt = buildRouteReceipt({
+              selected: selectedRoute,
+              pendingJobId: jobId,
+            });
+            return formatBackgroundSubmittedNotice(skill.name, jobId) + formatRouteReceipt(pendingReceipt);
           }
           // 走到这里 = 没有 jobId（start 抛错 / 未返回 id）→ 回退前台，后台运行体不存在：
           // 父轮 abort 监听器必须在此摘除，否则会挂在父 signal 上直到会话释放（泄漏）。
