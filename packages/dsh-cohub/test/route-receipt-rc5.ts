@@ -25,6 +25,7 @@ import {
   RouteEpochObserver,
   buildRouteReceipt,
   captureRouteEpoch,
+  formatRouteReceipt,
 } from "../src/route-receipt.ts";
 
 let pass = 0;
@@ -123,7 +124,7 @@ interface Host {
  * 起一个最小可用的 rc.5 宿主（顺序即依赖顺序；缺 tool executor 时 turn 会立刻 error 且不产
  * request/header，所以它是必需层）。
  */
-async function bootHost(adapterNames: string[]): Promise<Host> {
+async function bootHost(adapterNames: string[], withJobs = false): Promise<Host> {
   const { Context } = await loadSdk("cordis");
   const sessionMod = await loadSdk("dsh-session");
   const llmMod = await loadSdk("dsh-llm");
@@ -153,6 +154,15 @@ async function bootHost(adapterNames: string[]): Promise<Host> {
   await ctx.plugin(subMod.SubagentRuntime);
   await ctx.plugin({ name: execMod.name, inject: execMod.inject, apply: execMod.apply });
   await ctx.plugin({ name: spawnMod.name, inject: spawnMod.inject, Config: spawnMod.Config, apply: spawnMod.apply });
+
+  // 后台 job 层（用例 6）：真 dsh-jobs-local 作 ctx.jobs，真 dsh-tool-jobs 注册 job_output
+  // 并向全局层 attachController（unscoped 注册 → serves every owner，见 jobs-local servesOwner）。
+  if (withJobs) {
+    const jobsLocalMod = await loadSdk("dsh-jobs-local");
+    const toolJobsMod = await loadSdk("dsh-tool-jobs");
+    await ctx.plugin(jobsLocalMod.LocalJobRegistry);
+    await ctx.plugin({ name: toolJobsMod.name, inject: toolJobsMod.inject, Config: toolJobsMod.Config, apply: toolJobsMod.apply });
+  }
 
   const ScriptedAdapter = makeScriptedAdapter(llmMod.LlmAdapter);
   const adapters: Record<string, any> = {};
@@ -425,6 +435,81 @@ async function main() {
         check("fork child 沿用父路由也被判定为 confirmed（有证据就说确认）", built?.phase === "confirmed", built?.phase);
         check("mismatch 如实标出 model 与预选不同", (built?.mismatch ?? []).includes("model"), built?.mismatch);
         observer?.close();
+      } finally {
+        await host.dispose();
+      }
+    }
+  }
+
+  // ── 用例 6：后台 job 层贯通（真 dsh-jobs-local + 真 dsh-tool-jobs）──
+  group("用例 6：后台 delegate 的 job_output 读到 cohub 写进 job 的真实路由回执（同 model 换 provider）");
+  {
+    let jobsOk = true;
+    try {
+      await loadSdk("dsh-jobs-local");
+      await loadSdk("dsh-tool-jobs");
+    } catch {
+      jobsOk = false;
+    }
+    if (!jobsOk) {
+      console.log("  SKIP: 本地 rc.5 SDK 不含 dsh-jobs-local / dsh-tool-jobs，后台 job 用例跳过（不伪造证据）");
+    } else {
+      const host = await bootHost(["provider-a", "provider-b"], true);
+      try {
+        const jobs = host.ctx.get("jobs") as any;
+        check("真宿主 ctx.jobs 由 LocalJobRegistry 提供", typeof jobs?.start === "function");
+        const toolDef = host.ctx.get("tools").get("job_output") as any;
+        check("dsh-tool-jobs 注册了真实 job_output 工具", toolDef !== undefined && typeof toolDef.execute === "function");
+
+        // 与 cohub 后台 delegate 同形状：selected 是预选，producer 内真实起 child 换 provider。
+        const selected = { provider: "provider-a", model: "shared-model" };
+        let storedResult: string | undefined;
+        const jobId = jobs.start({
+          kind: "delegate",
+          label: "rc5: 同 model 换 provider",
+          owner: host.parent.id,
+          outputLimitBytes: 65536,
+          run: () => {
+            const done = (async () => {
+              const observer = RouteEpochObserver.attach(host.ctx);
+              const { receipt } = await startChild(host, "provider-b", "shared-model");
+              observer?.bind(receipt.childId);
+              const result = await receipt.result;
+              const cap = captureRouteEpoch(host.ctx, { ctx: host.ctx }, receipt.childId, observer);
+              const built = buildRouteReceipt({ selected, capture: cap, childId: receipt.childId });
+              observer?.close();
+              storedResult = "子任务完成" + formatRouteReceipt(built);
+              return { status: "completed", result: storedResult };
+            })();
+            return { cancel: () => {}, done };
+          },
+        });
+        check("后台提交返回真实 jobId", typeof jobId === "string" && jobId.startsWith("delegate-"), jobId);
+        await jobs.wait(jobId, 20000, host.parent.id);
+        const job = jobs.get(jobId, host.parent.id);
+        check("job 结算为 completed", job?.status === "completed", job?.status);
+
+        const exec = { agent: host.parent, signal: new AbortController().signal };
+        const value = await toolDef.execute({ job_id: jobId, wait: false }, exec);
+        // 工具 render 返回的是内容块数组（宿主再落成模型可见文本），这里如实展开成文本再断言。
+        const renderText = (part: any): string => {
+          if (typeof part === "string") return part;
+          if (Array.isArray(part)) return part.map(renderText).join("\n");
+          if (typeof part?.text === "string") return part.text;
+          return JSON.stringify(part);
+        };
+        const rendered = renderText(toolDef.output.render({ job_id: jobId, wait: false }, value));
+        check("job_output 解析出的就是 producer 存入的那份 cohub 结果（真实读取贯通）",
+          value.text.includes(storedResult ?? "<none>"), value.text.slice(0, 120));
+        check("job_output 输出含路由回执行", rendered.includes("[路由回执"), rendered);
+        check("回执为 confirmed（有子会话 request/header 证据）", rendered.includes("confirmed"), rendered);
+        check("回执实际路由 = provider-b/shared-model（同 model 换 provider 被如实记录）",
+          rendered.includes("provider-b/shared-model"), rendered);
+        check("回执写明实际≠预选：provider", rendered.includes("实际≠预选：provider"), rendered);
+        check("job_output 输出带真实终态 status 行", rendered.includes("[status: completed"), rendered);
+        const childCall = host.adapters["provider-b"].calls[host.adapters["provider-b"].calls.length - 1];
+        check("交叉验证：宿主真实请求落到 provider-b/shared-model",
+          childCall?.provider === "provider-b" && childCall?.model === "shared-model", childCall);
       } finally {
         await host.dispose();
       }
