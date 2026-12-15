@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.25.1
+> 本文对应 v1.25.2
 
 ## 特性
 
@@ -27,7 +27,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 | OpenCode 版本 | 支持情况 | 入口 |
 |---|---|---|
 | 1.x | 完整支持（含 TUI 面板） | 根导出 `exports["."]` |
-| 2.x（≥ 2.3；本机目标宿主 CLI 2.3.2 / Desktop 2.4.3） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
+| 2.x（≥ 2.3，已验证 CLI 2.3.2 和 2.5.1） | 完整支持（**不含 TUI 面板**） | `./server` 子路径导出 |
 | 2.x（2.0 – 2.2.x） | **不支持**：缺少 `permission.hook('evaluate')` / `session.get()`，加载即报错拒绝运行 | — |
 
 同一 npm 包同时携带两代入口：2.x 优先解析 `./server`，1.x 只读根导出，无需安装两个版本。2.x 上代理注册、中文注入、Background Job Board、任务追踪、编排引擎、`council_session` / `close_job` 工具均可用；**TUI 侧边栏面板与包自带 CLI 在 2.x 上不可用**。
@@ -47,10 +47,10 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 ```bash
 # OpenCode 2.3+
-opencode plugin add oh-my-opencode-cohub@1.25.1
+opencode plugin add oh-my-opencode-cohub@1.25.2
 
 # OpenCode 1.x
-opencode plugin oh-my-opencode-cohub@1.25.1 --global --force
+opencode plugin oh-my-opencode-cohub@1.25.2 --global --force
 ```
 
 如果之前使用本地目录加载 CoHub，请确保配置中只保留一条 CoHub 引用，避免重复注册。安装后重启 OpenCode 加载新版本。插件的模型配置保存在 `~/.config/opencode/oh-my-opencode-cohub.json`。
@@ -481,28 +481,22 @@ CLI 安装后自动创建 `~/.config/opencode/oh-my-opencode-cohub.json`，这�
 
 > **注意**：同一目录 `~/.config/opencode/oh-my-opencode-cohub/` 下也可放置 `{agent}.md` 提示词覆盖文件（见「自定义提示词」章节），与 JSON 配置文件共存。
 
-> **⚠️ variant 必须与模型声明对齐**：`variant` 不是任意字符串，必须是目标 `provider/model` **已声明的档位**。不同 provider 的声明情况各不相同，需在 `opencode.json` 的 `provider.<provider>.models.<model>.variants` 里查看实际可用的档位集合。
->
-> - **OpenCode v2 宿主是硬白名单**：宿主只为部分模型系列自动生成 variants，其余模型一律不生成；给代理配了未声明的 variant 会导致**该子代理直接加载失败**（报 `VariantUnavailableError: Variant unavailable for <provider>/<model>: <variant>`）。
-> - **v1 宿主**只会**静默降级**（按模型默认档位运行），不会崩，但配置与预期不符也难以察觉。
-> - 若模型本身没有声明 variants 而你又需要指定档位，必须先在 `opencode.json` 里**手动补声明**（见下一小节）。
-> - 反例：`minimax/MiniMax-M3` 只声明了 toggle 型推理开关，**不支持 effort 档位**，所以 `"variant": "medium"` 永远不会生效；需要档位请改用 `minimax/MiniMax-M3.1-Flash`。
+> **请先确认上游模型支持所选推理档位。** OpenCode 2.x 在请求前检查模型目录，找不到档位时会报 `VariantUnavailableError`。1.x 可能静默使用默认档位。
 
 #### 自动补齐的边界
 
-插件（v2 入口）会尝试把 `oh-my-opencode-cohub.json` 中代理声明的 `variant` 补进宿主模型目录，避免因未声明而**直接崩溃**。但它是**兜底**，不是替代手动声明：
+在 OpenCode 2.3.2 和 2.5.1 上，CoHub 等宿主生成默认档位后，再补齐 `oh-my-opencode-cohub.json` 中 `agents` 声明的档位。例如给 `co-planner` 和 `co-council` 的同一模型配置 `max`，目录中只会新增一个 `max`，已有档位和用户参数保持不变。修改代理模型或档位时，插件会先刷新模型目录，再刷新代理。
 
 | 情况 | 行为 |
 |------|------|
-| 模型存在、且 `api.package` 为 `@ai-sdk/openai-compatible` / `@ai-sdk/openai` / `@ai-sdk/anthropic` | 补齐并生成正确的请求体，档位正常生效 |
-| 模型存在但取不到 `api.package` | 只补空 body：不崩溃，但**档位不生效**，需手动声明 |
+| 原生 OpenAI / OpenAI 兼容 / Anthropic | 从模型或 provider 读取包名，分别写入 `settings.reasoningEffort` 或 `settings.effort`，由宿主转换为请求参数 |
+| 旧版 `@ai-sdk/openai` / `@ai-sdk/openai-compatible` / `@ai-sdk/anthropic` | 按协议补充 `reasoning.effort`、`reasoning_effort` 或 `output_config.effort` |
+| 无法识别提供商的包名 | 只补档位名称，需手动声明请求参数 |
 | 模型不在宿主目录（provider 未配置/拼写错误） | 跳过，**不会创建空模型** |
 | `opencode.json` 已声明同 id variant | **不覆盖**，用户声明优先 |
 | Council 的 councillors 配置 | **不在补齐范围**（运行时创建会话，非代理注册路径） |
 
-> 其他包名（或取不到包名）只补空 body：不崩溃，但档位不生效。另外，插件**不校验后端是否接受该 effort 值**，不受支持的档位仍可能收到 API 错误。
-
-> 结论：想让档位稳定生效，**仍建议在 `opencode.json` 显式声明 variants**（见下节）。
+> 自动补齐只影响运行时目录，不会改写 `opencode.json`。如果上游拒绝某个档位，请使用该模型支持的值。
 
 ### 手动声明 variants
 
@@ -535,8 +529,8 @@ CLI 安装后自动创建 `~/.config/opencode/oh-my-opencode-cohub.json`，这�
 
 1. 查日志关键字：`VariantUnavailableError`、`Variant unavailable for <provider>/<model>`
 2. 日志位置：`~/.local/share/opencode/log/opencode.log`
-3. 检查 `opencode.json` 中该 model 是否声明了对应的 `variants`（未声明就先按上一小节手动补）
-4. 检查 `oh-my-opencode-cohub.json` 中该代理的 `variant` 值是否落在声明集合内（拼写、大小写都要一致）
+3. 核对 `oh-my-opencode-cohub.json` 中的 `model` 和 `variant`，以及 `opencode.json` 中优先级更高的同名档位。
+4. 在插件源码目录执行 `npm run build` 和 `node scripts/verify-variants.mjs`，用本地模拟服务检查真实宿主的子代理委派、请求参数及热重载。可把 OpenCode 可执行文件路径作为脚本的第一个参数。
 
 ### Council 多模型共识配置
 
@@ -703,6 +697,7 @@ npm run build
 
 | 版本 | 日期 | 主要变更 |
 |------|------|---------|
+| 1.25.2 | 2026-12-15 | 修复 OpenCode 2.x 子代理找不到 `max` 等推理档位的问题，保留默认档位和自定义参数，支持多项目及档位热重载 |
 | 1.25.1 | 2026-12-15 | 两位主代理只使用调度工具，补齐队员用途和两代宿主的委派参数，修复 1.x 启动错误 |
 | 1.25.0 | 2026-12-07 | 修复 2.x 热重载后派发沿用旧模型的问题，配置解析失败时保留上一份有效配置 |
 | 1.24.0 | 2026-12-04 | 2.x 支持按配置变化热重载模型和变体 |
