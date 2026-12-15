@@ -18,6 +18,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CAPTAIN_AGENTS,
+  applyCaptainScope,
   buildCaptainTaskPermission,
   isCaptain,
   listTeamMembers,
@@ -80,6 +81,28 @@ describe('listTeamMembers（从注册定义派生队员名单）', () => {
   });
 });
 
+describe('队长可选工具遵循用户配置', () => {
+  test('通配 deny 和 ask 不会被默认 allow 覆盖', () => {
+    for (const effect of ['deny', 'ask']) {
+      const config = { permission: { '*': effect } };
+      applyCaptainScope(config, { '*': 'deny' });
+      for (const name of ['question', 'todowrite']) {
+        expect(config.permission[name]).toBe(effect);
+        expect(config.tools[name]).toBe(effect !== 'deny');
+      }
+      expect(config.permission.close_job).toBe('allow');
+    }
+  });
+
+  test('最后匹配优先，permission 优先于 legacy tools，工作工具仍关闭', () => {
+    const config = { permission: { '*': 'deny', 'q?e*': 'ask', todowrite: 'allow', 'todo*': 'deny', read: 'allow' }, tools: { question: false } };
+    applyCaptainScope(config, { '*': 'deny' });
+    expect(config.permission.question).toBe('ask');
+    expect(config.permission.todowrite).toBe('deny');
+    expect(config.permission.read).toBe('deny');
+  });
+});
+
 describe('buildCaptainTaskPermission（V1 有序映射）', () => {
   const agents: AgentDefinitionLike[] = [
     { name: 'co-orchestrator', config: { mode: 'primary' } },
@@ -116,7 +139,7 @@ describe('buildCaptainTaskPermission（V1 有序映射）', () => {
  * 输出单行 JSON：`[{ ok, message }]`。字符串内不使用反引号与 ${} 插值。
  */
 const RUNNER_SRC = `// @ts-nocheck
-import CoHubPlugin from __INDEX_TS_PATH__;
+import CoHubPlugin, * as entry from __INDEX_TS_PATH__;
 import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -124,6 +147,7 @@ import * as path from 'node:path';
 
 const expectedHome = process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME;
 assert.ok(expectedHome && os.homedir() === expectedHome, '隔离守卫失败：os.homedir() 未指向临时 HOME');
+assert.deepEqual([...new Set(Object.values(entry))], [CoHubPlugin], '1.x 会枚举并调用根入口的所有导出');
 
 const client = {
   session: {
@@ -146,6 +170,23 @@ const hooks = await CoHubPlugin({
 const CAPTAINS = ['co-orchestrator', 'co-orchestrator-gpt'];
 const EXPECTED = __EXPECTED_MEMBERS__;
 
+function assertDispatchOnly(cfg, captain) {
+  const { permission, tools } = cfg;
+  assert.equal(Object.keys(permission)[0], '*');
+  assert.equal(Object.keys(tools)[0], '*');
+  for (const name of ['*', 'read', 'grep', 'glob', 'list', 'lsp', 'execute', 'webfetch', 'websearch']) {
+    assert.equal(permission[name], 'deny', captain + ' 不应授权 ' + name);
+    assert.equal(tools[name], false, captain + ' 不应打开旧开关 ' + name);
+  }
+  for (const name of ['todowrite', 'close_job']) {
+    assert.equal(permission[name], 'allow', captain + ' 缺少调度能力 ' + name);
+    assert.equal(tools[name], true);
+  }
+  assert.equal(tools.task, true);
+  assert.equal(permission['mcp_*'], undefined);
+  assert.equal(tools.mcp_search, undefined);
+}
+
 function run() {
   const agents = hooks.agent || {};
   const names = Object.keys(agents);
@@ -157,6 +198,7 @@ function run() {
     if (CAPTAINS.includes(name)) continue;
     const cfg = agents[name];
     assert.equal(cfg.mode, 'subagent', name + ' 应为 subagent');
+    assert.ok(cfg.description?.trim(), name + ' 缺少描述时宿主会提示仅限用户点名调用');
     members.push(name);
   }
   assert.deepEqual(members.slice().sort(), EXPECTED.slice().sort(), '队员名单与注册真源不一致');
@@ -165,6 +207,7 @@ function run() {
   for (const captain of CAPTAINS) {
     const cfg = agents[captain];
     assert.ok(cfg, captain + ' 未注册');
+    assertDispatchOnly(cfg, captain);
     const task = cfg.permission && cfg.permission.task;
     assert.ok(task && typeof task === 'object', captain + ' 缺少 permission.task');
     assert.equal(task['*'], 'deny', captain + ' 必须默认拒绝委派');
@@ -187,6 +230,8 @@ function run() {
   // 3) 队员自身权限不被改动：无 task 键，原 council_session/close_job deny 保留
   for (const m of members) {
     const perm = agents[m].permission || {};
+    assert.equal(perm['*'], undefined, m + ' 不应被队长的通配限制影响');
+    assert.equal(perm.read, undefined);
     assert.equal(perm.task, undefined, m + ' 不应被注入 task 委派限制');
     assert.equal(perm.close_job, 'deny', m + ' 的 close_job 应保持 deny');
   }
@@ -211,14 +256,16 @@ async function runConfigHook() {
   const cfg = {
     default_agent: 'co-orchestrator',
     agent: {
-      'co-orchestrator': { mode: 'primary', permission: { task: { '*': 'allow', 'ghost-agent': 'allow' } } },
-      'co-orchestrator-gpt': { mode: 'primary', permission: { bash: 'allow', edit: 'allow' } },
+      'co-orchestrator': { mode: 'primary', permission: { task: { '*': 'allow', 'ghost-agent': 'allow' }, read: 'allow', 'mcp_*': 'allow', '*': 'allow' } },
+      'co-orchestrator-gpt': { mode: 'primary', permission: { bash: 'allow', edit: 'allow', grep: 'allow', glob: 'allow', question: 'deny' }, tools: { read: true, mcp_search: true, '*': true } },
+      'co-explorer': { mode: 'subagent', permission: { read: 'allow', grep: 'ask' } },
       'co-fixer': { mode: 'subagent', permission: { bash: 'allow', edit: 'allow' } },
     },
   };
   await hooks.config(cfg);
 
   for (const captain of CAPTAINS) {
+    assertDispatchOnly(cfg.agent[captain], captain);
     const perm = cfg.agent[captain].permission;
     assert.equal(perm.task['*'], 'deny', 'config hook 必须强制覆盖 ' + captain + ' 的 task 通配为 deny');
     assert.equal(perm.task['ghost-agent'], undefined, 'config hook 不得保留未注册代理 allow');
@@ -234,9 +281,25 @@ async function runConfigHook() {
     assert.equal(tools.write, false, captain + ' 的 legacy tools.write 必须关闭');
     assert.equal(tools.patch, false, captain + ' 的 legacy tools.patch 必须关闭');
   }
+  assert.equal(cfg.agent['co-orchestrator-gpt'].permission.question, 'deny');
+  assert.equal(cfg.agent['co-explorer'].permission.read, 'allow');
+  assert.equal(cfg.agent['co-explorer'].permission.grep, 'ask');
   assert.equal(cfg.agent['co-fixer'].permission.bash, 'allow', '队员既有 bash 授权应保留');
   assert.equal(cfg.agent['co-fixer'].permission.edit, 'allow', '队员既有 edit 授权应保留');
   assert.equal(cfg.agent['co-fixer'].permission.task, undefined, '队员不应被注入 task 限制');
+
+  const legacy = { agent: {
+    'co-orchestrator': { tools: { question: false, todowrite: false } },
+    'co-orchestrator-gpt': { tools: { '*': false }, permission: { 'q*': 'ask' } },
+  } };
+  await hooks.config(legacy);
+  assert.equal(legacy.agent['co-orchestrator'].permission.question, 'deny');
+  assert.equal(legacy.agent['co-orchestrator-gpt'].permission.question, 'ask');
+  for (const captain of CAPTAINS) {
+    assert.equal(legacy.agent[captain].permission.todowrite, 'deny');
+    assert.equal(legacy.agent[captain].tools.todowrite, false);
+    assert.equal(legacy.agent[captain].permission.task['co-fixer'], 'allow');
+  }
 }
 
 await runConfigHook();

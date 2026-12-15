@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.25.0
+> 本文对应 v1.25.1
 
 ## 特性
 
@@ -12,7 +12,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 - 🤖 **12 个专职代理 + 1 个 GPT 专用变体（co-orchestrator-gpt）**：8 个通用代理（orchestrator/oracle/librarian/explorer/designer/fixer/observer/council）+ 4 个规范/方案代理（rule-user/rule-project/rule-app/planner）+ 1 个 GPT 专用 orchestrator 纯调度变体
 - 🪝 **自动注入**：1.x 通过 `experimental.chat.system.transform`、2.x 通过 `session.hook('context')` 注入中文语言要求与并行工具调用总则（覆盖全部 13 个 agent）
 - 🔌 **双代宿主兼容**：同一 npm 包同时提供 1.x（`exports["."]`）与 2.x（`exports["./server"]`）入口，2.x 优先加载 `./server`，两代共存不冲突
-- 🧠 **纯调度 Orchestrator**：不碰任何文件工具，只负责规划、委派、验证
+- 🧠 **纯调度 Orchestrator** 负责规划、委派和验收。两位主代理都把读文件、搜索代码、执行命令和修改文件交给队员。
 - 🇨🇳 **全中文提示词**：13 个 agent 全部使用中文提示词
 - 📋 **规范分析代理**：rule-user（用户级 AGENTS.md）、rule-project（从项目根逐级发现 AGENTS.md / CLAUDE.md / AGENTS.local.md / CLAUDE.local.md 及 `.rules/*.md`）、rule-app（定向分析 `.opencode/rules/*.md`）
 - 🎯 **方案制定代理**：planner 综合所有输入输出结构化任务分解
@@ -43,19 +43,21 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 ### 方式一：官方插件安装（推荐，真实 HOME）
 
+安装前请备份 `~/.config/opencode/opencode.json` 和已有的 `tui.json`。按 OpenCode 版本选择一条命令。
+
 ```bash
-opencode plugin oh-my-opencode-cohub@<精确版本号> --global --force
+# OpenCode 2.3+
+opencode plugin add oh-my-opencode-cohub@1.25.1
+
+# OpenCode 1.x
+opencode plugin oh-my-opencode-cohub@1.25.1 --global --force
 ```
 
-> 安装前先对 `~/.config/opencode/opencode.json` 与 `~/.config/opencode/tui.json` 做**时间戳备份**；命令只写入插件相关条目，**保留其他配置**。
-
-1. 将 `oh-my-opencode-cohub@<精确版本号>` 注册到全局插件配置（`--global --force` 覆盖为指定精确版本）
-2. 插件运行时写入默认配置文件 `~/.config/opencode/oh-my-opencode-cohub.json`
-3. **重启 OpenCode 后生效**——已运行的会话不会热切加载新版本，需用户重启
+如果之前使用本地目录加载 CoHub，请确保配置中只保留一条 CoHub 引用，避免重复注册。安装后重启 OpenCode 加载新版本。插件的模型配置保存在 `~/.config/opencode/oh-my-opencode-cohub.json`。
 
 > **v1.24.0+：改 `oh-my-opencode-cohub.json` 不用再重启**（仅 2.x 入口）。插件会监听用户级与项目级配置文件，保存后约 200ms 自动重读并重放代理配置；`variant` 的自动补齐也会同步跟上。三种情况仍需重启：
 >
-> 注：1.24.0 的 reload 只更新了内部配置，v2 入口持有的 agent 快照没有跟着变，表现为「面板里是新的、实际派发还是旧模型，必须新开主会话」——1.25.0 起把 model / ariant / prompt 同步进同一份快照（装配期加工的权限边界原样保留），当前主会话在下一个 step 边界就能用上新定义。
+> 注：1.24.0 的 reload 只更新了内部配置，v2 入口持有的 agent 快照没有跟着变，表现为「面板里是新的、实际派发还是旧模型，必须新开主会话」——1.25.0 起把 `model` / `variant` / `prompt` 同步进同一份快照（装配期加工的权限边界原样保留），当前主会话在下一个 step 边界就能用上新定义。
 >
 > - 用的是 **1.x 宿主**（只有 2.x 入口带热重载）
 > - 改的是 `opencode.json` 本身（`provider` / `models` / `plugins` 等，这类变更由宿主自己管，仍走 `opencode reload`）
@@ -347,7 +349,18 @@ bunx oh-my-opencode-cohub install
 >
 > **工具权限**：`close_job` 仅 co-orchestrator 与 co-orchestrator-gpt 可调用；`council_session` 仅 co-council 可调用；其余代理配置层 deny，纵深防御。
 >
-> **队长委派与命令边界（v1.23.0）**：两位队长（co-orchestrator / co-orchestrator-gpt）**只能把 `task` 派给插件静态注册的队员**，不能创建智能体、不能派给列表外的代理名。委派白名单从注册数组同源派生（`src/orchestrator-task-scope.ts`），先 `'*': 'deny'` 再逐队员 `allow`；新增队员只需注册进 `agents` 即自动获得可委派资格。队长的 `bash` / `edit`（覆盖 write/patch）在注册装配与 config hook 两处强制 deny，legacy `tools` 同名开关同步压回 `false`。2.x 上另有 `permission.hook('evaluate')` 运行时守卫（**要求 OpenCode V2.3+**），压住用户 `opencode.json` 全局 allow 的穿透；**受控动作拿不到调用身份时一律 deny**，宿主缺少 `permission.hook` / `session.get` 时直接报错而非静默降级。
+### 主代理的工具权限
+
+`co-orchestrator` 和 `co-orchestrator-gpt` 只能向插件注册的 11 位队员委派任务。排查问题时，主代理可以请 `co-observer` 分析截图、请 `co-explorer` 查代码，再根据结果决定后续步骤。主代理可以使用宿主提供的 `question`、`todowrite` 和插件的 `close_job`。
+
+| 宿主 | 原生委派工具 | 指定队员 | 继续子会话 |
+|---|---|---|---|
+| OpenCode 1.x | `task` | `subagent_type` | `task_id` |
+| OpenCode 2.3+ | `subagent` | `agent` | `sessionID` |
+
+从 v1.25.1 起，插件在注册和合并配置时对主代理采用工具白名单。主代理无法直接读写文件、执行命令、查询网页或调用 MCP 工具。2.3+ 还会在发送模型请求前过滤工具列表，并在执行前检查调用方和工具名。即使全局配置放行 `read`、`grep`、`glob` 或 Code Mode 的 `execute`，主代理也无法直接调用它们。队员继续使用各自的权限。
+
+委派名单从代理注册表生成。2.3+ 在权限求值时再次核对委派目标。如果无法确认调用身份，受控动作会被拒绝。升级插件后请重启 OpenCode，让新版本的工具列表和委派说明生效。
 
 ## 编排引擎
 
@@ -690,6 +703,9 @@ npm run build
 
 | 版本 | 日期 | 主要变更 |
 |------|------|---------|
+| 1.25.1 | 2026-12-15 | 两位主代理只使用调度工具，补齐队员用途和两代宿主的委派参数，修复 1.x 启动错误 |
+| 1.25.0 | 2026-12-07 | 修复 2.x 热重载后派发沿用旧模型的问题，配置解析失败时保留上一份有效配置 |
+| 1.24.0 | 2026-12-04 | 2.x 支持按配置变化热重载模型和变体 |
 | 1.23.0 | 2026-12-02 | **队长委派边界与命令/编辑封锁**：新增 `src/orchestrator-task-scope.ts` 从 `agents` 注册数组同源派生队员名单，生成有序 `permission.task`（`'*': 'deny'` + 逐队员 `allow`），新增队员自动进白名单。V1 在注册装配与 config hook 两处对两位队长强制 `bash`/`edit` deny 并把 legacy `tools` 同名开关压回 false，顶层通配键固定到首位以保证 last-match 结果为 deny。V2 新增 `captain-guard.ts`（`permission.hook('evaluate')` 运行时改写 effect，fail-closed，缺 `permission.hook`/`session.get` 时直接抛错）与 `tool-caller.ts`（缺 `agent` 时用会话绑定身份补出）。`council_session` 身份缺失由放行改为拒绝。`v2/adapt.ts` 补 V1→V2 权限词汇映射（`task`→`subagent`、`bash`→`shell`、`write`/`patch`→`edit`）与嵌套有序子映射展开，修复 deny 在 v2 事实上失效。测试 672 pass / 0 fail；**本轮未做真实宿主验收** |
 | 1.21.0 | 2026-11-06 | **委派粒度「聚合上界」契约**：orchestrator 规则 3 补入聚合适用条件（证据重叠 / 结论互不依赖 / 无写冲突 / 未超上限）、单包硬上限（可独立判定诉求 ≤3、模块域 ≤2、跨模块交叉比对与多条件合成判定不入包）与派发前「粒度自检」；新增拆分维度优先级、跨包汇总归属规则（orchestrator 合成或单独 co-oracle 合成包置于 Wave 最后一层）、拆分不足与过度同属违规的对称声明。重写「并行退火警告」为「多派与聚合都是正常形态」，判断依据改为证据重叠度与是否超限；orchestrator 自检清单新增「包体量自检」；planner 限定为「不是拆分门槛，但是聚合上限」。`routing.test.ts` 新增「聚合上界契约」describe（6 个用例，含负向断言） |
 | 1.20.2 | 2026-11-03 | **修复 v2 子代理因无效 variant 加载失败**：OpenCode 2.x 宿主遇到模型未声明的 `variant` 会抛 `VariantUnavailableError` 导致子代理无法加载（1.x 静默降级）。新增 `src/v2/variant-backfill.ts`，把代理配置声明的 `variant` 补齐进宿主模型目录，请求体按 provider 包自动适配（`@ai-sdk/openai-compatible` → `reasoning_effort`、`@ai-sdk/openai` → `reasoning.effort`、`@ai-sdk/anthropic` → `output_config.effort`）；不创建空模型、不覆盖用户已声明的同 id variant、幂等。同时真正移除 2.x 逐工具/逐事件的临时诊断输出，补齐 1.x variant 注入日志。README 新增 variant 对齐要求、手动声明示例与排查步骤；AGENTS.md 测试清单由 13 校正为 25 |

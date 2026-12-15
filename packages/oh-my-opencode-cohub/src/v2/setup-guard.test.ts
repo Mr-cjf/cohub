@@ -51,7 +51,7 @@ function makeCtx(opts = {}) {
       hook: async (name, fn) => { captured.tools.push({ name: 'hook:' + name, execute: fn }); },
     },
     session: {
-      hook: async (name, fn) => { captured.hooks.push(name); },
+      hook: async (name, fn) => { captured.hooks.push(name); if (name === 'context') captured.context = fn; },
       get: opts.get,
     },
     permission: opts.noPermission ? undefined : {
@@ -145,10 +145,34 @@ await checkAsync('sessionID 缺失 → 受控动作 deny', async () => {
   assert.equal(ret.effect, 'deny');
 });
 
-await checkAsync('非受控动作 read → 不干预', async () => {
-  const raw = { sessionID: 's3', action: 'read', resources: ['*'], effect: 'allow' };
-  const ret = await captured.evaluate(raw);
-  assert.equal(ret.effect, 'allow');
+await checkAsync('文件读取仅队员保留原权限', async () => {
+  for (const [sessionID, expected] of [['s1', 'deny'], ['s2', 'allow'], ['s3', 'deny']]) {
+    const raw = { sessionID, action: 'read', resources: ['src/x.ts'], effect: 'allow' };
+    const ret = await captured.evaluate(raw);
+    assert.equal(ret.effect, expected);
+  }
+});
+
+await checkAsync('请求工具表仅队长收窄，直接调用也会被拒绝', async () => {
+  const before = captured.tools.find(t => t.name === 'hook:execute.before').execute;
+  const work = ['read', 'grep', 'glob', 'shell', 'edit', 'execute', 'webfetch', 'mcp_search', 'cohub_graph_query'];
+  const dispatch = ['question', 'todowrite', 'subagent', 'close_job'];
+  for (const agent of ['co-orchestrator', 'co-orchestrator-gpt', 'co-explorer', 'build']) {
+    const captain = agent.startsWith('co-orchestrator');
+    const names = [...dispatch, ...work];
+    const tools = Object.fromEntries(names.map(name => [name, { description: name }]));
+    const subagent = tools.subagent;
+    await captured.context({ agent, tools });
+    assert.deepEqual(Object.keys(tools), captain ? dispatch : names);
+    assert.equal(tools.subagent, subagent);
+    await before({ agent, tool: 'subagent', input: { agent: 'co-explorer' } });
+    for (const tool of work) {
+      const call = () => before({ agent, tool, input: {} });
+      if (captain) await assert.rejects(call, /主代理只能调度/);
+      else await call();
+    }
+  }
+  assert.equal(captured.tools.find(t => t.name === 'close_job').options.codemode, false);
 });
 
 // ---------- 3) tool.transform：council_session 的包装存在且身份缺失仍被拒 ----------
@@ -257,6 +281,7 @@ describe('v2 setup 真实注册链路：队长守卫与工具身份边界', () =
       '队长 shell 在宿主 allow 下：返回值带回同一对象且 effect=deny',
       '身份缺失（会话无 agent / 空白）→ deny',
       '正常队员 shell → 原权限不变',
+      '请求工具表仅队长收窄，直接调用也会被拒绝',
       '工具上下文无身份 → 专属契约拒绝（不是放行）',
     ]) {
       expect(names).toContain(key);

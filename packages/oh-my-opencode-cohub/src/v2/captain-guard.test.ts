@@ -67,7 +67,16 @@ describe('captainGuardEffect：运行时守卫（宿主追加用户权限后的�
 
   test('队长其他 action 不干预（close_job 等保留宿主判定）', () => {
     expect(guard('co-orchestrator', 'close_job', ['*'])).toBeUndefined();
-    expect(guard('co-orchestrator', 'read', ['src/x.ts'])).toBeUndefined();
+    expect(guard('co-orchestrator', 'todowrite', ['*'])).toBeUndefined();
+  });
+
+  test('两位队长的文件读取和搜索被拒绝，队员保留原权限', () => {
+    for (const action of ['read', 'grep', 'glob', 'list', 'lsp', 'execute', 'webfetch', 'websearch']) {
+      for (const captain of ['co-orchestrator', 'co-orchestrator-gpt']) {
+        expect(guard(captain, action, ['src/x.ts'])).toBe('deny');
+      }
+      expect(guard('co-explorer', action, ['src/x.ts'])).toBeUndefined();
+    }
   });
 
   test('非队长代理完全不受影响（不误伤队员与宿主内建 agent）', () => {

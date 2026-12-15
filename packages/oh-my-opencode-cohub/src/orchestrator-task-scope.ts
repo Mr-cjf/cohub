@@ -34,6 +34,59 @@ export function isCaptain(name: string): boolean {
   return (CAPTAIN_AGENTS as readonly string[]).includes(name);
 }
 
+/** 两代宿主共用的调度辅助工具。原生委派单独按队员名授权（v1 task / v2 subagent）。 */
+export const CAPTAIN_SUPPORT_TOOLS = [
+  'question', 'todowrite', 'close_job',
+] as const;
+
+/** 显式关闭旧宿主的常用工具开关，并让 v2 同名动作在权限求值时也受控。 */
+export const CAPTAIN_WORK_TOOLS = [
+  'read', 'grep', 'glob', 'list', 'lsp', 'webfetch', 'websearch', 'execute', 'council_session',
+] as const;
+
+/** 只对可选工具求值，沿用 OpenCode 的通配符和最后匹配优先顺序。 */
+function optionalToolPermission(source: Record<string, unknown>, name: string): unknown {
+  const lastMatch = (rules: unknown) => {
+    if (!rules || typeof rules !== 'object') return rules;
+    let result: unknown;
+    for (const [pattern, value] of Object.entries(rules)) {
+      // 工具名没有参数，宿主也允许末尾的「空格 + *」匹配无参数调用。
+      const escaped = pattern.replace(/ \*$/, '').replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*+/g, '.*').replace(/\?/g, '.');
+      if (new RegExp(`^${escaped}$`, process.platform === 'win32' ? 'i' : '').test(name)) result = value;
+    }
+    return result;
+  };
+  return lastMatch(source.permission) ?? (lastMatch(source.tools) === false ? 'deny' : 'allow');
+}
+
+/**
+ * hooks.agent 和 config 合并后共用同一份规则。通配拒绝在前，唯一的例外是调度工具。
+ * 不展开用户的任意工具授权，避免后置的通配模式或新装的 MCP 工具重新开放工作能力。
+ */
+export function applyCaptainScope(
+  config: Record<string, unknown>,
+  task: Record<string, 'allow' | 'deny'>,
+  source: Record<string, unknown> = config,
+): void {
+  const permission: Record<string, unknown> = { '*': 'deny', bash: 'deny', edit: 'deny' };
+  const tools: Record<string, boolean> = { '*': false, bash: false, edit: false, write: false, patch: false };
+  for (const name of CAPTAIN_WORK_TOOLS) {
+    permission[name] = 'deny';
+    tools[name] = false;
+  }
+  for (const name of CAPTAIN_SUPPORT_TOOLS) {
+    // 保留用户对交互、待办工具的限制，插件自有的调度工具沿用原有授权。
+    const optional = name === 'question' || name === 'todowrite';
+    permission[name] = optional ? optionalToolPermission(source, name) : 'allow';
+    tools[name] = permission[name] !== 'deny';
+  }
+  permission.task = task;
+  tools.task = true;
+  config.permission = permission;
+  config.tools = tools;
+}
+
 /**
  * 从真实注册定义派生队员名单。
  *

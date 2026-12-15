@@ -12,15 +12,19 @@
  * 其他代理一律不干预（返回 undefined）。
  *
  * 身份语义（fail-closed）：调用身份来自宿主 session 记录。若受控动作
- * （shell / edit / subagent / council_session）拿不到身份——缺 sessionID、
+ * （文件操作、搜索、执行、委派等）拿不到身份——缺 sessionID、
  * 宿主不支持 session 读取、读取抛错、会话无 agent——一律拒绝，绝不能把
  * 用户全局 allow 当作默认放行。非受控动作保持宿主判定不变，避免误伤
- * close_job / read 等正常能力。
+ * close_job / todowrite 等调度能力。
  */
-import { isCaptain } from '../orchestrator-task-scope';
+import { CAPTAIN_SUPPORT_TOOLS, CAPTAIN_WORK_TOOLS, isCaptain } from '../orchestrator-task-scope';
 
-/** 队长被禁止的 action（V2 词汇：bash→shell、write/patch→edit、task→subagent） */
-const CAPTAIN_BLOCKED_ACTIONS = new Set(['shell', 'edit']);
+/** 只向队长展示调度工具。按工具名过滤也覆盖了 MCP 和 Code Mode 的 execute 入口。 */
+const CAPTAIN_TOOLS = new Set<string>(['subagent', ...CAPTAIN_SUPPORT_TOOLS]);
+
+export function isCaptainTool(name: string): boolean {
+  return CAPTAIN_TOOLS.has(name);
+}
 
 /**
  * 受控动作：调用身份无法确认时必须拒绝。
@@ -32,7 +36,7 @@ export const CAPTAIN_CONTROLLED_ACTIONS: readonly string[] = [
   'shell',
   'edit',
   'subagent',
-  'council_session',
+  ...CAPTAIN_WORK_TOOLS,
 ];
 
 /** 是否为身份不可确认时需要 fail-closed 的动作 */
@@ -54,17 +58,14 @@ export interface CaptainGuardInput {
 /**
  * 计算队长强制效果：返回 'deny' 表示必须拒绝，undefined 表示不干预。
  *
- * - shell / edit / council_session：无条件 deny（覆盖用户全局 allow）；
+ * - 文件操作、搜索、命令等受控动作：无条件 deny（覆盖用户全局 allow）；
  * - subagent：只允许静态注册的队员；未知代理、build/general、队长自身与另一队长一律 deny；
  * - 其他 action：不干预（保留宿主原有判定，如 close_job）。
  */
 export function captainGuardEffect(input: CaptainGuardInput): 'deny' | undefined {
   if (typeof input.agent !== 'string' || !isCaptain(input.agent)) return undefined;
   if (typeof input.action !== 'string') return undefined;
-  if (CAPTAIN_BLOCKED_ACTIONS.has(input.action)) return 'deny';
-  // 队长永不调用 council_session（专属工具，仅 co-council 可用）
-  if (input.action === 'council_session') return 'deny';
-  if (input.action !== 'subagent') return undefined;
+  if (input.action !== 'subagent') return isControlledAction(input.action) ? 'deny' : undefined;
 
   const targets = (input.resources ?? []).filter((r): r is string => typeof r === 'string' && r !== '*');
   // 通配求值无法确认目标合法 → fail-closed
