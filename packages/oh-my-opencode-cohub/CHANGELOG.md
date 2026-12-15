@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.25.1] - 2026-12-15
+
+### 修复
+
+- `co-orchestrator` 和 `co-orchestrator-gpt` 不再直接使用 `read`、`grep`、`glob` 等工具。主代理保留委派、提问和任务管理能力，文件操作与检索交给队员。
+- OpenCode 2.3+ 在生成模型请求和执行工具前检查主代理的工具白名单，避免全局 `allow` 重新开放工作工具或 Code Mode 的 `execute` 入口。
+- 补齐 `co-explorer`、`co-librarian`、`co-oracle`、`co-designer` 的用途说明，避免宿主提示模型仅在用户点名时调用。两位主代理的提示词分别说明了 1.x 的 `task` 和 2.3+ 的 `subagent` 参数。
+- 修复 OpenCode 1.x 将内部工具包装开关当作插件工厂调用，导致会话启动报错的问题。
+
 ## [1.25.0] - 2026-12-07
 
 ### 修复
