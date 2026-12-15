@@ -3617,7 +3617,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           (exec as any)?.onDelegateResult?.({ skill: skill.name, contractViolated: true });
         } catch { /* 观测失败不影响结果回传 */ }
       }
-      // 委派已拿到结果 → 注入「立刻 todo_write 回写」提醒（fail-soft，宿主不支持就静默跳过）。
+      // 委派已拿到结果，提醒主代理更新当前可用的任务面板。
       // 上面 jobId 分支不加：那里任务只是排队/启动未完成，提醒语义不成立。
       maybeDeferTodoNudge(exec);
       // 显式请求后台却降级 → 把原因附在**前台结果之后**回传（不能提前 return：

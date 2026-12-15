@@ -226,8 +226,14 @@ const EXEC_TOOL_LINES: readonly unknown[] = [
 export function buildTeamPresetPlugins(persona: string, options: BuildTeamPresetPluginsOptions = {}): unknown[] {
   const leadOnly = options.leadOnly === true;
   const dispatchOnly = options.dispatchOnly === true;
+  // 团队通常只加载队长 brief，自定义队长也要知道如何选择面板。
+  const prefix = leadOnly
+    ? persona + "\n\n多步任务由你维护面板，队员只汇报。优先用 timeline_read 核对并复用当前目标的任务树，必要时用 timeline_tree 新建或切换。"
+      + "派发前和验收后用 timeline_tasks 更新，处理讨论后用 timeline_reply 回复，收尾用 timeline_pull 核对。"
+      + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。只使用当前可见工具。"
+    : persona;
   const plugins: unknown[] = [
-    { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix: persona } },
+    { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix } },
     {
       id: "delegation-subagents",
       name: "cordis:group",

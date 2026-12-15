@@ -17,6 +17,7 @@
 //   ⑦ 类型不 declare module：投影只读一次、单点 `any`，用局部 Todo 类型 + 守卫收口。
 //   ⑧ 卸载可撤销：注册必须包在 `ctx.effect(() => { const off = ...; return off })` 内。
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { taskPanelFor } from "./task-panel.ts";
 
 /**
  * 闸门正文（≤140 字）：一条可立即执行的动作指令 + 三个明确出口。
@@ -132,6 +133,8 @@ export function createTodoGateHandler(ctx: any) {
       // ① 子会话隔离：子代理的 turn 关闭与父会话的 todo 面板无关
       if ((session as any).header?.parentSession) return;
       if (typeof agent?.steer !== "function") return; // 宿主无 steer 能力 → 静默跳过
+      // Timeline 由宿主提醒收尾。切换后残留的 Todo 投影不能再触发旧工具。
+      if (taskPanelFor(agent) !== "todo") return;
       // ⑦ 单点读投影（其余一律走守卫收口，不给 todo 形状任何类型假设）
       const snap: any = ctx.sessionProjections.snapshot(session);
       const decision = shouldSteer(readTodos(snap), gateStates.get(session));

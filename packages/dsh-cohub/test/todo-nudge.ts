@@ -26,7 +26,8 @@ const MAX_PER_SESSION = 2;
 /** 假 exec：只提供 agent + deferContext，不连宿主；agent 每次新建以避免 WeakMap 跨用例污染 */
 function makeExec(opts: { throwOnDefer?: boolean; extra?: Record<string, any> } = {}) {
   const calls: any[] = [];
-  const agent = {};
+  const tools = new Set(["todo_write"]);
+  const agent = { ctx: { tools: { get: (name: string, scope: unknown) => scope === agent && tools.has(name) ? { name } : undefined } } };
   const exec: any = {
     agent,
     deferContext(msg: any) {
@@ -35,7 +36,7 @@ function makeExec(opts: { throwOnDefer?: boolean; extra?: Record<string, any> } 
     },
     ...(opts.extra ?? {}),
   };
-  return { exec, agent, calls };
+  return { exec, agent, calls, tools };
 }
 
 /** 从 createUserMessage 产出的消息里取纯文本（content 数组 → 拼接 text） */
@@ -117,7 +118,7 @@ function textOf(msg: any): string {
     assert.doesNotThrow(() => maybeDeferTodoNudge(null), "exec 为 null 也必须 fail-soft");
   });
   check("无 deferContext 不消耗配额（事后补上宿主能力仍可注入）", () => {
-    const agent = {};
+    const { agent } = makeExec();
     const calls: any[] = [];
     maybeDeferTodoNudge({ agent }); // 第一次：无能力，静默
     maybeDeferTodoNudge({ agent, deferContext: (m: any) => calls.push(m) }); // 同 agent 第二次：有能力
@@ -172,9 +173,43 @@ function textOf(msg: any): string {
     assert.doesNotThrow(() => maybeDeferTodoNudge(exec), "连续失败也必须 fail-soft");
   });
   check("agent 上无残留可观测副作用（key 仍是普通对象，无新增自有字段）", () => {
-    assert.deepEqual(Object.keys(exec.agent ?? {}), [], "计数只存 WeakMap，不应污染 agent 对象");
+    assert.deepEqual(Object.keys(exec.agent ?? {}), ["ctx"], "计数只存 WeakMap，不应污染 agent 对象");
   });
 }
+
+check("Timeline 优先，切换可见工具立即生效，不重复写两套面板", () => {
+  const { exec, calls, tools } = makeExec();
+  tools.add("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  assert.match(textOf(calls[0]), /timeline_tasks/);
+  assert.doesNotMatch(textOf(calls[0]), /todo_write|整表/);
+  tools.delete("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  assert.equal(textOf(calls[1]), NUDGE_TEXT);
+});
+check("没有面板或只有只读工具时静默，恢复写入工具后仍有两次提醒", () => {
+  const { exec, calls, tools } = makeExec();
+  tools.clear();
+  maybeDeferTodoNudge(exec);
+  tools.add("timeline_read");
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 0);
+  tools.add("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(m => textOf(m).includes("timeline_tasks")));
+});
+check("子代理、不可查询或查询失败的工具表均不催回写", () => {
+  const { exec, calls } = makeExec();
+  exec.agent.session = { header: { origin: "subagent" } };
+  maybeDeferTodoNudge(exec);
+  exec.agent = {};
+  maybeDeferTodoNudge(exec);
+  exec.agent.ctx = { tools: { get() { throw new Error("工具表未就绪"); } } };
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 0);
+});
 
 console.log("\n总计：" + (pass + fail) + " 条断言，PASS " + pass + "，FAIL " + fail);
 process.exit(fail ? 1 : 0);

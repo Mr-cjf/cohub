@@ -46,6 +46,8 @@ import {
   leadDenyReason,
 } from "../src/lead-guard.ts";
 
+const panelTools = ["todo_write", "timeline_tree", "timeline_tasks", "timeline_read", "timeline_pull", "timeline_reply"];
+
 let pass = 0;
 let fail = 0;
 function check(name: string, cond: boolean): void {
@@ -170,10 +172,11 @@ function makePluginCtx(presetId: string | undefined) {
     check("执行类工具不在白名单：" + name, !allow.has(name));
   }
   check("白名单与执行黑名单零交集", [...allow].every(name => !deny.has(name)));
+  check("Timeline 只按精确名称放行", !isSchedulerToolName("timeline_delete") && !isSchedulerToolName("timeline_tasks_extra"));
   check("白名单无通配 / 无前缀许可（不含 * / mcp__ / cohub_）",
     [...allow].every(name => !name.includes("*") && !name.startsWith("mcp__") && !name.startsWith("cohub_")));
   for (const name of [
-    "delegate", "delegate_batch", "todo_write", "skill", "ask_user_question",
+    "delegate", "delegate_batch", ...panelTools, "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
     "workflow", "ralph", "present",
@@ -774,7 +777,8 @@ function makePluginCtx(presetId: string | undefined) {
   ctx.plugin(ToolRuntime);
   await tick();
   await tick();
-  const globalNames = ["read", "bash", "mcp__demo__search", "subagent", "todo_write", "delegate", "delegate_batch",
+  const scheduled = [...panelTools, "delegate", "delegate_batch"];
+  const globalNames = ["read", "bash", "mcp__demo__search", "subagent", "timeline_delete", ...scheduled,
     // 宿主全局注册的会话检索工具：同样必须被真实 restrict layer 裁出主代理视图
     "session_search", "session_trace"];
   for (const name of globalNames) (ctx as any).tools.register(mkTool(name));
@@ -822,14 +826,14 @@ function makePluginCtx(presetId: string | undefined) {
 
   const namesOf = (tools: any, agent: any): string[] => tools.schemas(agent).map((schema: any) => schema.name);
   const leadNames: string[] = namesOf(leadTools, lead);
-  check("真实视图：主代理只有 todo_write / delegate / delegate_batch",
-    leadNames.length === 3 && ["todo_write", "delegate", "delegate_batch"].every((name) => leadNames.includes(name)));
+  check("真实视图：主代理只有面板工具和两种委派工具",
+    leadNames.length === scheduled.length && scheduled.every((name) => leadNames.includes(name)));
   check("真实视图：全局 read 不在主代理视图", !leadNames.includes("read"));
   check("真实视图：任意 MCP（mcp__demo__search）不在主代理视图", !leadNames.includes("mcp__demo__search"));
   check("真实视图：原生 subagent 不在主代理视图", !leadNames.includes("subagent"));
   check("真实视图：run_code 不在主代理视图", !leadNames.includes("run_code"));
   check("白名单收窄有且仅有一条告警（宿主未注册的名字被解析剔除，不静默放行）",
-    warnings.length === 1 && (warnings[0] ?? "").includes("收窄为 3 项"));
+    warnings.length === 1 && (warnings[0] ?? "").includes(`收窄为 ${scheduled.length} 项`));
 
   // own 层工具：restrict 裁不到 own 层 schema（宿主已知限制），只能靠 dispatch 守卫拦；这里走真实 pipeline
   leadTools.register(mkTool("own_exec"));
@@ -847,11 +851,11 @@ function makePluginCtx(presetId: string | undefined) {
     }));
   };
 
-  const allowed = await run(lead, [call("a", "todo_write"), call("b", "delegate"), call("c", "delegate_batch")]);
-  check("真实 pipeline 允许白名单三件（todo_write / delegate / delegate_batch）",
-    allowed.length === 3 && allowed.every((item) => !item.err));
+  const allowed = await run(lead, scheduled.map(name => call(`allowed-${name}`, name)));
+  check("真实 pipeline 允许六种任务面板工具和两种委派工具",
+    allowed.length === scheduled.length && allowed.every((item) => !item.err));
   check("白名单调用真实执行到工作体（计数各 1）",
-    hits["todo_write"] === 1 && hits["delegate"] === 1 && hits["delegate_batch"] === 1);
+    scheduled.every(name => hits[name] === 1));
 
   const denied = await run(lead, [
     call("d", "read"), call("e", "mcp__demo__search"), call("f", "subagent"),

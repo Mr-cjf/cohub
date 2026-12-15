@@ -2466,7 +2466,7 @@ export function createDelegateBatchTool(
       }
       const output = budgeted + failedBlock;
 
-      // 批量结果已成型 → 注入「立刻 todo_write 回写」提醒（fail-soft，宿主不支持就静默跳过）
+      // 批量结果已成型，提醒主代理更新当前可用的任务面板。
       maybeDeferTodoNudge(exec);
 
       // task 时间线：与 degradeNotes 同策略——**在 applyResultBudget 之后**拼接

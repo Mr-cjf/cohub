@@ -116,7 +116,7 @@ const DENIED_SESSION_TOOL_SET: ReadonlySet<string> = new Set(LEAD_DENIED_SESSION
  *     subagent / subagent_fork / workflow / ralph（宿主原生编排）；
  *   · 子代理控制：list_agents / send_message / wait_agent / interrupt_agent /
  *     list_subagent_models；
- *   · 任务与目标：todo_write（用户已确认属于调度面）、create_goal / get_goal / update_goal、
+ *   · 任务与目标：Timeline 五个任务工具、todo_write、create_goal / get_goal / update_goal、
  *     present（交付物呈现）；
  *   · 后台作业：job_list / job_output / job_kill；
  *   · 用户交互与技能：ask_user_question、skill；
@@ -163,6 +163,12 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "interrupt_agent",
   "list_subagent_models",
   // 任务 / 目标 / 交付物
+  // Timeline 由宿主提供，是否同时展示旧版 Todo 仍由宿主的 allowTodo 决定。
+  "timeline_tree",
+  "timeline_tasks",
+  "timeline_read",
+  "timeline_pull",
+  "timeline_reply",
   "todo_write",
   "create_goal",
   "get_goal",

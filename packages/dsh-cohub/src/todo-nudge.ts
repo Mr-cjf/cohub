@@ -1,4 +1,4 @@
-// src/todo-nudge.ts —— 委派成功返回后注入「立刻 todo_write 回写」提醒
+// src/todo-nudge.ts —— 委派成功返回后，按当前会话可见的工具提醒主代理更新任务面板
 //
 // 问题：delegate / delegate_batch 做完后，编排者常忘了把 todo 面板里对应项从
 // in_progress 改回 completed，于是「任务做完了但面板还停在 in_progress」。
@@ -8,6 +8,7 @@
 // 约束：fail-soft。宿主没有 deferContext（旧版 / 测试桩）或构造被拒 → 静默跳过，
 // 绝不打断委派本身。节流：同会话最多 2 次，避免反复刷屏反而变成噪音。
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { taskPanelFor } from "./task-panel.ts";
 
 // MessageSourceMap 是官方「可合并扩展」的 kind 表（dsh-llm message.d.ts:95-108：
 // 每个生产者在自己模块里声明 kind，消费方对未知 kind 直接放行）。这里声明本插件
@@ -20,6 +21,7 @@ declare module "@deepseek-ai/dsh-llm" {
 
 /** 提醒正文（≤60 字）：一条可立即执行的动作指令，不解释来由 */
 export const NUDGE_TEXT = "委派结果已返回：立刻 todo_write 回写对应项状态（整表覆盖，保留未动项），再继续下一步。";
+const TIMELINE_NUDGE_TEXT = "委派结果已返回。验收后用 timeline_tasks 更新原任务的状态和依据，保留其他任务。";
 
 /** 同会话注入上限：硬编码 2 次（不做配置开关——提醒过两次仍不回写，再多也只是噪音） */
 const MAX_PER_SESSION = 2;
@@ -34,14 +36,16 @@ const nudged = new WeakMap<object, number>();
 export function maybeDeferTodoNudge(exec: any): void {
   try {
     if (typeof exec?.deferContext !== "function") return; // 宿主不支持 → 静默跳过
-    const key = exec.agent ?? exec; // 会话级归属优先按 agent 实例，退化到 exec 自身
+    const key = exec.agent;
     if (key === null || typeof key !== "object") return;
     const used = nudged.get(key) ?? 0;
     if (used >= MAX_PER_SESSION) return;
+    const panel = taskPanelFor(key);
+    if (!panel) return;
     nudged.set(key, used + 1);
     exec.deferContext(
       createUserMessage({
-        content: [{ type: "text", text: NUDGE_TEXT }],
+        content: [{ type: "text", text: panel === "timeline" ? TIMELINE_NUDGE_TEXT : NUDGE_TEXT }],
         source: { kind: "cohub-todo-nudge" },
       }),
     );

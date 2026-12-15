@@ -114,6 +114,11 @@ check("persona 列出成员名称 + 职责（共 3 人）",
   sample.plugins[0].config.prefix.includes("团队成员（共 3 人）：")
   && sample.plugins[0].config.prefix.includes("- co-fixer：代码修改 / 构建 / 测试执行（读写+Bash）"));
 check("persona 取队长 brief（co-orchestrator 纯调度者）", sample.plugins[0].config.prefix.includes("纯调度"));
+for (const team of [defs1[0], defs1[1], sample]) {
+  const prefix = team.plugins.find((line: any) => line.id === "persona").config.prefix;
+  check(`${team.id} 纯调度队长了解 Timeline 和旧版 Todo`,
+    ["timeline_tree", "timeline_tasks", "timeline_read", "timeline_pull", "timeline_reply", "todo_write"].every(name => prefix.includes(name)));
+}
 check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 技能行",
   ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-skill"].every((id) => allPluginIds.includes(id)));
 // T3 包B：纯调度队长（lead=co-orchestrator）不注册宿主原生创建入口——宿主侧未启用
