@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.34**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.35**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -10,6 +10,8 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 `job_output` 的工具详情默认按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」。勾选「显示原文」可查看完整返回文本和状态。空结果、错误和其它后台任务也保留可读展示。
 
 后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮。完成通知和空闲唤醒由宿主及其配置决定；通知已带完整正文时直接使用，缺少正文才非阻塞读取一次 `job_output`。避免反复查询状态；用户要求进度、通知缺失恢复或明确阻塞依赖时仍可手动读取。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
+
+每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
 
 ## 会话内上下文整理确认
 
@@ -112,7 +114,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包 peer 要求的 `^0.2.2-rc.1` 已涵盖该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业与只读检索照常可用。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包 peer 要求的 `^0.2.2-rc.1` 已涵盖该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
