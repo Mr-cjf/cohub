@@ -45,6 +45,7 @@ interface VariantShape {
   id?: string;
   headers?: unknown;
   body?: unknown;
+  settings?: unknown;
 }
 
 function variantsOf(fake: FakeCatalog, key: string): VariantShape[] {
@@ -53,6 +54,59 @@ function variantsOf(fake: FakeCatalog, key: string): VariantShape[] {
 }
 
 describe('backfillVariants', () => {
+  test('原生编辑器从 provider 获取包，保留已有六档，两个代理共享一个 max', () => {
+    const defaults = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].map(id => ({
+      id, settings: { reasoningEffort: id, reasoningSummary: 'auto' },
+    }));
+    const key = 'fixture/gpt-6.3-astra';
+    const fake = createFakeCatalog({ [key]: { variants: defaults } });
+    const editor = {
+      ...fake.catalog.model,
+      provider: { get: (id: string) => id === 'fixture'
+        ? { provider: { package: '@opencode/ai/providers/openai' } } : undefined },
+    };
+    const declaration = { providerID: 'fixture', modelID: 'gpt-6.3-astra', variant: 'max' };
+    backfillVariants(editor, [declaration, declaration, { ...declaration, variant: 'high' }]);
+    expect(fake.updateCount()).toBe(1);
+    expect(variantsOf(fake, key)).toEqual([
+      ...defaults, { id: 'max', headers: {}, body: {}, settings: { reasoningEffort: 'max' } },
+    ]);
+  });
+
+  test('原生编辑器优先使用模型包，区分 OpenAI 兼容接口与 Anthropic', () => {
+    const fake = createFakeCatalog({
+      'p/chat': { package: '@opencode/ai/providers/openai-compatible' },
+      'p/claude': { package: '@opencode/ai/providers/anthropic' },
+    });
+    const editor = { ...fake.catalog.model, provider: { get: () => ({ provider: { package: '@ai-sdk/openai' } }) } };
+    backfillVariants(editor, ['chat', 'claude'].map(modelID => ({ providerID: 'p', modelID, variant: 'max' })));
+    expect(variantsOf(fake, 'p/chat')[0].settings).toEqual({ reasoningEffort: 'max' });
+    expect(variantsOf(fake, 'p/claude')[0].settings).toEqual({ effort: 'max' });
+  });
+
+  test('原生编辑器不创建缺失模型，不修改用户的同名档位', () => {
+    const custom = { id: 'max', settings: { reasoningEffort: 'high' }, headers: { tag: 'custom' } };
+    const fake = createFakeCatalog({ 'p/configured': { variants: [custom] } });
+    backfillVariants(fake.catalog.model!, ['absent', 'configured'].map(modelID => ({ providerID: 'p', modelID, variant: 'max' })));
+    expect(fake.updateCount()).toBe(0);
+    expect(variantsOf(fake, 'p/configured')).toEqual([custom]);
+  });
+
+  test('单个模型异常时记录诊断并继续处理其他模型', () => {
+    const fake = createFakeCatalog({ 'p/good': { package: '@opencode/ai/providers/openai' } });
+    const editor = {
+      ...fake.catalog.model,
+      get(providerID: string, modelID: string) {
+        if (modelID === 'broken') throw new Error('读取失败');
+        return fake.store.get(`${providerID}/${modelID}`);
+      },
+    };
+    const messages: string[] = [];
+    backfillVariants(editor, ['broken', 'good'].map(modelID => ({ providerID: 'p', modelID, variant: 'max' })), m => messages.push(m));
+    expect(messages[0].includes('p/broken#max')).toBe(true);
+    expect(variantsOf(fake, 'p/good')[0].settings).toEqual({ reasoningEffort: 'max' });
+  });
+
   test('模型存在且无 variants → 补入一条，body 按 api.package 生成', () => {
     const fake = createFakeCatalog({
       'newapi/gpt-5.4': { api: { package: '@ai-sdk/openai-compatible' } },

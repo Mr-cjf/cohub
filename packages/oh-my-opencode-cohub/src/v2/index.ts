@@ -26,7 +26,7 @@ import {
   setZod,
   type V1AgentLike,
 } from './adapt';
-import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
+import { backfillVariants, type DeclaredVariant, type VariantBackfillCatalog } from './variant-backfill';
 import { watchConfigFiles } from './hot-reload';
 import { setEffectiveRefreshPermission } from '../graphify/roles';
 import { applyCaptainGuardHook, isCaptainTool } from './captain-guard';
@@ -49,37 +49,17 @@ export interface V2PluginDefinition {
   setup: (ctx: V2Context) => Promise<() => void> | (() => void);
 }
 
-/**
- * 只读的模型目录视图（仅取我们需要的部分）。
- *
- * 分工：`get` 用于确认模型已存在，`update` 只作用于已存在模型——
- * 宿主 `update` 是 upsert，对未知模型调用会创建空模型污染目录。
- */
-interface CatalogView {
-  model?: {
-    update?(
-      providerID: string,
-      modelID: string,
-      fn: (draft: CatalogModelInfo) => void,
-    ): void;
-    get?(providerID: string, modelID: string): CatalogModelInfo | undefined;
-  };
+interface ModelDomain {
+  transform?: (fn: (editor: VariantBackfillCatalog) => void) => unknown;
+  reload?: () => unknown;
 }
 
 /** 只声明我们真正用到的 v2 上下文能力，避免把宿主类型变成硬依赖 */
 interface V2Context {
   location?: { directory?: string };
   options?: Record<string, unknown>;
-  catalog?: {
-    transform(fn: (catalog: CatalogView) => unknown): Promise<unknown> | unknown;
-  };
-  /**
-   * 真实宿主的模型目录域（OpenCode 2.3.2 实测有 `model`、**没有** `catalog`）。
-   * 形状按官方文档 `ctx.model.transform(fn)` 声明；`reload()` 用于目录变更后重放。
-   */
-  model?: {
-    transform?: (fn: (catalog: CatalogView) => unknown) => Promise<unknown> | unknown;
-    reload?: () => Promise<unknown> | unknown;
+  catalog?: ModelDomain;
+  model?: ModelDomain & {
     list?: () => unknown;
     default?: (input?: unknown) => Promise<unknown> | unknown;
   };
@@ -101,7 +81,11 @@ interface V2Context {
     hook: (name: 'create.before', fn: (input: unknown) => unknown) => Promise<unknown>;
   };
   event?: {
-    subscribe: (options?: { types?: readonly string[] }) => AsyncIterable<{ type?: string; data?: Record<string, unknown> }>;
+    subscribe: (options?: { types?: readonly string[] }) => AsyncIterable<{
+      type?: string;
+      location?: { directory?: string };
+      data?: Record<string, unknown>;
+    }>;
   };
   permission?: {
     hook: (name: 'evaluate', fn: (input: unknown) => unknown) => Promise<unknown>;
@@ -293,22 +277,9 @@ export function createV2Plugin(): V2PluginDefinition {
       let activeOverrides: Record<string, AgentOverride> = {};
 
       // ---------- 补齐 agent 声明的 variant ----------
-      // v2 宿主遇到 model.variants 里不存在的 variant 会抛 VariantUnavailableError
-      // （v1 只是静默降级），导致子代理加载失败。
-      // 这里把 agent 配置声明的 variant 直接补进 model 目录，让宿主能找到它。
-      // 幂等：每次目录物化都会重放，已存在则跳过。
-      //
-      // ⚠️ 真实宿主（2.3.2 实测）**没有** `ctx.catalog` 域，模型目录挂在 `ctx.model`
-      // 上。两处都接：有 catalog 用 catalog，否则退回 model。
-      const catalogDomain =
-        ctx.catalog ??
-        (ctx.model as { transform?: (fn: (catalog: CatalogView) => unknown) => Promise<unknown> } | undefined);
-      const collectDeclaredVariants = (): Array<{
-        providerID: string;
-        modelID: string;
-        variant: string;
-      }> => {
-        const declared: Array<{ providerID: string; modelID: string; variant: string }> = [];
+      const domain = ctx.model?.transform ? ctx.model : ctx.catalog;
+      const collectDeclaredVariants = (): DeclaredVariant[] => {
+        const declared: DeclaredVariant[] = [];
         for (const def of agentDefs) {
           const cfg = resolveConfig(def);
           const ref = toV2Model(cfg.model);
@@ -320,19 +291,22 @@ export function createV2Plugin(): V2PluginDefinition {
         return declared;
       };
 
-      if (catalogDomain && typeof catalogDomain.transform === 'function') {
-        if (collectDeclaredVariants().length > 0) {
-          try {
-            await catalogDomain.transform((catalog: CatalogView) => {
-              // 在重放时重新收集：热重载改了 model/variant 后，补齐也要跟上
-              backfillVariants(catalog, collectDeclaredVariants(), diag);
-            });
-          } catch {
-            // catalog 不可用：不阻断代理注册。此时 variant 保持原样下发，
-            // 若宿主报 VariantUnavailableError，需在 opencode.json 手动声明。
-          }
+      // 2.3+ 的配置插件在 setup 批次末尾生成默认档位。先写入 max 会让它
+      // 跳过六个默认档位，或被显式 reasoning 配置重置。首轮目录就绪后再追加。
+      let disposed = false;
+      let registered = false;
+      let modelsReady = !(ctx.model?.transform && ctx.event && hooks.event);
+      const registerVariants = async () => {
+        if (!modelsReady || disposed || registered || !domain?.transform || !collectDeclaredVariants().length) return;
+        registered = true; // 注册本身也会触发 model.updated，必须先标记。
+        try {
+          await domain.transform((editor) => backfillVariants(editor, collectDeclaredVariants(), diag));
+        } catch (error) {
+          registered = false;
+          diag(`variant 注册失败: ${String(error)}`);
         }
-      }
+      };
+      if (modelsReady) await registerVariants();
 
       if (agentDefs.length > 0 && ctx.agent) {
         await ctx.agent.transform((editor) => {
@@ -366,10 +340,11 @@ export function createV2Plugin(): V2PluginDefinition {
       // cohub 自有的 `oh-my-opencode-cohub.json` 不在任何监听目标内；插件本身又只在
       // setup 期读一次配置。于是"改完模型要 `opencode reload` 甚至重启"。
       //
-      // 这里补上：监听文件 → 重读 → 写回 `agentDefs` → `ctx.agent.reload()`。
+      // 修改档位时先重放模型，再让代理引用新目录。首次新增档位也要注册。
       // 官方明确支持在 setup 之外调用（reload 只重放 transform、不重跑 setup），
       // 所以配置必须落在**可变引用**里，不能是闭包快照。
       let watcher: { close(): void; watchedDirectories(): string[] } | undefined;
+      let reloadQueue = Promise.resolve();
       if (typeof hooks.reloadConfig === 'function') {
         const configFiles = [
           USER_CONFIG_PATH,
@@ -382,7 +357,7 @@ export function createV2Plugin(): V2PluginDefinition {
             files: configFiles,
             onDiag: diag,
             onChange: (file) => {
-              // 去抖与内容比较已在热重载模块内完成，这里只做"重读 + 重放"
+              const before = JSON.stringify(collectDeclaredVariants());
               try {
                 activeOverrides = hooks.reloadConfig?.(projectDirectory) ?? {};
                 diag(`配置已重读: ${file} overrides=${Object.keys(activeOverrides).length}`);
@@ -393,9 +368,16 @@ export function createV2Plugin(): V2PluginDefinition {
                 );
                 return;
               }
-              // reload 是异步的；不 await 以免阻塞 watcher 回调（宿主自己会串行化重放）
-              void Promise.resolve(ctx.agent?.reload?.()).catch((error: unknown) => {
-                diag(`agent.reload 失败: ${error instanceof Error ? error.message : String(error)}`);
+              const variantsChanged = before !== JSON.stringify(collectDeclaredVariants());
+              reloadQueue = reloadQueue.then(async () => {
+                if (disposed) return;
+                if (variantsChanged) {
+                  if (!registered) await registerVariants();
+                  else await domain?.reload?.();
+                }
+                if (!disposed) await ctx.agent?.reload?.();
+              }).catch((error: unknown) => {
+                diag(`配置重放失败: ${String(error)}`);
               });
             },
           });
@@ -599,6 +581,14 @@ export function createV2Plugin(): V2PluginDefinition {
         void (async () => {
           try {
             for await (const ev of stream) {
+              if (disposed) break;
+              if (ev.type === 'model.updated' && !registered) {
+                // 常驻服务广播所有项目的事件。只有本项目的更新能证明目录已就绪。
+                const directory = ev.location?.directory;
+                if (projectDirectory && (!directory || path.relative(projectDirectory, directory) !== '')) continue;
+                modelsReady = true;
+                await registerVariants();
+              }
               const mapped = mapEventType(ev.type ?? '');
               if (!mapped) continue;
               const v1Event = toV1Event({
@@ -640,6 +630,7 @@ export function createV2Plugin(): V2PluginDefinition {
 
       // ---------- 6. 卸载 ----------
       return () => {
+        disposed = true;
         // 先停监听再释放业务资源：否则卸载过程中还能触发一次 reload
         try {
           watcher?.close();

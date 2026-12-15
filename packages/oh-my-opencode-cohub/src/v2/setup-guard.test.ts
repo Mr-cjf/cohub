@@ -67,6 +67,45 @@ async function boot(opts) {
   return { captured, cleanup };
 }
 
+await checkAsync('仅在当前项目模型就绪后注册一次档位补齐', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { ctx } = makeCtx({ get: async () => undefined });
+  const directory = path.join(expectedHome, 'current');
+  const configDir = path.join(directory, '.opencode');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'oh-my-opencode-cohub.json'), JSON.stringify({
+    agents: { 'co-planner': { model: 'fixture/astra', variant: 'max' } },
+  }));
+  ctx.location = { directory };
+  const model = { package: '@opencode/ai/providers/openai', variants: [] };
+  const registrations = [];
+  let stage = 'setup';
+  ctx.model = { transform(fn) {
+    registrations.push(stage);
+    fn({ get: () => model, update: (_p, _id, update) => update(model) });
+  } };
+  ctx.event = { async *subscribe() {
+    stage = 'other';
+    yield { type: 'model.updated', location: { directory: path.join(expectedHome, 'other') } };
+    stage = 'unscoped';
+    yield { type: 'model.updated' };
+    stage = 'current';
+    model.variants = [{ id: 'high' }];
+    yield { type: 'model.updated', location: { directory } };
+    stage = 'repeat';
+    yield { type: 'model.updated', location: { directory } };
+  } };
+  const cleanup = await createV2Plugin().setup(ctx);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(registrations, ['current']);
+    assert.deepEqual(model.variants.map(v => v.id), ['high', 'max']);
+  } finally {
+    cleanup();
+  }
+});
+
 // ---------- 1) 缺能力时明确失败，不静默降级 ----------
 await checkAsync('缺 permission.hook → setup 抛错且信息含缺失能力', async () => {
   let err;
@@ -276,6 +315,7 @@ describe('v2 setup 真实注册链路：队长守卫与工具身份边界', () =
 
   test('关键分支确实被执行（防 runner 早退）', () => {
     for (const key of [
+      '仅在当前项目模型就绪后注册一次档位补齐',
       'permission.evaluate hook 已注册',
       '缺 permission.hook → setup 抛错且信息含缺失能力',
       '队长 shell 在宿主 allow 下：返回值带回同一对象且 effect=deny',
