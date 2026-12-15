@@ -431,8 +431,8 @@ function installDispatchGuard(tools: any, record: LeadGuardRecord, logger?: any)
  * 对**一个主代理 agent** 施加工具面硬边界（restrict 白名单 + dispatch 守卫）。
  *
  * 自愈重试（与 delegate.ts 的 applyChildToolFilterDirectly 同一套）：restrict() 对未知名字
- * 抛 `names unknown global tool "x"; known global tools: a, b`（精简部署里可能没挂某些
- * 白名单插件）——这里从错误文本解析本 scope 的可裁清单 → 求交集 → 重试一次。
+ * 报告未知工具（精简部署里可能没挂某些白名单插件）。从错误文本解析本 scope 的
+ * 可裁清单（0.2 的 global tools 或 0.3 的 inherited tools），取交集后重试一次。
  *
  * ⚠️ 交集为空时**必须仍下发 `{ allow: [] }`**，不能像黑名单那样「视作已达成直接返回」：
  * allow 是白名单，空交集意味着「白名单工具一个都没有」，此时若不下发 restrict，继承层里的

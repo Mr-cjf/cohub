@@ -906,9 +906,8 @@ export function apply(ctx: any, config: any) {
   }, () => currentSettings()));
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
-  //    · 定义**始终注册**，能力由 when 决定：默认关闭/无权限只是「本步不可见」，
-  //      不会变成「工具名不存在」——否则任何静态 deny 列表引用该名字都会让 tools.restrict 抛错，
-  //      把整条委派打炸。
+  //    · 0.3 通过 tools.include 按当前 scope 提供工具。旧版使用 register 的 when，
+  //      保留静态工具名，供旧版 tools.restrict 校验 deny 列表。
   //    · 传入 getter：GraphifyConfig 是 volatile，设置页改 enabled 后下一次工具判定即生效。
   //    · manager 懒创建、随插件 dispose 释放（kill 在途进程、清缓存）；关闭时永不创建。
   //    · 不接收模型自报路径：workspace 由 workingDirectory 服务 / 会话 header 的可信 cwd 决定。

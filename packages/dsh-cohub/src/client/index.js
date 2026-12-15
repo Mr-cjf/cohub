@@ -274,11 +274,11 @@ window.__ModuleLoader__.load({
      *        scope.mutate(ops, expectedRevision) → Promise<boolean>
      *        scope.subscribe(fn) → () => void
      *      数组字段整体替换，所以一次 mutate 提交完整 skills 数组。
-     *   3. 模型目录走 ctx.remote.session.modelCatalog()（{ ok, value }），
+     *   3. 模型目录走 remote.models.catalog()，旧版走 remote.session.modelCatalog()（{ ok, value }），
      *      value.groups = [{ id, name, models: [{ id, name, reasoning? }] }]；必须判 .ok。
      *      reasoning = { efforts: [{ id, name }], defaultEffort? }（dsh-llm LlmModelReasoningInfo），
      *      不支持的模型整个 reasoning 字段缺失（不是空数组）→ 推理强度下拉禁用。
-     *      目录变化订阅 ctx.remote.$on("llm/adapters-updated", fn)。
+     *      目录变化订阅 llm/adapters-updated 和 llm/models-updated。
      *   4. slot 的 inject 返回 { hooks: { <name>: <observable> }, ...props }，
      *      渲染器把 observable 绑成 props.use<Name>(selector)；
      *      observable 只需 { getSnapshot(), subscribe(fn) }（uSES 语义，
@@ -4935,10 +4935,16 @@ function createOfficeController(options) {
         var remote = ctx && ctx.remote;
         var request;
         try {
-          if (!remote || !remote.session || typeof remote.session.modelCatalog !== "function") {
-            throw new Error("remote.session.modelCatalog is unavailable");
+          // 0.2.2-rc.1 没有 remote.models，列入 inject 会阻止整个插件启动。
+          // Cordis 的 ctx.get 允许按需读取未声明为必需依赖的服务。
+          var modelsRemote = ctx && typeof ctx.get === "function" ? ctx.get("remote.models") : remote && remote.models;
+          if (modelsRemote && typeof modelsRemote.catalog === "function") {
+            request = modelsRemote.catalog();
+          } else if (remote && remote.session && typeof remote.session.modelCatalog === "function") {
+            request = remote.session.modelCatalog();
+          } else {
+            throw new Error("remote.models.catalog and remote.session.modelCatalog are unavailable");
           }
-          request = remote.session.modelCatalog();
         } catch (error) {
           catalogStatus = "error";
           catalogError = messageOf(error);
@@ -5003,14 +5009,14 @@ function createOfficeController(options) {
         }
         var remote = ctx && ctx.remote;
         if (remote && typeof remote.$on === "function") {
-          try {
-            var offCatalog = remote.$on("llm/adapters-updated", function () {
-              loadCatalog();
-            });
-            if (typeof offCatalog === "function") disposers.push(offCatalog);
-          } catch (error) {
-            /* 事件订阅失败只影响目录自动刷新，不阻断页面 */
-          }
+          ["llm/adapters-updated", "llm/models-updated"].forEach(function (event) {
+            try {
+              var offCatalog = remote.$on(event, loadCatalog);
+              if (typeof offCatalog === "function") disposers.push(offCatalog);
+            } catch (error) {
+              /* 旧版可能未转发全部事件，不影响其余订阅和首次加载。 */
+            }
+          });
         }
         publish();
         loadCatalog();

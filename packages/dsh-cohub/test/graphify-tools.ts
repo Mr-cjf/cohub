@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import {
   GraphifyManager,
   type GraphifyRunner,
@@ -80,7 +81,7 @@ function makeAgent(options: {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     },
   };
-  const agent: any = { session, ctx: { id: "agent-ctx" }, options: {} };
+  const agent: any = { session, ctx: { id: "agent-ctx", preset: options.preset }, options: {} };
   Object.defineProperty(agent, "__preset", { value: options.preset ?? "", enumerable: false });
   return agent;
 }
@@ -218,24 +219,92 @@ await test("默认关闭：两个工具定义仍在册，但 when 恒 false；�
   installed.disposeAll();
 });
 
+const accessCases: Array<[string, boolean, boolean]> = [
+  [RO, true, false],
+  [RO_NET, true, false],
+  [RW, true, true],
+  [RW_SHELL, true, true],
+  [CORDIS, true, true],
+  ["cohub-team-dev", false, false],
+  ["standard", false, false],
+  ["", false, false],
+];
+
 await test("权限矩阵：ro/ro-net 只 query，rw/rw-shell/cordis 可刷新，lead/未知不暴露", async () => {
-  const cases: Array<[string, boolean, boolean]> = [
-    [RO, true, false],
-    [RO_NET, true, false],
-    [RW, true, true],
-    [RW_SHELL, true, true],
-    [CORDIS, true, true],
-    ["cohub-team-dev", false, false],
-    ["standard", false, false],
-    ["", false, false],
-  ];
-  for (const [preset, expectQuery, expectRefresh] of cases) {
+  for (const [preset, expectQuery, expectRefresh] of accessCases) {
     const rig = makeRig({ [graphPathOf("/repo")]: { mtimeMs: 5_000, size: 100 } });
     const installed = install({ rig, preset });
     assert.equal(await installed.when(GRAPH_QUERY_TOOL), expectQuery, "query when（preset=" + preset + "）");
     assert.equal(await installed.when(GRAPH_REFRESH_TOOL), expectRefresh, "refresh when（preset=" + preset + "）");
     installed.disposeAll();
   }
+});
+
+await test("DSH 0.3 include 保留目录，get 与 getAll 按代理和实时配置筛选图工具", async () => {
+  type Source = {
+    get(name: string, scope?: unknown): ToolDefinition | undefined;
+    getAll(scope?: unknown): readonly ToolDefinition[];
+  };
+  const sources: Source[] = [];
+  const { ctx, registry, disposeAll } = makeCtx({
+    agentPresets: { composedPreset: (agentCtx: any) => agentCtx.preset },
+  });
+  const tools = {
+    ...ctx.tools,
+    include(source: Source) {
+      sources.push(source);
+      return ctx.effect(() => () => sources.splice(sources.indexOf(source), 1));
+    },
+    getAll() { assert.fail("不能递归读取宿主根工具集"); },
+  };
+  let enabled = false;
+  let reads = 0;
+  let failConfig = false;
+  const rig = makeRig();
+  installGraphifyTools({ ...ctx, tools }, () => {
+    reads++;
+    if (failConfig) throw new Error("配置暂不可用");
+    return { enabled };
+  }, { manager: rig.manager, resolveCwd: () => "/repo", resolveProjectRoot: async cwd => cwd });
+
+  assert.equal(registry.size, 0, "新版不能再 register 带 when 的定义");
+  assert.equal(sources.length, 1);
+  const [source] = sources;
+  const [query, refresh] = source.getAll();
+  assert.deepEqual(source.getAll().map(tool => tool.name), [GRAPH_QUERY_TOOL, GRAPH_REFRESH_TOOL]);
+  assert.equal(source.get(GRAPH_QUERY_TOOL), query);
+  assert.equal(source.get(GRAPH_REFRESH_TOOL), refresh);
+  const writer = makeAgent({ preset: RW });
+  assert.equal(source.get("read", writer), undefined);
+  assert.equal(reads, 0, "目录或其他工具查询不能触发图工具配置读取");
+
+  const check = (scope: unknown, expected: ToolDefinition[]) => {
+    const before = reads;
+    assert.deepEqual(source.getAll(scope), expected);
+    assert.equal(reads, before + 1, "枚举只读一次配置");
+    for (const tool of [query, refresh]) {
+      assert.equal(source.get(tool.name, scope), expected.includes(tool) ? tool : undefined);
+    }
+  };
+  check(writer, []);
+  enabled = true;
+  for (const [preset, canQuery, canRefresh] of accessCases) {
+    check(makeAgent({ preset }), canRefresh ? [query, refresh] : canQuery ? [query] : []);
+  }
+  check(makeAgent({ preset: CORDIS, origin: "root", depth: 0 }), []);
+  check({}, []);
+  await assert.rejects(() => refresh.execute({ mode: "auto" }, { agent: makeAgent({ preset: RO }) } as any), /拒绝 refresh/);
+  await assert.rejects(() => query.execute({ query: "foo" }, {} as any), /拒绝 query/);
+  failConfig = true;
+  check(writer, []);
+  failConfig = false;
+  check(writer, [query, refresh]);
+  enabled = false;
+  check(writer, []);
+  await assert.rejects(() => query.execute({ query: "foo" }, { agent: writer } as any), /未启用/);
+  assert.equal(rig.calls.length, 0);
+  disposeAll();
+  assert.equal(sources.length, 0);
 });
 
 await test("主代理（非子代理会话）一律不暴露图工具，即使 preset 是 cohub-cordis", async () => {

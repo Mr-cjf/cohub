@@ -269,23 +269,23 @@ function makePluginCtx(presetId: string | undefined) {
       ["delegate", "delegate_batch", "todo_write", "skill"].every(n => (calls[0]?.allow ?? []).includes(n)));
     check("施加成功后挂上 dispatch 守卫", guards.length === 1);
   }
-  {
-    // 首轮被拒（本 scope 只有部分名字）→ 求交集重试
+  for (const scope of ["global", "inherited"]) {
+    // 两代 DSH 首轮被拒（本 scope 只有部分名字）→ 求交集重试
     let round = 0;
     const seen: any[] = [];
     const { agent } = makeAgent((filter: any) => {
       round++;
       seen.push(filter);
       if (round === 1) {
-        throw new Error('tools.restrict() names unknown global tool "delegate_batch", "ralph"; known global tools: delegate, todo_write, skill, read');
+        throw new Error(`tools.restrict() names unknown ${scope} tools "delegate_batch", "ralph"; known ${scope} tools: delegate, todo_write, skill, read`);
       }
     });
     applyLeadToolRestriction(agent);
-    check("被拒后自愈重试成功（restrict 共调用 2 次）", round === 2);
-    check("重试的 allow 是与可裁清单的交集（仅 delegate/todo_write/skill）",
+    check(`${scope} 被拒后自愈重试成功（restrict 共调用 2 次）`, round === 2);
+    check(`${scope} 重试的 allow 是与可裁清单的交集（仅 delegate/todo_write/skill）`,
       JSON.stringify((seen[1]?.allow ?? []).slice().sort()) === JSON.stringify(["delegate", "skill", "todo_write"]));
   }
-  {
+  for (const scope of ["global", "inherited"]) {
     // 交集为空 = 本 scope 没有任何白名单工具 → **仍须下发 { allow: [] }** 全裁继承层
     let round = 0;
     const seen: any[] = [];
@@ -293,7 +293,7 @@ function makePluginCtx(presetId: string | undefined) {
       round++;
       seen.push(filter);
       if (round === 1) {
-        throw new Error('tools.restrict() names unknown global tool "delegate"; known global tools: (none)');
+        throw new Error(`tools.restrict() names unknown ${scope} tool "delegate"; known ${scope} tools: (none)`);
       }
     });
     let thrown: any;
@@ -302,8 +302,8 @@ function makePluginCtx(presetId: string | undefined) {
     } catch (error) {
       thrown = error;
     }
-    check("无可裁名字时仍二次下发空白名单（不抛错）", thrown === undefined && round === 2);
-    check("二次下发的 filter 是 { allow: [] }（继承层全裁）",
+    check(`${scope} 无可裁名字时仍二次下发空白名单（不抛错）`, thrown === undefined && round === 2);
+    check(`${scope} 二次下发的 filter 是 { allow: [] }（继承层全裁）`,
       Array.isArray(seen[1]?.allow) && seen[1].allow.length === 0);
   }
   {

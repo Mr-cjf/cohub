@@ -1,4 +1,4 @@
-// dsh-port/test/client-runtime-0.2.ts —— DSH 0.2 客户端模块契约门禁（构建产物级，非源码 grep）
+// dsh-port/test/client-runtime-0.2.ts —— DSH 0.2 / 0.3 客户端模块契约门禁（构建产物级，非源码 grep）
 // 用法：npm run test:client（node test/client-runtime-0.2.ts，node >= 24 类型剥离）
 // 前置：已 bun run build（lib/client.js 为真实构建产物，不是 src 直接引用）。
 //
@@ -60,7 +60,7 @@ function check(name: string, cond: boolean) {
   // session-projection：tokenMeter 真实使用 ctx.sessionProjections.snapshot，peer 必须 required
   const peers: Record<string, string> = manifest.peerDependencies ?? {};
   const optional: Record<string, unknown> = manifest.peerDependenciesMeta ?? {};
-  check("peer 含 @deepseek-ai/dsh-session-projection ^0.2.2-rc.1", peers["@deepseek-ai/dsh-session-projection"] === "^0.2.2-rc.1");
+  check("session-projection peer 兼容两代 DSH", peers["@deepseek-ai/dsh-session-projection"] === "^0.2.2-rc.1 || ^0.3.0-rc.2");
   check("session-projection peer 非 optional（required）", optional["@deepseek-ai/dsh-session-projection"] === undefined);
   const projMeta = JSON.parse(readFileSync(join(process.cwd(), "node_modules", "@deepseek-ai/dsh-session-projection", "package.json"), "utf8"));
   check("session-projection 已安装 0.2.2-rc.1（dev 精确锁定）", projMeta.version === "0.2.2-rc.1");
@@ -151,6 +151,7 @@ let captured: { id?: string; factory?: (require: (id: string) => unknown) => any
   for (const service of ["slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms"]) {
     check(`inject 声明 ${service}`, (mod.inject ?? []).includes(service));
   }
+  check("0.2.2-rc.1 缺少 remote.models 时仍可启动", !(mod.inject ?? []).includes("remote.models"));
   const staleServices = ["settingsScope", "settings", "settings.plugin.item"];
   check("inject 不含已改名的旧服务", (mod.inject ?? []).filter((s) => staleServices.includes(s)).length === 0);
 }
@@ -208,8 +209,11 @@ let zhDict: Record<string, string> = {};
     },
   };
   const configFormsStub = { get: (ns: string) => { (configFormsStub as any).asked = ns; return scopeStub; }, asked: "" };
-  const eventNames: string[] = [];
+  const listeners = new Map<string, () => void>();
+  let modelsRemote: { catalog: () => Promise<unknown> } | undefined;
   const remoteStub = {
+    // Cordis 不允许通过属性访问未注入的服务，可选服务需走 ctx.get。
+    get models(): never { throw new Error("cannot get property remote.models without inject"); },
     session: {
       modelCatalog: () => Promise.resolve({
         ok: true,
@@ -229,12 +233,13 @@ let zhDict: Record<string, string> = {};
         },
       }),
     },
-    $on: (name: string, _cb: () => void) => { eventNames.push(name); return () => {}; },
+    $on: (name: string, cb: () => void) => { listeners.set(name, cb); return () => listeners.delete(name); },
   };
 
   const accessed: string[] = [];
   const ctx = new Proxy(
-    { locale: localeStub, effect: effectStub, slots: slotsStub, configForms: configFormsStub, remote: remoteStub },
+    { locale: localeStub, effect: effectStub, slots: slotsStub, configForms: configFormsStub, remote: remoteStub,
+      get: (key: string) => key === "remote.models" ? modelsRemote : undefined },
     { get(target, prop) { accessed.push(String(prop)); return (target as any)[prop]; } },
   );
 
@@ -273,7 +278,7 @@ let zhDict: Record<string, string> = {};
   check("section 组件是函数（React 组件）", typeof component === "function");
   sectionComponent = component;
   zhDict = registerCalls[0].dict.zh;
-  check("订阅 llm/adapters-updated 刷新目录", eventNames.includes("llm/adapters-updated"));
+  check("订阅适配器和模型变化刷新目录", listeners.has("llm/adapters-updated") && listeners.has("llm/models-updated"));
 
   const banned = ["settingsScope", "settings", "settings.plugin.item"];
   check("apply 不访问已改名的旧服务", accessed.filter((p) => banned.includes(p)).length === 0);
@@ -290,7 +295,7 @@ let zhDict: Record<string, string> = {};
   await Promise.resolve();
   await Promise.resolve();
   let snapshot = observable.getSnapshot();
-  check("modelCatalog 成功后 catalogStatus = ready", snapshot?.catalogStatus === "ready");
+  check("0.2.2-rc.1 走 session.modelCatalog 后 catalogStatus = ready", snapshot?.catalogStatus === "ready");
   check("目录含供应商 p1", Array.isArray(snapshot?.providers) && snapshot.providers.some((p: any) => p.id === "p1"));
   check("目录含 p1 的模型 m1", Array.isArray(snapshot?.modelsByProvider?.p1) && snapshot.modelsByProvider.p1[0].id === "m1");
   // 推理档位单独建表（effortsByModel[provider][modelId]）：标签优先 effort.name，缺失退回 id。
@@ -304,6 +309,30 @@ let zhDict: Record<string, string> = {};
     snapshot?.effortsByModel?.p1?.m2 === undefined);
   check("初始渲染 13 个代理行", Array.isArray(snapshot?.rows) && snapshot.rows.length === 13);
   check("13 行覆盖 co-cordis（旧实现遗漏的代理）", snapshot.rows.some((r: any) => r.name === "co-cordis"));
+
+  // 模拟切换到 0.3.0-rc.2 的服务表，保留旧方法检测优先级和错误回退。
+  const oldCatalog = remoteStub.session.modelCatalog;
+  let legacyCalls = 0;
+  remoteStub.session.modelCatalog = () => { legacyCalls++; return oldCatalog(); };
+  modelsRemote = { catalog: async () => ({ ok: true, value: { groups: [
+    { id: "p2", models: [{ id: "m3", reasoning: { efforts: [{ id: "high" }] } }] },
+  ] } }) };
+  listeners.get("llm/models-updated")?.();
+  await Promise.resolve();
+  snapshot = observable.getSnapshot();
+  check("0.3.0-rc.2 优先用 models.catalog 更新模型和推理档位", snapshot.catalogStatus === "ready"
+    && snapshot.modelsByProvider?.p2?.[0]?.id === "m3" && snapshot.effortsByModel?.p2?.m3?.[0]?.id === "high"
+    && snapshot.modelsByProvider?.p1 === undefined && legacyCalls === 0);
+  modelsRemote.catalog = async () => ({ ok: false, error: { message: "catalog unavailable" } });
+  listeners.get("llm/adapters-updated")?.();
+  await Promise.resolve();
+  snapshot = observable.getSnapshot();
+  check("models.catalog 返回错误时保留原错误且不重复请求旧接口", snapshot.catalogStatus === "error"
+    && snapshot.catalogError === "catalog unavailable" && legacyCalls === 0);
+  modelsRemote = undefined;
+  face.retryCatalog();
+  await Promise.resolve();
+  check("旧版目录重试恢复 p1", observable.getSnapshot().modelsByProvider?.p1?.[0]?.id === "m1" && legacyCalls === 1);
 
   // 编辑 → 草稿脏 → 外部 revision 推进 → 冲突栅栏（不得覆盖别处的新配置）
   face.editRow("co-fixer", "provider", "p1");

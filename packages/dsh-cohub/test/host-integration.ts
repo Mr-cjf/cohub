@@ -516,10 +516,18 @@ async function registerParentAgent(root: any, id: string) {
   console.log("===== 层 5：app-boot evaluatePluginCompatibility 真实执行 =====");
   const runtime = getDshRuntimeVersion();
   check("getDshRuntimeVersion() = 0.2.2-rc.1", runtime === "0.2.2-rc.1");
-  // 本包 package.json 作为真实 pack 候选：官方 helper 核验 dsh peer（无 exemptions）
+  // 宿主优先看 engines.dsh。单独校验 peer，避免 engines 掩盖安装时的版本冲突。
   const manifest = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8"));
-  const issue = evaluatePluginCompatibility(manifest, {}, runtime);
-  check("本包 peer 核验通过（无冲突）", issue === undefined);
+  const { engines, ...peerOnly } = manifest;
+  check("显式声明 engines.dsh", typeof engines?.dsh === "string");
+  for (const version of [runtime, "0.2.2-rc.3", "0.2.2", "0.3.0-rc.2", "0.3.0"]) {
+    check(`DSH ${version} 允许加载本包`, evaluatePluginCompatibility(manifest, {}, version) === undefined);
+    check(`DSH ${version} 满足所有 dsh peer`, evaluatePluginCompatibility(peerOnly, {}, version) === undefined);
+  }
+  for (const version of ["0.2.1", "0.3.0-rc.1", "0.4.0"]) {
+    const issue = evaluatePluginCompatibility(manifest, {}, version);
+    check(`DSH ${version} 仍由 engines.dsh 拒绝`, issue?.requirements["engines.dsh"] === engines?.dsh && issue?.exempted === false);
+  }
   // 不兼容 pack → 官方 helper 返回结构化 issue（证明 helper 真实校验，不是文件存在即放行）
   const bad = {
     name: "fake-bad-pack", version: "1.0.0",

@@ -7,10 +7,8 @@
 //     并施加**可信身份 + 可信工作目录**两道闸门。
 //
 // 三条硬边界（违反即安全漏洞或编排退化）：
-//   1. **功能默认关闭**：Config.graphify.enabled 缺省 false。关闭时两个工具仍然 `ctx.tools.register`
-//      注册定义（只是 when 恒 false）——这样静态 TIER_TOOLS deny 若引用工具名也不会让
-//      tools.restrict 抛「unknown tool」把委派整条打炸（roles.ts 的 deny 只做减法，但宿主对
-//      未注册名字是 loud 报错；始终注册是这条风险的唯一稳妥解法）。
+//   1. **功能默认关闭**：Config.graphify.enabled 缺省 false。关闭时两个工具仍在无作用域的
+//      目录中，供宿主校验静态 deny 等引用，但对所有代理隐藏。
 //   2. **绝不接收模型自报的工程路径**：workspace 一律由本体服务解析——
 //      `workingDirectory.get(session)` → 会话 header 的可信 cwd → 都没有就拒绝并提示 grep/read 回退。
 //      工具参数里**没有** project_path / workspace 字段。
@@ -26,7 +24,7 @@
 // 唯一的写盘动作是**缺图自动首建**：仅在 query 分支、图确实不存在时，由宿主自动跑一次
 // `extract . --code-only`（本地 AST，不含语义 LLM），只写该工程自己的 <workspace>/graphify-out。
 // 这是派生产物，不是源码——因此只读档位也享有该初建（用户已明确授权），但 cohub_graph_refresh
-// 的源码可见性/可执行权限一点没放宽；status / when / 普通 delegate 都不预建。
+// 的源码可见性/可执行权限一点没放宽；status / 可见性检查 / 普通 delegate 都不预建。
 //
 // 唯一的额外进程是**只读** `git rev-parse --show-toplevel`（同 worktree 归一到同一项目根，
 // 不同 worktree 各自成根，绝不合并），失败保守回退可信 cwd 并缓存结论。
@@ -61,7 +59,7 @@ export interface GraphifyToolConfig {
   cli?: string;
 }
 
-/** 一次调用的权限结论（when 与 execute 共用同一判定，执行期再验一次）。 */
+/** 一次调用的权限结论（可见性与 execute 共用同一判定，执行期再验一次）。 */
 export interface GraphifyAccess {
   allowed: boolean;
   canQuery: boolean;
@@ -165,7 +163,7 @@ export function isSubagentSession(agent: any): boolean {
  * 判定一次调用的权限（永远是纯读、不 spawn、不写盘）。
  *
  * @param ctx 插件上下文（只用 reflect.get / get）
- * @param agent 调用方 agent（`exec.agent` / `when` 的 context.agent）
+ * @param agent 调用方 agent（工具作用域、旧版 when 的 context.agent 或 exec.agent）
  * @returns 能力结论；任何异常都收敛为「不允许」
  */
 export function resolveGraphifyAccess(ctx: any, agent: any): GraphifyAccess {
@@ -351,11 +349,10 @@ interface AutoBuildOutcome {
 /**
  * 挂载两个图工具（返回句柄，便于测试与上层诊断）。
  *
- * 注册策略：**定义始终注册**，能力由 `when` 决定。好处是默认关闭/权限不足时工具只是「本步不可见」，
- * 而不是「名字不存在」——后者会让任何静态 deny 列表（TIER_TOOLS）引用它时报错，把委派整条打炸。
+ * 定义始终在册，按调用方筛选可见工具，兼容旧版宿主的 when。
  *
  * @param ctx 插件上下文
- * @param config Config.graphify（可传 getter：volatile 字段热改后 when/execute 立刻生效）
+ * @param config Config.graphify（可传 getter，热改后可见性与执行权限立刻生效）
  * @param deps 测试注入点（cwd / 项目根 / manager / manager 工厂）
  */
 export function installGraphifyTools(
@@ -363,7 +360,6 @@ export function installGraphifyTools(
   config: GraphifyToolConfig | (() => GraphifyToolConfig) = {},
   deps: GraphifyToolDeps = {},
 ) {
-  // 允许传 getter：Config.graphify 是 volatile 字段，设置页热改后 when/execute 立刻按新值判定。
   const readConfig = (): GraphifyToolConfig =>
     (typeof config === "function" ? config() : (config ?? {}));
   /** 一次调用只读一次配置：enabled 与 cli 取自同一时刻，不会「用 A 的开关配 B 的可执行文件」。 */
@@ -380,7 +376,7 @@ export function installGraphifyTools(
   // 旧实现的缺陷：cli 只在 manager **首次创建**时读一次，之后设置页把 A 改成 B（甚至关掉再打开）
   // 仍然执行 A。三条规则：
   //   1. cli 归一后变化 → 释放旧 manager，下次访问按新值惰性重建（工具定义始终在册，不重注册）；
-  //   2. enabled=false → 释放资源（kill 在途子进程、清缓存），when 不暴露；重新打开惰性重建；
+  //   2. enabled=false → 释放资源（kill 在途子进程、清缓存），隐藏工具；重新打开惰性重建；
   //   3. 插件卸载（显式 dispose）→ terminal：不再重建，后续调用明确得到 state=disposed。
   const buildManager = deps.createManager ?? createGraphifyManager;
   const ownsManager = deps.manager === undefined; // 注入的 manager 由调用方掌握生命周期
@@ -438,7 +434,7 @@ export function installGraphifyTools(
     }
   };
 
-  /** 按配置快照同步生命周期：只做释放，不 spawn、不改注册（when 里调用是安全的）。 */
+  /** 按配置快照同步生命周期，只做释放，不 spawn、不改注册。 */
   const syncLifecycle = (snapshot: GraphifyConfigSnapshot): void => {
     if (!ownsManager || terminal) return;
     if (!snapshot.enabled) {
@@ -489,22 +485,18 @@ export function installGraphifyTools(
     }, "cohub.graphify()");
   }
 
-  /** when 内异常必须吞掉返回 false：条件抛错会让整个 step 准备失败（= 委派被打炸）。 */
-  const whenFor = (kind: "query" | "refresh") => (activation: any): boolean => {
+  /** 每次可见性检查只读一份快照。异常时仅隐藏本插件的图工具，避免中断宿主枚举。 */
+  const visibleAccess = (agent: unknown): GraphifyAccess | undefined => {
     try {
       const snapshot = readSnapshot();
-      // 关闭即释放资源、CLI 变化即丢掉旧实例；这里**只释放不创建**（能进 when 的每一步都会跑，
-      // 绝不能在这里 spawn 或建 manager）。
       syncLifecycle(snapshot);
-      if (!snapshot.enabled) return false;
-      const access = resolveGraphifyAccess(ctx, activation?.agent);
-      return kind === "query" ? access.canQuery : access.canRefresh;
+      return snapshot.enabled ? resolveGraphifyAccess(ctx, agent) : undefined;
     } catch {
-      return false;
+      return undefined;
     }
   };
 
-  /** 执行期再验一次（when 只是「本步可见性」，不能替代执行期授权）；用调用方的同一份快照。 */
+  /** 执行期使用调用方的配置快照重新授权，包括直接调用无作用域目录中的工具。 */
   const requireAccess = (
     snapshot: GraphifyConfigSnapshot,
     agent: any,
@@ -772,9 +764,26 @@ export function installGraphifyTools(
     },
   });
 
-  // 始终注册：默认关闭 / 无权限时只由 when 隐藏，避免「名字不存在」破坏静态 deny 列表。
-  ctx.tools.register(queryTool, { when: whenFor("query") });
-  ctx.tools.register(refreshTool, { when: whenFor("refresh") });
+  if (typeof ctx.tools.include === "function") {
+    // DSH 0.3 的 include 保留宿主的继承与限制。只提供自己的定义，避免回读根工具集。
+    const getAll = (scope?: unknown) => {
+      const tools = [queryTool, refreshTool];
+      if (scope === undefined) return tools; // 无作用域目录供工具名校验使用
+      const access = visibleAccess(scope);
+      return tools.filter(tool => tool === queryTool ? access?.canQuery : access?.canRefresh);
+    };
+    ctx.tools.include({
+      getAll,
+      get(name: string, scope?: unknown) {
+        if (name !== GRAPH_QUERY_TOOL && name !== GRAPH_REFRESH_TOOL) return undefined;
+        return getAll(scope).find(tool => tool.name === name);
+      },
+    });
+  } else {
+    // DSH 0.2.2 在每步准备时传入当前 agent。
+    ctx.tools.register(queryTool, { when: (activation: any) => visibleAccess(activation?.agent)?.canQuery ?? false });
+    ctx.tools.register(refreshTool, { when: (activation: any) => visibleAccess(activation?.agent)?.canRefresh ?? false });
+  }
 
   return {
     isEnabled: (): boolean => readSnapshot().enabled,

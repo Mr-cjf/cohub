@@ -777,14 +777,14 @@ const PRESET_REJECTED = /PRESET_UNAVAILABLE|agent-preset\/(not-found|invalid)|Un
 
 /**
  * toolFilter 被拒的可识别特征：restrict() 报未知全局工具名，或 provider 无该能力 */
-const TOOL_FILTER_REJECTED = /unknown global tool|toolFilter|tool filter|capabilit/i;
+const TOOL_FILTER_REJECTED = /unknown (?:global|inherited) tool|toolFilter|tool filter|capabilit/i;
 
 /**
  * restrict() 报错文本里的「已知可限制名字」清单。
- * 形如：`tools.restrict() names unknown global tool "x"; known global tools: a, b, c`
- * —— restrict() 自己就把子 ctx 的 restrictableNames 全量列出来了。
+ * DSH 0.2 的清单前缀为 `known global tools`，0.3 改为 `known inherited tools`。
+ * 只解析已知工具清单，不能把错误前半段列出的未知工具加入白名单。
  */
-const RESTRICTABLE_NAMES_IN_ERROR = /known global tools:\s*([^\n;]*)/i;
+const RESTRICTABLE_NAMES_IN_ERROR = /\bknown (?:global|inherited) tools:\s*([^\n;]*)/i;
 
 /**
  * 从 restrict() 的错误文本解析 restrictableNames（子 ctx 的「可限制」名字全集）。
