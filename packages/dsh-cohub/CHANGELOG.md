@@ -2,6 +2,20 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.35] - 2026-12-15
+
+### 新增
+
+- **委派回执给出「实际路由」的实测证据**：`delegate` / `delegate_batch` 的成功、失败、reject 与后台四个出口统一附一段路由回执——从子会话自身的请求头读出真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后给 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）三态。后台任务在 `job_output` 读回的结果正文里同样带着这段回执；文本契约生效时回执改走 logger，不污染交付物正文。对使用者的影响：模型换商、推理强度被改写这类「配的和跑的不一样」现在有据可查；未捕获证据时只写「实际路由未确认」，不编造「请求未发出」之类的因果结论。
+
+### 修复
+
+- **并发子任务不再互相挤掉路由观察窗口**：观察窗口改为 `expect()` 预登记 + 满窗优先淘汰未登记 id，预分配的 per-child 窗口不会被无关事件冲掉；对未绑定窗口内忽略 `childId` 的外部 backend 也兼容，回执给出真实 id 后再收敛。
+
+### 变更
+
+- **纯调度主代理与队长不再持有历史会话检索工具**：`session_search` / `session_event_search` / `session_event_read` / `session_event_trace` / `session_trace` 从主代理与 lead 的放行集移除，并登记为显式拒绝（dispatch 守卫同样拒，继承层与运行期注册的同名工具一并裁掉）。理由是历史会话同样属于证据源——只读排查统一委派 `co-explorer`，确认需要写入才升级 `co-fixer`。对使用者的影响：主代理不会再自己去翻旧会话下结论；已装的团队与预设无需改配置，子代理侧不受影响。
+
 ## [0.13.34] - 2026-12-09
 
 ### 变更
