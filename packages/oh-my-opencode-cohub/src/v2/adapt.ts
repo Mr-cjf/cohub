@@ -14,6 +14,8 @@
  * 这里只做单向转换（v1 → v2），保留 cohub 既有的配置表达能力，不引入第二套配置格式。
  */
 
+import { CAPTAIN_WORK_TOOLS } from '../orchestrator-task-scope';
+
 /**
  * v1 的权限映射：工具名 → 效果。
  *
@@ -39,7 +41,7 @@ const V1_TO_V2_ACTION: Record<string, string> = {
 };
 
 /** 插件声明通配 deny 时需要清空宿主同 action 旧规则的边界动作 */
-const GUARDED_ACTIONS = new Set(['subagent', 'shell', 'edit']);
+const GUARDED_ACTIONS = new Set(['subagent', 'shell', 'edit', ...CAPTAIN_WORK_TOOLS]);
 
 /** v2 的权限条目 */
 export interface V2PermissionRule {
@@ -207,7 +209,7 @@ export function applyAgentDefinition(
       ? permissions.filter((r) => r.action !== 'cohub_graph_refresh')
       : permissions;
     const incoming = new Map(incomingRules.map((r) => [key(r), r]));
-    // 插件对 subagent/shell/edit 声明通配 deny 时，清掉宿主同 action 的所有旧规则：
+    // 插件对受控动作声明通配 deny 时，清掉宿主同 action 的所有旧规则：
     // 既覆盖同 key 的 allow，也避免宿主更宽的 allow 残留在规则链里。
     // 队员通常没有这些 action 的插件规则，因此他们的既有权限不受影响。
     const guarded = new Set(

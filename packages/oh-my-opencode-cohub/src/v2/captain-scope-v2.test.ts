@@ -12,7 +12,7 @@ interface ExpectResult {
 declare function expect(actual: unknown): ExpectResult;
 
 import { applyAgentDefinition } from './adapt';
-import { buildCaptainTaskPermission } from '../orchestrator-task-scope';
+import { applyCaptainScope, buildCaptainTaskPermission } from '../orchestrator-task-scope';
 
 /** OpenCode V2 权限规则（与 adapt.ts 的 V2PermissionRule 同形） */
 interface Rule {
@@ -64,26 +64,14 @@ const AGENTS = [
   ...MEMBERS.map((name) => ({ name, config: { mode: 'subagent' as const } })),
 ];
 
-/** 与真实工厂对队长注入的 permission 同形（task 名单从注册真源派生） */
-function captainPermission() {
-  return {
-    council_session: 'deny' as const,
-    close_job: 'allow' as const,
-    task: buildCaptainTaskPermission(AGENTS),
-    bash: 'deny' as const,
-    edit: 'deny' as const,
-  };
-}
-
 function makeDraft(): Record<string, unknown> {
   return {};
 }
 
 function applyCaptain(draft: Record<string, unknown>): void {
-  applyAgentDefinition(draft, {
-    name: 'co-orchestrator',
-    config: { mode: 'primary', prompt: 'p', permission: captainPermission() },
-  });
+  const config = { mode: 'primary', prompt: 'p' };
+  applyCaptainScope(config, buildCaptainTaskPermission(AGENTS));
+  applyAgentDefinition(draft, { name: 'co-orchestrator', config });
 }
 
 function perms(draft: Record<string, unknown>): Rule[] {
@@ -138,6 +126,24 @@ describe('applyAgentDefinition 权限合并（队长委派边界）', () => {
     expect(rules.some((r) => r.action === 'bash')).toBe(false);
     expect(evaluate(rules, 'shell', 'git status')).toBe('deny');
     expect(evaluate(rules, 'edit', 'src/x.ts')).toBe('deny');
+  });
+
+  test('去掉旧的路径授权，拒绝工作工具和未列出的 MCP，保留调度', () => {
+    const draft = {
+      permissions: [
+        { action: '*', resource: '*', effect: 'allow' },
+        { action: 'read', resource: 'src/*', effect: 'allow' },
+      ],
+    };
+    applyCaptain(draft);
+    const rules = perms(draft);
+    expect(rules.some((r) => r.action === 'read' && r.resource === 'src/*')).toBe(false);
+    for (const name of ['read', 'grep', 'glob', 'execute', 'mcp_search']) {
+      expect(evaluate(rules, name, 'src/x.ts')).toBe('deny');
+    }
+    for (const name of ['close_job', 'question', 'todowrite']) {
+      expect(evaluate(rules, name, '*')).toBe('allow');
+    }
   });
 
   test('队员原权限不变：bash/edit 的 allow 不会被队长限制波及', () => {

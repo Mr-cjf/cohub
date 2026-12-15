@@ -51,14 +51,11 @@ function makeDeps(table, opts = {}) {
 }
 
 describe('受控动作集合（身份不可确认时必须 fail-closed 的动作）', () => {
-  test('shell / edit / subagent / council_session 受控；read / close_job 不受控', () => {
-    expect(CAPTAIN_CONTROLLED_ACTIONS.slice().sort()).toEqual(
-      ['council_session', 'edit', 'shell', 'subagent'].sort(),
-    );
-    for (const action of ['shell', 'edit', 'subagent', 'council_session']) {
+  test('读取、搜索、执行和委派受控，任务管理不受影响', () => {
+    for (const action of ['shell', 'edit', 'subagent', 'council_session', 'read', 'grep', 'glob', 'execute']) {
       expect(isControlledAction(action)).toBe(true);
     }
-    for (const action of ['read', 'close_job', 'grep']) {
+    for (const action of ['question', 'close_job', 'todowrite', 'delegate']) {
       expect(isControlledAction(action)).toBe(false);
     }
   });
@@ -67,7 +64,7 @@ describe('受控动作集合（身份不可确认时必须 fail-closed 的动作
 describe('guardPermissionEvaluation：身份异常 fail-closed（不再沿用原 allow）', () => {
   test('受控动作缺 sessionID → deny + effect 被压成 deny', async () => {
     const { deps } = makeDeps({});
-    for (const action of ['shell', 'edit', 'subagent', 'council_session']) {
+    for (const action of CAPTAIN_CONTROLLED_ACTIONS) {
       const raw = { action, resources: ['*'], effect: 'allow' };
       const decision = await applyCaptainGuardHook(raw, deps);
       expect(decision.deny).toBe(true);
@@ -115,7 +112,7 @@ describe('guardPermissionEvaluation：身份异常 fail-closed（不再沿用原
   test('纯空白 agent 视同未知身份 → deny（不能当成"非队长"放行）', async () => {
     const { deps } = makeDeps({ s1: '   ', s2: '\t\n' });
     for (const sessionID of ['s1', 's2']) {
-      for (const action of ['shell', 'edit', 'subagent', 'council_session']) {
+      for (const action of CAPTAIN_CONTROLLED_ACTIONS) {
         const raw = { sessionID, action, resources: ['*'], effect: 'allow' };
         const decision = await applyCaptainGuardHook(raw, deps);
         expect(decision.deny).toBe(true);
@@ -125,9 +122,9 @@ describe('guardPermissionEvaluation：身份异常 fail-closed（不再沿用原
     }
   });
 
-  test('非受控动作在身份异常时保持宿主原判（不误伤 read / close_job）', async () => {
+  test('非受控动作在身份异常时保持宿主原判（不误伤 todowrite / close_job）', async () => {
     const { deps } = makeDeps({}, { throwFor: ['s-err'] });
-    for (const action of ['read', 'close_job']) {
+    for (const action of ['todowrite', 'close_job']) {
       const raw = { sessionID: 's-err', action, resources: ['*'], effect: 'allow' };
       const decision = await applyCaptainGuardHook(raw, deps);
       expect(decision.deny).toBe(false);
@@ -145,10 +142,10 @@ describe('guardPermissionEvaluation：身份异常 fail-closed（不再沿用原
 });
 
 describe('guardPermissionEvaluation：身份已确认时的队长/队员边界', () => {
-  test('队长 shell/edit 在宿主 allow 下被压成 deny', async () => {
+  test('队长读取、搜索、执行和编辑在宿主 allow 下被压成 deny', async () => {
     const { deps } = makeDeps({ s1: 'co-orchestrator', s2: 'co-orchestrator-gpt' });
     for (const sessionID of ['s1', 's2']) {
-      for (const action of ['shell', 'edit']) {
+      for (const action of ['read', 'grep', 'glob', 'execute', 'shell', 'edit']) {
         const raw = { sessionID, action, resources: ['*'], effect: 'allow' };
         const decision = await applyCaptainGuardHook(raw, deps);
         expect(decision.deny).toBe(true);
@@ -186,7 +183,7 @@ describe('guardPermissionEvaluation：身份已确认时的队长/队员边界',
     const table = Object.fromEntries(MEMBERS.map((m, i) => [`s-${i}`, m]));
     const { deps } = makeDeps(table);
     for (let i = 0; i < MEMBERS.length; i += 1) {
-      for (const action of ['shell', 'edit', 'council_session']) {
+      for (const action of CAPTAIN_CONTROLLED_ACTIONS) {
         const raw = { sessionID: `s-${i}`, action, resources: ['*'], effect: 'allow' };
         const decision = await applyCaptainGuardHook(raw, deps);
         expect(decision.deny).toBe(false);

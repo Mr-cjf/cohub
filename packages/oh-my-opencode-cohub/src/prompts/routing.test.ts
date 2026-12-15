@@ -25,7 +25,11 @@ const fixer = readPrompt('fixer');
 describe('主代理纯调度禁止条款（完整保留）', () => {
   test('角色开头禁止使用文件/代码工具，仅允许调度工具', () => {
     expect(orchestrator).toContain('绝不亲自使用任何文件/代码操作工具');
-    expect(orchestrator).toContain('可使用的工具是调度工具（task、todowrite）');
+    for (const prompt of [orchestrator, orchestratorGpt]) {
+      expect(prompt).toContain('只用调度工具');
+      expect(prompt).toContain('OpenCode 2.x 调用 `subagent`，用 `agent`');
+      expect(prompt).toContain('OpenCode 1.x 调用 `task`，用 `subagent_type`');
+    }
   });
 
   test('critical 规则 2 禁止委派无例外，且无主代理轻量只读例外', () => {

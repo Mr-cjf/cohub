@@ -15,7 +15,7 @@
  *
  * 代价是保留了 v1 的部分词汇（`path/body/query` 调用风格），收益是业务逻辑零分叉。
  */
-import { CoHubPlugin, __setNativeToolWrapping } from '../index';
+import { CoHubPlugin } from '../index';
 import { createV1Input } from './compat';
 import { toV1Event, mapEventType } from './events';
 import {
@@ -29,7 +29,7 @@ import {
 import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
 import { watchConfigFiles } from './hot-reload';
 import { setEffectiveRefreshPermission } from '../graphify/roles';
-import { applyCaptainGuardHook } from './captain-guard';
+import { applyCaptainGuardHook, isCaptainTool } from './captain-guard';
 import { withResolvedCallerAgent } from './tool-caller';
 import { listTeamMembers, isCaptain } from '../orchestrator-task-scope';
 import {
@@ -252,9 +252,6 @@ export function createV2Plugin(): V2PluginDefinition {
     setup: async (ctx: V2Context) => {
       const v1Input = createV1Input(ctx);
 
-      // v2 宿主没有 `@opencode-ai/plugin`，工厂内禁止走 v1 的工具包装器
-      __setNativeToolWrapping(false);
-
       // v1 工厂的第二个参数是插件 options（来自 opencode.json 的 plugins 条目）
       const options = ctx.options ?? {};
 
@@ -262,7 +259,8 @@ export function createV2Plugin(): V2PluginDefinition {
       const hooks = (await (CoHubPlugin as unknown as (
         input: unknown,
         options: unknown,
-      ) => Promise<V1Hooks>)(v1Input, options)) ?? {};
+        nativeToolWrapping: false,
+      ) => Promise<V1Hooks>)(v1Input, options, false)) ?? {};
 
       // ---------- 诊断 ----------
       // COHUB_V2_DIAG=1 时把注册结果写到文件，便于在真实宿主里核对（默认关闭）
@@ -410,12 +408,12 @@ export function createV2Plugin(): V2PluginDefinition {
 
       // ---------- 1.5 队长运行时守卫 ----------
       // 宿主的 last-match-wins 求值会把**用户** opencode.json 里的全局/agent 级
-      // permission 追加在插件规则之后，使队长的 shell/edit/task deny 被打穿
+      // permission 追加在插件规则之后，使队长的文件操作和委派限制被覆盖
       // （真实宿主 2.3.2 实测）。agent.transform 无法压制随后追加的规则，
       // 因此这里再挂一层官方 permission.evaluate hook：规则求值之后、放行之前
       // 改写 effect。只对两位队长收紧，其他代理原样放行。
       //
-      // fail-closed：受控动作（shell/edit/subagent/council_session）拿不到调用身份
+      // fail-closed：受控动作拿不到调用身份
       // 时一律 deny，绝不把用户全局 allow 当默认放行（见 captain-guard.ts）。
       const teamMembers = listTeamMembers(agentDefs as never);
       const hasCaptain = agentDefs.some((d) => isCaptain(d.name));
@@ -463,6 +461,8 @@ export function createV2Plugin(): V2PluginDefinition {
             // v2 的 tool 需要 name 与 input；input 是完整 schema（v1 的 args 是字段表）
             const v2Tool = {
               name,
+              // 全局 allow 可能重新启用 Code Mode。调度工具始终直连，队长无需 execute。
+              ...(isCaptainTool(name) ? { options: { codemode: false } } : {}),
               description: def.description,
               input: wrapToolInput(def.args),
               execute: async (input: unknown, toolCtx: unknown) => {
@@ -502,7 +502,11 @@ export function createV2Plugin(): V2PluginDefinition {
       if (hooks['tool.execute.before'] && ctx.tool) {
         const before = hooks['tool.execute.before'];
         await ctx.tool.hook('execute.before', async (raw) => {
-          const e = raw as { tool: string; sessionID: string; id: string; input: unknown };
+          const e = raw as { agent?: string; tool: string; sessionID: string; id: string; input: unknown };
+          // 宿主在直接调用和 Code Mode 内部调用前都会给出本次调用的真实 agent。
+          if (e.agent && isCaptain(e.agent) && !isCaptainTool(e.tool)) {
+            throw new Error(`主代理只能调度，不能直接使用 ${e.tool}。请通过 subagent 委派给对应队员。`);
+          }
           const args = (e.input && typeof e.input === 'object' ? e.input : {}) as Record<string, unknown>;
           await before(
             { tool: e.tool, sessionID: e.sessionID, callID: e.id, args },
@@ -546,11 +550,19 @@ export function createV2Plugin(): V2PluginDefinition {
           const e = raw as {
             sessionID?: string;
             agent?: string;
+            tools?: Record<string, unknown>;
             model?: unknown;
             system?: unknown[];
             messages?: V1Message[];
           };
           diag(`session.context fired agent=${e.agent} systemParts=${Array.isArray(e.system) ? e.system.length : 'n/a'} msgs=${Array.isArray(e.messages) ? e.messages.length : 'n/a'}`);
+
+          // 在宿主合并全局/项目权限后，再裁剪本次请求的工具表，不影响子会话。
+          if (e.agent && isCaptain(e.agent) && e.tools) {
+            for (const name of Object.keys(e.tools)) {
+              if (!isCaptainTool(name)) delete e.tools[name];
+            }
+          }
 
           if (systemTransform && Array.isArray(e.system)) {
             const texts = systemPartsToText(e.system);

@@ -51,7 +51,7 @@ import {
 } from './graphify/roles';
 import { currentGraphifyGeneration, disposeGraphify } from './graphify/manager';
 import { guidanceForAgent, GRAPHIFY_READONLY_GUIDANCE } from './graphify/guidance';
-import { buildCaptainTaskPermission, isCaptain } from './orchestrator-task-scope';
+import { applyCaptainScope, buildCaptainTaskPermission, isCaptain } from './orchestrator-task-scope';
 
 /** 默认 prompt 最大 token 数（超过此值的 CoHub 注入将被整体降级为裸用户 prompt） */
 const DEFAULT_PROMPT_MAX_TOKENS = 12_000;
@@ -180,26 +180,6 @@ interface AgentDefinition {
 const CHINESE_INSTRUCTION = CHINESE_LANGUAGE_INSTRUCTION;
 
 /**
- * 运行模式标记。
- *
- * 同一份工厂被两代宿主复用：v1 入口直接调它，v2 入口（`src/v2/index.ts`）
- * 也调它取 hooks，再由适配层翻译成 v2 的 domain 注册。
- *
- * 但有一种能力**无法跨代复用**：v1 的工具包装器 `tool()` 来自
- * `@opencode-ai/plugin`，而 2.x 宿主不装这个包（那是 `Cannot find package`
- * 崩溃的直接原因）。所以 v2 路径下必须跳过工具包装，改由适配层用
- * `ctx.tool.add()` 注册中立形状的 `PortableToolDefinition`。
- *
- * 用模块级标记而不是参数，是为了不改变 v1 工厂的公开签名（有测试直接调用它）。
- */
-let nativeToolWrapping = true;
-
-/** 由 v2 入口在调用工厂前关闭 v1 工具包装（内部 API，不对外承诺稳定性） */
-export function __setNativeToolWrapping(enabled: boolean): void {
-  nativeToolWrapping = enabled;
-}
-
-/**
  * v1 工具包装器。
  *
  * 之所以延迟到调用时才 import：模块顶层的 `import { tool } from '@opencode-ai/plugin'`
@@ -237,7 +217,9 @@ function graphifyGuidanceFor(
   return getEffectiveRefreshPermission(name) === 'deny' ? GRAPHIFY_READONLY_GUIDANCE : base;
 }
 
-const CoHubPlugin: Plugin = async (input, options) => {
+// 1.x 会把根入口导出的每个不同函数都当作插件工厂。工具包装开关仅供 v2 内部
+// 调用时传入，不能单独导出，也不能让一次 v2 初始化改变其他实例的包装行为。
+const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) => {
   // 插件级 client 闭包：event hook 的参数（{ event: Event }）会遮蔽插件外层 input，
   // 后台终态证据验证（verifyChildTerminal）必须用本闭包引用，避免 undefined 导致读取失败。
   const pluginClient = input.client;
@@ -301,6 +283,7 @@ const CoHubPlugin: Plugin = async (input, options) => {
   }
 
   // ===== Agent 定义（co-orchestrator 双注册：opencode.json<TAB> + return<ACP>） =====
+  // 每位队员都要提供 description，缺省时两代宿主都会提示模型仅在用户点名时调用。
   const agents = [
     {
       name: 'co-orchestrator',
@@ -312,18 +295,22 @@ const CoHubPlugin: Plugin = async (input, options) => {
     },
     {
       name: 'co-oracle',
+      description: '战略顾问——架构审查、复杂调试',
       config: { mode: 'subagent', temperature: 0.1, prompt: ORACLE_PROMPT },
     },
     {
       name: 'co-librarian',
+      description: '研究员——查文档、搜索、Web检索',
       config: { mode: 'subagent', prompt: LIBRARIAN_PROMPT },
     },
     {
       name: 'co-explorer',
+      description: '代码探索者——项目结构、grep/glob搜索',
       config: { mode: 'subagent', prompt: EXPLORER_PROMPT },
     },
     {
       name: 'co-designer',
+      description: '设计师——UI/UX设计实现、视觉润色',
       config: { mode: 'subagent', prompt: DESIGNER_PROMPT },
     },
     {
@@ -514,7 +501,7 @@ const CoHubPlugin: Plugin = async (input, options) => {
     defs: Record<string, PortableToolDefinition>,
   ): Promise<NonNullable<Awaited<ReturnType<Plugin>>['tool']>> => {
     const out: Record<string, NonNullable<Awaited<ReturnType<Plugin>>['tool']>[string]> = {};
-    // v2 路径不经过这里（见 __setNativeToolWrapping），避免触碰 v1 宿主包
+    // v2 直接注册中立定义，避免加载 v1 宿主包
     if (!nativeToolWrapping) return out;
     const tool = await loadV1Tool();
     if (!tool) return out;
@@ -854,16 +841,6 @@ const CoHubPlugin: Plugin = async (input, options) => {
   const COUNCIL_ONLY_TOOLS = { council_session: 'deny' as const };
   // close_job 仅 co-orchestrator / co-orchestrator-gpt 可用；co-council 不可调用（co-council 用 council_session）
   const ORCHESTRATOR_ONLY_TOOLS = { close_job: 'deny' as const };
-  // 队长只能调度：命令执行与编辑在注册装配 + config hook 两处强制 deny。
-  // V1 的 edit 权限覆盖 write/patch；legacy tools 的同名开关也压回 false，
-  // 防止 opencode.json 用 `tools: { bash: true }` 等重新打开能力。
-  const CAPTAIN_BLOCKED_PERMISSIONS = { bash: 'deny' as const, edit: 'deny' as const };
-  const CAPTAIN_DISABLED_TOOLS = {
-    bash: false as const,
-    edit: false as const,
-    write: false as const,
-    patch: false as const,
-  };
   // cohub 的队员名单与权限清单同源：都从上方 `agents` 派生，不另手维护
   // （新增代理只注册到 agents 即自动获得可委派资格，也不会漏掉队长限制）。
   const captainTaskPermission = buildCaptainTaskPermission(agents);
@@ -885,20 +862,7 @@ const CoHubPlugin: Plugin = async (input, options) => {
     if (!isCaptain(agent.name)) {
       base.permission = { ...(base.permission as Record<string, unknown>), ...ORCHESTRATOR_ONLY_TOOLS };
     } else {
-      // co-orchestrator / co-orchestrator-gpt 显式写回 allow：不依赖"无条目默认放行"，防未来全局权限策略收紧时误拦
-      const existingTools = (base.tools && typeof base.tools === 'object' ? base.tools : {}) as Record<string, unknown>;
-      // 与 config hook 同源防护：通配键前置，具体 bash/edit 拒绝放末尾（V1 官方执行器 last-match 优先）
-      const { '*': baseWildcard, ...basePermRest } = (base.permission as Record<string, unknown>) ?? {};
-      base.permission = {
-        ...(baseWildcard !== undefined ? { '*': baseWildcard } : {}),
-        ...basePermRest,
-        close_job: 'allow' as const,
-        task: captainTaskPermission,
-        // 用户已有 bash/edit 授权也必须在最终合并后被队长限制覆盖
-        ...CAPTAIN_BLOCKED_PERMISSIONS,
-      };
-      // legacy tools 与 permission 双保险：即使旧宿主只认 tools，也不能重新打开 bash/edit
-      base.tools = { ...existingTools, ...CAPTAIN_DISABLED_TOOLS };
+      applyCaptainScope(base, captainTaskPermission);
     }
     // Graphify 手动刷新：仅写角色默认 allow，其余显式 deny（工具层另有身份 + 最终权限硬拦）
     base.permission = {
@@ -1003,23 +967,8 @@ const CoHubPlugin: Plugin = async (input, options) => {
         if (name === 'co-council') {
           merged.permission = { ...existingPerm0, council_session: 'allow' as const, ...ORCHESTRATOR_ONLY_TOOLS };
         } else if (isCaptain(name)) {
-          const existingTools = (merged.tools && typeof merged.tools === 'object' ? merged.tools : {}) as Record<string, unknown>;
-          // V1 权限执行器（官方 permission/index.ts 的 evaluate）按“规则列表最后匹配优先”判定。
-          // 用户 opencode.json 里的顶层通配键（如 `"*": "allow"`）若排在队长具体 deny 之后，
-          // 会把 bash/edit/task 拒绝整体覆盖。这里把通配键固定在对象首位，具体拒绝键始终写在末尾，
-          // 保证 last-match 结果仍为 deny，同时保留用户对其它工具的宽松授权。
-          const { '*': existingWildcard, ...existingPermRest } = existingPerm0;
-          merged.permission = {
-            ...(existingWildcard !== undefined ? { '*': existingWildcard } : {}),
-            ...existingPermRest,
-            ...COUNCIL_ONLY_TOOLS,
-            close_job: 'allow' as const,
-            // 委派边界按代理身份强制覆盖：opencode.json 里放宽的 task 权限不得抵消
-            task: captainTaskPermission,
-            // 用户 opencode.json 里放宽的 bash/edit 授权也必须在最终合并后被队长限制覆盖
-            ...CAPTAIN_BLOCKED_PERMISSIONS,
-          };
-          merged.tools = { ...existingTools, ...CAPTAIN_DISABLED_TOOLS };
+          // 在插件默认 allow 合入前读取用户的 permission 和旧版 tools。
+          applyCaptainScope(merged, captainTaskPermission, existing);
         } else {
           merged.permission = { ...existingPerm0, ...COUNCIL_ONLY_TOOLS, ...ORCHESTRATOR_ONLY_TOOLS };
         }
