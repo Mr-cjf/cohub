@@ -29,6 +29,8 @@
 // 唯一的额外进程是**只读** `git rev-parse --show-toplevel`（同 worktree 归一到同一项目根，
 // 不同 worktree 各自成根，绝不合并），失败保守回退可信 cwd 并缓存结论。
 
+import { isSubagentSession } from "./agent-scope.ts";
+export { isSubagentSession };
 import { execFile } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve as resolvePath } from "node:path";
@@ -141,22 +143,6 @@ export function readComposedPresetId(ctx: any, agent: any): string {
     /* 兜底失败 → 空串，调用方按未知处理 */
   }
   return "";
-}
-
-/**
- * 是否是**子代理**会话（主代理一律不暴露图工具）。
- *
- * 判据与 delegate.ts 的深度守卫同源：header.origin === "subagent"，或任一深度候选 ≥ 1。
- * 读不到就返回 false（= 当主代理处理，fail-closed：宁可少给能力，也不给主代理开图查询）。
- */
-export function isSubagentSession(agent: any): boolean {
-  const header = agent?.session?.header;
-  if (header?.origin === "subagent") return true;
-  const candidates = [header?.delegationDepth, agent?.options?.subagentDepth, agent?.session?.delegationDepth];
-  for (const value of candidates) {
-    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) return true;
-  }
-  return false;
 }
 
 /**

@@ -391,6 +391,26 @@ function check(name: string, cond: boolean) {
   await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
   check("maxTokens 与 reasoningEffort 同时保留",
     captured?.agentOptions?.maxTokens === 900 && captured?.agentOptions?.reasoningEffort === "high");
+
+  // 没配路由时，探索者的默认 low 也会在 DSH 0.3 启动子会话前被校验。
+  const exec = makeExec();
+  let currentModel = "m2";
+  Object.assign(exec.agent!, {
+    options: { provider: "p1", model: "m1" },
+    model: { current: () => ({ provider: "p1", model: currentModel }) },
+  });
+  tool = createDelegateTool(ctx, () => []);
+  captured = null;
+  await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  check("父模型不支持 low 时探索者仍然被派发，不沿用创建时的模型",
+    captured !== null && captured.agentOptions === undefined);
+  currentModel = "m1";
+  await tool.execute({ skill: "co-explorer", prompt: "再次查证" }, exec);
+  check("切回支持 low 的父模型时保留探索档位", captured?.agentOptions?.reasoningEffort === "low");
+  tool = createDelegateTool(ctx, () => [{ name: "co-explorer", reasoningEffort: "ultra" }]);
+  const unsupported = await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  check("显式指定了父模型不支持的强度时，委派继续且回执说明原因",
+    captured?.agentOptions === undefined && String(unsupported).includes("不支持推理强度 ultra"));
 }
 
 // ---- 用例 12：DSH 0.2.1 —— fake ctx 只提供 startActivation，不提供 start ----

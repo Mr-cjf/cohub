@@ -118,7 +118,25 @@ for (const team of [defs1[0], defs1[1], sample]) {
   const prefix = team.plugins.find((line: any) => line.id === "persona").config.prefix;
   check(`${team.id} 纯调度队长了解 Timeline 和旧版 Todo`,
     ["timeline_tree", "timeline_tasks", "timeline_read", "timeline_pull", "timeline_reply", "todo_write"].every(name => prefix.includes(name)));
+  const excluded = team.plugins.find((line: any) => line.id === "tool-skill").config.excludedSkills;
+  check(`${team.id} 队长直接委派，队员不能被当作普通技能加载`,
+    team.plugins.some((line: any) => line.name === "dsh-cohub/lead-tools")
+    && prefix.includes("delegate({skill:") && prefix.includes("timeline_read({})")
+    && ["co-fixer", "co-explorer", "co-writer"].every(name => excluded.includes(name))
+    && !excluded.includes("co-orchestrator"));
 }
+const customTeam = buildTeamPresetDefs({
+  teams: [{ id: "queue", name: "任务组", lead: "my-lead", members: ["my-lead", "my-helper"] }],
+  customRoles: [
+    { name: "my-lead", kind: "lead", prompt: "调度" },
+    { name: "my-helper", kind: "member", prompt: "处理" },
+    { name: "old_invalid", kind: "member", prompt: "旧配置" },
+  ],
+}).find((def: any) => def.id === "cohub-team-queue");
+const excludedRoles = customTeam.plugins.find((line: any) => line.id === "tool-skill").config.excludedSkills;
+check("自定义队长保留自己的技能，过滤其他角色，跳过旧版非法名称",
+  excludedRoles.includes("my-helper") && excludedRoles.includes("co-orchestrator")
+  && !excludedRoles.includes("my-lead") && !excludedRoles.includes("old_invalid"));
 check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 技能行",
   ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-skill"].every((id) => allPluginIds.includes(id)));
 // T3 包B：纯调度队长（lead=co-orchestrator）不注册宿主原生创建入口——宿主侧未启用
@@ -128,6 +146,8 @@ check("纯调度队长不挂原生 subagent / subagent_fork",
 // 执行型队长（review 团队回退到 co-oracle，kind=member）行为不变：原生创建入口保留
 const execSample: any = defs1.find((def: any) => def.id === "cohub-team-review")!;
 const execIds = collectIds(execSample.plugins);
+check("执行型队长保留技能目录与执行工具",
+  !execIds.includes("cohub-lead-tools") && !execSample.plugins.find((line: any) => line.id === "tool-skill").config?.excludedSkills);
 check("执行型队长仍挂原生 subagent / subagent_fork",
   execIds.includes("tool-subagent") && execIds.includes("tool-subagent-fork")
   && execIds.includes("tool-subagent-control"));

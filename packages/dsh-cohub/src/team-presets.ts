@@ -17,9 +17,10 @@
 //
 // fail-soft：没有 agentPresets 服务、单个团队注册失败 → 只 warn，绝不抛（不阻断插件启动）。
 
+import { isSkillName } from "@deepseek-ai/dsh-skill";
 import { BUILTIN_TEAMS } from "./builtin-teams.ts";
 import { isDispatchOnlyPresetId, resolveRoleKind, resolveSkillSnapshot, resolveTeamLead } from "./roles.ts";
-import type { RoleOverride, RoleSpec } from "./roles.ts";
+import type { RoleOverride, RoleSpec, SkillSnapshot } from "./roles.ts";
 import type { CohubPresetDef } from "./preset-runtime";
 
 /** 最小日志接口（cordis logger 与测试 mock 都能满足） */
@@ -149,9 +150,11 @@ const EMPTY_DUTY = "（未填写职责）";
  * `[cohub/team-preset] persona skip unknown member=<name>`，不抛错——脏配置不该阻断注册。
  */
 export function buildTeamPersona(team: TeamPresetSource, members: readonly string[], lead: string, customRoles: readonly TeamPresetCustomRole[], roleOverrides: readonly RoleOverride[] = []): string {
-  // description / brief 一律取**合并后**的同一份快照（内置 + roleOverrides + customRoles），与运行时
-  // 派发层同源：否则 override 改了成员职责或队长 brief，preset persona 里仍是内置文案。
-  const snapshot = resolveSkillSnapshot({ customRoles, roleOverrides });
+  return renderTeamPersona(team, members, lead, resolveSkillSnapshot({ customRoles, roleOverrides }));
+}
+
+// 队长说明、成员职责和角色技能排除名单共用派发层的角色快照。
+function renderTeamPersona(team: TeamPresetSource, members: readonly string[], lead: string, snapshot: SkillSnapshot): string {
   const lookup = snapshot.resolve(lead);
   const brief = (lookup.ok ? (lookup.role.skill.brief ?? "") : "").trim();
 
@@ -184,6 +187,8 @@ export interface BuildTeamPresetPluginsOptions {
    * **不挂**文件 / 文件搜索 / Shell 执行工具行。缺省 false（执行型队长的行为一字不变）。
    */
   readonly leadOnly?: boolean;
+  /** 纯调度角色不能用 skill 加载队员指令。保留自己的手册及非角色技能。 */
+  readonly excludedSkills?: readonly string[];
   /**
    * true = 纯调度队长：**不挂** tool-web（外部检索一律派 co-librarian，走 cohub-subagent-readonly-net，
    * 该档位独立挂 tool-web 且 fetch:true）。缺省 false（保留，向后兼容）。
@@ -226,10 +231,14 @@ const EXEC_TOOL_LINES: readonly unknown[] = [
 export function buildTeamPresetPlugins(persona: string, options: BuildTeamPresetPluginsOptions = {}): unknown[] {
   const leadOnly = options.leadOnly === true;
   const dispatchOnly = options.dispatchOnly === true;
-  // 团队通常只加载队长 brief，自定义队长也要知道如何选择面板。
+  // 团队通常只加载队长 brief，入口和参数约束不能只写在完整技能里。
   const prefix = leadOnly
-    ? persona + "\n\n多步任务由你维护面板，队员只汇报。优先用 timeline_read 核对并复用当前目标的任务树，必要时用 timeline_tree 新建或切换。"
-      + "派发前和验收后用 timeline_tasks 更新，处理讨论后用 timeline_reply 回复，收尾用 timeline_pull 核对。"
+    ? persona + "\n\n需要查看附件、查证、修改或验证时，直接把任务派给上面列出的队员。"
+      + "单项用 delegate({skill:队员名,prompt:自包含任务书})，多项独立任务用 delegate_batch({tasks:[{id,skill,prompt},…]})。"
+      + "不要用 skill 加载队员指令，它不会启动子代理。验收每项回执，失败项单独处理，不重复派发已完成项。"
+      + "\n多步任务由你维护面板，队员只汇报。先用 timeline_read({}) 复用任务树，缺少时用 timeline_tree({action:'start',title:标题}) 创建。"
+      + "派发前和验收后用 timeline_tasks 更新，处理讨论后用 timeline_reply 回复，收尾用 timeline_pull({}) 核对。"
+      + "省略不用的参数，report 或 annotation 单独查询。面板参数有误时不要重复同一调用，继续派发或验收。"
       + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。只使用当前可见工具。"
     : persona;
   const plugins: unknown[] = [
@@ -260,8 +269,10 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
     { id: "tool-jobs", name: "@deepseek-ai/dsh-tool-jobs" },
     { id: "tool-ask-user", name: "@deepseek-ai/dsh-tool-ask-user" },
     { id: "tool-goal", name: "@deepseek-ai/dsh-tool-goal" },
-    { id: "tool-skill", name: "@deepseek-ai/dsh-tool-skill" },
+    { id: "tool-skill", name: "@deepseek-ai/dsh-tool-skill",
+      ...(leadOnly && options.excludedSkills ? { config: { excludedSkills: options.excludedSkills } } : {}) },
   ];
+  if (leadOnly) plugins.push({ id: "cohub-lead-tools", name: "dsh-cohub/lead-tools" });
   // ── 执行工具行：只有执行型队长才挂（纯调度队长拿不到 read / write / edit / shell）──
   if (!leadOnly) plugins.push(...EXEC_TOOL_LINES);
   // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（只读+Web 档位 cohub-subagent-readonly-net
@@ -299,6 +310,7 @@ function buildTeamDef(
   // 纯调度队长（co-orchestrator / co-team-lead，kind=lead）→ 不挂执行工具行；
   // 执行型队长（回退到成员，如 co-fixer 当 lead）→ 保留执行行，否则队长自己干不了活。
   const leadOnly = resolveRoleKind(lead, customRoles, roleOverrides) === "lead";
+  const snapshot = resolveSkillSnapshot({ customRoles, roleOverrides });
   const name = (typeof team.name === "string" && team.name.trim().length > 0 ? team.name.trim() : teamId);
   const description =
     `cohub 团队「${name}」：队长 ${lead || "（未指定）"}，成员 ${members.length > 0 ? members.join(", ") : "（无）"}`;
@@ -307,7 +319,11 @@ function buildTeamDef(
     name,
     description,
     order,
-    plugins: buildTeamPresetPlugins(buildTeamPersona(team, members, lead, customRoles, roleOverrides), { leadOnly, dispatchOnly }),
+    plugins: buildTeamPresetPlugins(renderTeamPersona(team, members, lead, snapshot), {
+      leadOnly, dispatchOnly,
+      // dsh-tool-skill 会拒绝包含无效名称的配置，不能让旧角色名阻断整个预设。
+      excludedSkills: leadOnly ? snapshot.names.filter(name => name !== lead && isSkillName(name)) : undefined,
+    }),
   };
 }
 

@@ -21,7 +21,7 @@ declare module "@deepseek-ai/dsh-llm" {
 
 /** 提醒正文（≤60 字）：一条可立即执行的动作指令，不解释来由 */
 export const NUDGE_TEXT = "委派结果已返回：立刻 todo_write 回写对应项状态（整表覆盖，保留未动项），再继续下一步。";
-const TIMELINE_NUDGE_TEXT = "委派结果已返回。验收后用 timeline_tasks 更新原任务的状态和依据，保留其他任务。";
+const TIMELINE_NUDGE_TEXT = "先验收各项回执，继续未完成的委派。有任务树时用 timeline_tasks 更新原任务，省略空参数。";
 
 /** 同会话注入上限：硬编码 2 次（不做配置开关——提醒过两次仍不回写，再多也只是噪音） */
 const MAX_PER_SESSION = 2;

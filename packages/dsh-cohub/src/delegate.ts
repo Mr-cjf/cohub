@@ -2070,24 +2070,29 @@ export async function buildAgentOptions(
   ctx: any,
   skillName?: string,
   onDegrade?: (note: DegradeNote) => void,
+  parent?: any,
 ): Promise<Record<string, unknown> | undefined> {
   const tier = skillTierDefaults(skillName);
-  if (!route) {
-    if (!tier) return undefined;
-    // ③' 未配置路由但该 skill 有分层默认值：只交出分层字段（provider/model 仍继承父会话）
-    ctx?.logger?.info?.(
-      "[cohub tier] " + String(skillName) + " 未配置路由，启用模型分层默认值 " + JSON.stringify(tier),
-    );
-    return { ...tier };
-  }
-  const effort = normalizeReasoningEffort(route.reasoningEffort);
+  const effort = normalizeReasoningEffort(route?.reasoningEffort);
 
-  // ② 只配强度、不配 provider：交出部分 options（provider/model 由 DSH 继承父会话）
-  if (!route.provider) {
-    // P1-2：用户没配的字段才用分层默认补（显式配置永远优先）
+  // 继承模型也要预校验。DSH 0.3 在启动子会话前就会拒绝不支持的 low 等档位。
+  // 与 parentAgentOptionsForDelegation 一样读取当前选择，不能拿创建时的旧模型覆盖用户切换。
+  if (!route?.provider) {
     const merged: Record<string, unknown> = {};
     const effectiveEffort = effort ?? normalizeReasoningEffort(tier?.reasoningEffort);
-    if (effectiveEffort) merged.reasoningEffort = effectiveEffort;
+    if (effectiveEffort) {
+      const current = parent?.model?.current?.() ?? parent?.options;
+      const support = current?.provider && current?.model
+        ? await resolveReasoningEffortSupport(current.provider, current.model, effectiveEffort, ctx)
+        : undefined;
+      if (support?.supported !== false) merged.reasoningEffort = effectiveEffort;
+      else if (effort) notifyRouteDegrade(onDegrade, {
+        id: "route-effort",
+        what: "推理强度未生效",
+        effect: "已忽略该强度，子代理继承父会话设置",
+        reason: `父模型 ${current.provider}/${current.model} 不支持推理强度 ${effort}`,
+      });
+    }
     if (typeof tier?.maxTokens === "number") merged.maxTokens = tier.maxTokens;
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
@@ -2741,7 +2746,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
 
   return defineTool({
     name: "delegate",
-    description: "委派单一子代理：按 skill 路由模型并注入角色指令后运行。"
+    description: "委派单一子代理：直接传队员名和任务书，自动注入角色指令并执行，无需先调用 skill 工具。"
       + "background：true=强制后台返 jobId；false=强制前台；缺省=按配置。",
 
     parameters: {
@@ -2868,6 +2873,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         ctx,
         skill.name,
         (note) => upsertDegradeNote(degradeNotes, note),
+        parent,
       );
 
       // ④a' 模型身份（只读元数据）：取本次实际交给 startActivation 的 spec.agentOptions，

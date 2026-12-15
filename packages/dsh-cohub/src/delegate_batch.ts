@@ -639,7 +639,7 @@ export function createDelegateBatchTool(
       // 路由解析先做：模型身份要随「起点记录」一起上报（只读元数据，绝不编造）。
       // 该步被中断 / 抛错时尚未真正派发，故不产生 start 记录 —— 与前台「spawn 前才记 starting」一致。
       const agentOptions = await raceInterrupt(buildAgentOptions(
-        input.route, ctx, input.skillName, (note) => upsertDegradeNote(input.taskNotes, note),
+        input.route, ctx, input.skillName, (note) => upsertDegradeNote(input.taskNotes, note), input.parent,
       ));
       officeAttemptModel = resolveActivationModel(agentOptions, input.route);
       try {
@@ -1375,7 +1375,7 @@ export function createDelegateBatchTool(
   return defineTool({
     name: "delegate_batch",
     description: "并发执行多个子代理任务：一次调用并行派发 N 个无依赖任务，返回各自结果。"
-      + "每项 skill/prompt 必填，单批默认 5（上限 20），不重试。"
+      + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批默认 5（上限 20），不重试。"
       + "background:true 时改为「每项各自注册一个独立后台 job」并立即返回各自 jobId（默认等完成通知；缺正文再非阻塞读一次 job_output），不等结果；"
       + "省略/false 保持前台等待结果。",
 
@@ -1718,6 +1718,7 @@ export function createDelegateBatchTool(
               ctx,
               skill.name,
               (note) => upsertDegradeNote(taskNotes, note),
+              parent,
             );
             // 模型身份（只读元数据）：取本次实际交给 startActivation 的 spec.agentOptions，
             // 不含 endpoint / API key / token / 完整配置；派生不出就按 inherited-unresolved 记。
