@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.37**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.38**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -98,6 +98,8 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 `co-orchestrator` 负责拆分任务、委派、跟踪进度和验收。开发团队、写作团队和自定义团队的纯调度队长都可以维护任务面板。
 
+- 查看附件、查证或改动文件时，队长用 `delegate` 派给一名队员，多项独立任务用 `delegate_batch` 并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
+- 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
 - 启用 Timeline 时，主代理用 `timeline_read` 读取已有计划，用 `timeline_tree` 创建或切换任务树，用 `timeline_tasks` 更新进度，用 `timeline_reply` 回复讨论，最后用 `timeline_pull` 核对剩余任务。恢复会话时可继续原任务树。
 - 未启用 Timeline 时，主代理用 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 优先提醒更新 Timeline，同一任务只记录一次。
 - 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。
