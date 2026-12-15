@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.35**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.36**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -25,12 +25,16 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ### 1. 前置条件
 
-宿主 DSH ≥ `0.2.2-rc.1`（`@deepseek-ai/dsh-*` peer 依赖声明为 `^0.2.2-rc.1`，等价于 `>=0.2.2-rc.1 <0.3.0-0`；低于此版本时 npm 会因 peer 冲突拒绝安装，属预期行为）。不支持 DSH 0.1，以及 0.2.0 / 0.2.1 系列。
+支持的 DSH 版本范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2`。`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖使用相同范围。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
-- `0.2.2-rc.1` 是 prerelease，版本走 npm dist-tag `next`（2026-11-04 发布）；宿主自身要求 **Node ≥ 24.9.0**（`engines.node`），本地构建/运行前请先对齐 Node 版本。本包不单独声明 `engines.node`，Node 门槛以宿主为准。
+- Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
 
 ### 2. 安装
+
+桌面版在插件管理中安装或更新 `dsh-cohub`。如果升级到 DSH `0.3.0-rc.2` 后只剩内置预设，请将插件更新到 `0.13.36` 或更高的兼容版本，按宿主提示重新加载。
+
+Web 版使用以下命令安装。
 
 ```bash
 dsh plugin --profile web add dsh-cohub
@@ -57,9 +61,9 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ### 3. 选择工作模式
 
-- **`co-orchestrator`**：纯调度，自己不动手，只委派子代理——适合长链调度、多模型共识。
-- **`cohub-cordis`**：标准模式全工具面 + 中文身份 + 组合创作技能——适合直接动手、插件开发。
-- preset 在会话首个 turn 后即锁定，切换需新建会话。
+- **开发团队**（`co-orchestrator`）由主代理调度专职子代理，适合软件开发、代码审查和多模型共识。
+- **写作团队**（`cohub-team-writing`）负责提纲、撰写和编辑。
+- 标为「内部」的预设由 CoHub 自动使用。会话首次发送消息后，切换预设需要新建会话。
 
 ## 办公室视图（Office）
 
@@ -76,11 +80,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ### 4. 验证安装
 
-重启 DSH 后确认三点：
-
-1. 技能列表中能看到全部 `co-*` / cohub 相关技能；
-2. 设置页出现「CoHub 代理模型」区块；
-3. preset 选择器里能看到 `co-orchestrator` 与 `cohub-cordis`；若看不到，说明 preset 未安装，见下文「工作模式与 preset」的手动兜底步骤。
+插件加载后，打开「设置 → CoHub 代理」查看团队。在「设置 → Agent 预设 → 自定义」中，默认配置会显示两个团队和五个内部预设。新建会话即可选择「开发团队」或「写作团队」。如果只看到内置模式，请先在插件管理中检查 CoHub 是否启用，以及宿主是否报告版本不兼容。
 
 ### 5. 首次调用
 
@@ -100,7 +100,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
-若 preset 未出现（例如本地源码开发、或想手动摆放），可兜底执行：
+若本地开发工具需要预设的目录副本，可用以下命令复制。此操作无法解决宿主拒绝加载插件的问题。
 
 ```bash
 mkdir -p ~/.dsh/.agent-presets/co-orchestrator
@@ -114,7 +114,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包 peer 要求的 `^0.2.2-rc.1` 已涵盖该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -398,11 +398,9 @@ graphify:
 
 ## 兼容性
 
-宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/dsh-*` peer 声明为 `^0.2.2-rc.1`；`@deepseek-ai/cordis`
-peer `^4.0.1` / `schemastery` peer `^3.18.4` **保持不变**——这两个区间已覆盖宿主内置的 cordis 4.1.0 与
-schemastery 3.19.0（非 prerelease，无 prerelease 元组匹配问题，故不需要随宿主一起抬）。
-测试 devDependencies **精确固定** `4.1.0` / `3.19.0`（与宿主内置一致；`@deepseek-ai/dsh-*` 侧则精确固定
-`0.2.2-rc.1`，与 peer 下限同版）——lock 解析到最新不代表宿主实测，以宿主为准：
+宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0` 和 `^3.19.0`。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页。
+注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
 - **0.1 的 settings namespace 机制已移除**：`installSettingsSection` / `settingsNamespace` 在
   dsh-settings 0.2 已删除。本插件不再注册 `cohub` namespace，改为 Config 的三个动态字段标

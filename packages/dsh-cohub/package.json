@@ -1,7 +1,7 @@
 {
   "name": "dsh-cohub",
-  "version": "0.13.35",
-  "description": "DeepSeek Assistant 版 CoHub：中文智能体编排——用户可选 2 种工作模式（co-orchestrator 纯调度 / cohub-cordis 创造模式）+ 13 个专职代理技能 + 多模型共识；另由 cohub-subagent-readonly / cohub-subagent-write 两个支撑 preset 实现子代理读写硬隔离（共 4 个 preset）",
+  "version": "0.13.36",
+  "description": "DeepSeek Harness 版 CoHub 中文智能体编排插件，内置开发团队和写作团队，支持自定义团队、多模型共识与子代理读写权限隔离。",
   "type": "module",
   "engines": {
     "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2"
