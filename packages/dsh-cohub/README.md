@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.36**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.37**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -96,7 +96,11 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ### co-orchestrator（纯调度）
 
-`presets/co-orchestrator/` 提供调度者主代理身份（persona + 调度工具面：subagent/fork/workflow/skill/todo/jobs/ask-user/goal + compaction）。
+`co-orchestrator` 负责拆分任务、委派、跟踪进度和验收。开发团队、写作团队和自定义团队的纯调度队长都可以维护任务面板。
+
+- 启用 Timeline 时，主代理用 `timeline_read` 读取已有计划，用 `timeline_tree` 创建或切换任务树，用 `timeline_tasks` 更新进度，用 `timeline_reply` 回复讨论，最后用 `timeline_pull` 核对剩余任务。恢复会话时可继续原任务树。
+- 未启用 Timeline 时，主代理用 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 优先提醒更新 Timeline，同一任务只记录一次。
+- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
@@ -470,7 +474,7 @@ npm run audit -- <sessionDir> [--rules <json>] [--rules-file <path>] [--json <ou
 | 12 个 agent 注册（双重注册 + config hook） | runtime skills（本插件 apply 时注册） |
 | 中文注入 experimental.chat.system.transform | ctx.systemPrompt.section |
 | task 工具 + 并行派发 | DSH 原生 subagent 工具（后台/续聊） |
-| todowrite | DSH 原生 todo_write |
+| todowrite | DSH 原生 Timeline 任务面板，兼容 `todo_write` |
 | Background Job Board（消息注入） | DSH 原生 job board（删除） |
 | ContextEngine 上下文提取 | subagent_fork 继承会话（删除） |
 | council_session 工具 | workflow 并行 + provider/model 覆盖 |
