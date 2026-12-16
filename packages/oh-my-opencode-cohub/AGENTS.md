@@ -81,6 +81,8 @@ grep -n '@opencode-ai/plugin' dist/v2/index.js
 
 ## 关键架构约定
 
+**主代理工具权限**见[仓库 OpenCode 开发规范第 5 节](../../.rules/05-opencode-plugin-dev.md#5-主代理的工具权限)。两位主代理都须保留原生委派、任务控制和宿主提供的会话工具。`acp_status` 与 `compress` 管理当前会话，不能转给子代理。工具变更需同步 `src/orchestrator-task-scope.ts`、两份主代理提示词和独立契约测试，验证请求工具表和执行前检查一致。
+
 - **双入口共包**：`exports["."]`（1.x，默认导出是 `(input, options) => Hooks` 函数）与 `exports["./server"]`（2.x，默认导出是 `{ id, setup }`）并存。2.x 优先解析 `./server`，1.x 只读根导出。**改任何一侧都要确认另一侧仍可加载**
 - **2.x 不重写编排逻辑**：`src/v2/` 只负责把 v2 的 `ctx` 翻译成 v1 形状，然后复用 `src/index.ts` 的工厂。业务模块（context / orchestration / task-manager / tools）保持单一实现
 - **工具必须产出中立形状**：`src/tools/*` 只导出 `PortableToolDefinition`（`{ description, args, execute }`），由入口层分别包装。**禁止在工具模块里直接 import 宿主包**——2.x 不装 `@opencode-ai/plugin`，静态导入会让整个模块图解析失败

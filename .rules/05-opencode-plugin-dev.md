@@ -99,13 +99,22 @@ v1 Hooks 共计 **21 个属性**：18 个函数式 hook + 3 个对象槽。
 `experimental.chat.messages.transform` 必须对 user 消息做**空 content 防御**：parts 为空或无 text part 时补齐至少一个 text part，否则 API 报 empty content。
 证据：`src/index.ts:724-797`。
 
-### 5. 权限策略：反向 deny + 少数 allow
+### 5. 主代理的工具权限
 
-- `co-council` → `council_session: 'allow'`，其余（含 `close_job`）deny。
-- `co-orchestrator` / `co-orchestrator-gpt` → `close_job: 'allow'`，其余（含 `council_session`）deny。
-- 其他代理两者都 deny。
+`co-orchestrator` 和 `co-orchestrator-gpt` 共用以下清单。主代理负责调度和管理自己的会话。宿主或插件提供下表工具、且用户允许时，主代理必须能看到并直接调用它们。
 
-证据：`src/index.ts:659-682`（运行时权限分支）+ `src/tools/job-control.ts:70-73`（工具层纵深防御），权限由显式白名单维护；新增同角色变体必须同步。
+| 用途 | 必须保留的工具 | 边界 |
+|---|---|---|
+| 原生委派 | 1.x `task`，2.x `subagent` | 从实际注册的 `subagent` 派生队员名单。禁止委派给自己、另一位主代理或外部代理 |
+| 任务控制 | `close_job` | 仅主代理可取消指定任务。带扩展委派的构建还须保留已注册的 `delegate`、`delegate_status`、`delegate_cancel` |
+| 交互与待办 | `question`、`todowrite` | 由宿主提供。缺少待办工具时用消息记录进度 |
+| 当前会话压缩 | `acp_status`、`compress` | 由 ACP 提供。主代理可自行查范围和提交摘要。子会话有独立历史，不得代压主会话 |
+
+- 以 `src/orchestrator-task-scope.ts` 的 `CAPTAIN_SUPPORT_TOOLS` 为辅助工具清单，原生委派单独按队员授权。先通配拒绝，再按精确名称放行。交互、待办与压缩保留用户的 `deny`、`ask` 和旧版 `tools` 禁用配置。未安装 ACP 时不得注入假工具或报告已压缩。
+- 文件读写、代码搜索、命令、网页查询、Code Mode 的 `execute` 和未列出的插件或 MCP 工具均须委派。禁止按 `acp_*`、`*compress*` 或插件前缀放行。`council_session` 仅限 `co-council`。主代理规则不得覆盖队员的权限。
+- **OpenCode 2.x 的 ACP 特殊边界**：ACP 用 `options.permission: "allow"` 注册 `acp_status`、`compress` 等工具，宿主在 CoHub 的 `context` 钩子之前按这个 action 过滤工具快照；而 ACP 执行器不会按工具名自动调用 `permission.assert`。因此 `applyCaptainScope` 必须保留 `permission.allow = 'allow'` 使该 action 可达，并继续用精确工具名做工具表与执行拦截。CoHub 的 `execute.before` 还必须对 `acp_status`、`compress` 以精确工具名调用宿主 `ctx.permission.assert`（`sessionID`、`agent`、`action`、`resources: ['*']`），才能让用户的 `deny`/`ask` 在 2.x 真正生效；仅写 `permission[name]` 不足以约束 ACP。不要改成 `permission['*']='allow'`，也不要按前缀放行。回归测试须同时覆盖 action `"allow"` 可达、精确名单收窄、用户拒绝阻断和真实宿主压缩。
+- 增删工具时写明用途、提供方和权限边界，更新上表、两个主代理的 Markdown 提示词与独立测试预期。勿从实现清单生成测试期望。同步核验 1.x 的 `hooks.agent` 和重复执行的 `config`，以及 2.x 的权限转换、`session.context` 工具表与 `execute.before`。既要测主代理能调用，也要测未安装、用户禁用、相似名称和越权操作。
+- 在 `packages/oh-my-opencode-cohub` 运行 `npm run build`，再执行 `bun test ./src/orchestrator-task-scope.test.ts ./src/v2/captain-scope-v2.test.ts ./src/v2/setup-guard.test.ts ./src/prompts/routing.test.ts`。以上测试也属于 `npm run test` 的常规检查。
 
 ### 6. dispose 必须清理定时器
 
@@ -142,7 +151,7 @@ v1 Hooks 共计 **21 个属性**：18 个函数式 hook + 3 个对象槽。
 3. **`src/index.ts` 四处**：`import`（`:3-15`）、`CHINESE_PROMPTS`（`:42-56`）、`agents` 数组（`:201-266`）、`loadFileOverrides` 的 `agentNames`（`:72-76`）
 4. **`src/tui.ts:41-54`** 的 `DEFAULT_AGENTS()`
 5. **运行构建**（`npm run build`）
-6. **权限白名单**：`src/index.ts:659-682`（运行时权限分支）+ `src/tools/job-control.ts:70-73`（工具层纵深防御）
+6. **权限白名单**遵循第 5 节。同步 `src/orchestrator-task-scope.ts`、`src/index.ts`、`src/v2/captain-guard.ts` 和对应工具的身份校验
 7. **CLI 模板**：`src/cli/config-io.ts:245-259`（`TEMPLATE_AGENTS`）+ `:394-408`（`agentSpecs`）
 
 权限由显式白名单维护，**新增同角色变体（如 `co-orchestrator-gpt`）必须同步**上述第 6、7 处，不能依赖"按代理名自动处理"。
