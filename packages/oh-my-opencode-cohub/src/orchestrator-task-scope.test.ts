@@ -18,6 +18,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CAPTAIN_AGENTS,
+  CAPTAIN_SUPPORT_TOOLS,
   applyCaptainScope,
   buildCaptainTaskPermission,
   isCaptain,
@@ -82,11 +83,15 @@ describe('listTeamMembers（从注册定义派生队员名单）', () => {
 });
 
 describe('队长可选工具遵循用户配置', () => {
+  test('完整辅助工具清单与开发规范一致', () => {
+    expect([...CAPTAIN_SUPPORT_TOOLS].sort()).toEqual(['question', 'todowrite', 'acp_status', 'compress', 'close_job'].sort());
+  });
+
   test('通配 deny 和 ask 不会被默认 allow 覆盖', () => {
     for (const effect of ['deny', 'ask']) {
       const config = { permission: { '*': effect } };
       applyCaptainScope(config, { '*': 'deny' });
-      for (const name of ['question', 'todowrite']) {
+      for (const name of ['question', 'todowrite', 'acp_status', 'compress']) {
         expect(config.permission[name]).toBe(effect);
         expect(config.tools[name]).toBe(effect !== 'deny');
       }
@@ -178,7 +183,7 @@ function assertDispatchOnly(cfg, captain) {
     assert.equal(permission[name], 'deny', captain + ' 不应授权 ' + name);
     assert.equal(tools[name], false, captain + ' 不应打开旧开关 ' + name);
   }
-  for (const name of ['todowrite', 'close_job']) {
+  for (const name of ['todowrite', 'acp_status', 'compress', 'close_job']) {
     assert.equal(permission[name], 'allow', captain + ' 缺少调度能力 ' + name);
     assert.equal(tools[name], true);
   }
@@ -287,6 +292,20 @@ async function runConfigHook() {
   assert.equal(cfg.agent['co-fixer'].permission.bash, 'allow', '队员既有 bash 授权应保留');
   assert.equal(cfg.agent['co-fixer'].permission.edit, 'allow', '队员既有 edit 授权应保留');
   assert.equal(cfg.agent['co-fixer'].permission.task, undefined, '队员不应被注入 task 限制');
+
+  const restricted = { agent: {
+    'co-orchestrator': { tools: { compress: false, acp_status: false } },
+    'co-orchestrator-gpt': { permission: { 'acp_*': 'deny', compress: 'ask' } },
+  } };
+  await hooks.config(restricted);
+  await hooks.config(restricted);
+  for (const captain of CAPTAINS) {
+    const { permission, tools } = restricted.agent[captain];
+    assert.equal(permission.acp_status, 'deny');
+    assert.equal(tools.acp_status, false);
+    assert.equal(permission.compress, captain === 'co-orchestrator' ? 'deny' : 'ask');
+    assert.equal(tools.compress, captain !== 'co-orchestrator');
+  }
 
   const legacy = { agent: {
     'co-orchestrator': { tools: { question: false, todowrite: false } },

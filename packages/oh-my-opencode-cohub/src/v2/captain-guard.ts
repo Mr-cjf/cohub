@@ -19,7 +19,7 @@
  */
 import { CAPTAIN_SUPPORT_TOOLS, CAPTAIN_WORK_TOOLS, isCaptain } from '../orchestrator-task-scope';
 
-/** 只向队长展示调度工具。按工具名过滤也覆盖了 MCP 和 Code Mode 的 execute 入口。 */
+/** 工具表与执行前检查共用精确名单。调度和主会话管理之外的工具都交给队员。 */
 const CAPTAIN_TOOLS = new Set<string>(['subagent', ...CAPTAIN_SUPPORT_TOOLS]);
 
 export function isCaptainTool(name: string): boolean {

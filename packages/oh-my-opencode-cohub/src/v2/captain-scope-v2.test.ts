@@ -138,10 +138,26 @@ describe('applyAgentDefinition 权限合并（队长委派边界）', () => {
     applyCaptain(draft);
     const rules = perms(draft);
     expect(rules.some((r) => r.action === 'read' && r.resource === 'src/*')).toBe(false);
-    for (const name of ['read', 'grep', 'glob', 'execute', 'mcp_search']) {
+    for (const name of ['read', 'grep', 'glob', 'execute', 'mcp_search', 'compress_file', 'acp_other']) {
       expect(evaluate(rules, name, 'src/x.ts')).toBe('deny');
     }
-    for (const name of ['close_job', 'question', 'todowrite']) {
+    for (const name of ['close_job', 'question', 'todowrite', 'acp_status', 'compress']) {
+      expect(evaluate(rules, name, '*')).toBe('allow');
+    }
+  });
+
+  test('ACP 宿主权限 action "allow" 可达，其他 action 仍拒绝', () => {
+    const draft = makeDraft();
+    applyCaptain(draft);
+    const rules = perms(draft);
+    // ACP 在 OpenCode V2 注册工具时把 options.permission 写成字面量 "allow"。
+    // 宿主快照会在 CoHub context 钩子之前按这个 action 过滤，因此它必须可达；
+    // 可见性仍由 CAPTAIN_SUPPORT_TOOLS 的精确工具名白名单控制，不能放开任意 action。
+    expect(evaluate(rules, 'allow', '*')).toBe('allow');
+    for (const action of ['read', 'grep', 'execute', 'acp_other', 'mcp_search']) {
+      expect(evaluate(rules, action, '*')).toBe('deny');
+    }
+    for (const name of ['acp_status', 'compress']) {
       expect(evaluate(rules, name, '*')).toBe('allow');
     }
   });
