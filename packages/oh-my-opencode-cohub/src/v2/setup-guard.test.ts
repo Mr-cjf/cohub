@@ -42,7 +42,7 @@ async function checkAsync(name, fn) {
 
 /** 构造最小 v2 上下文，捕获宿主侧注册的回调 */
 function makeCtx(opts = {}) {
-  const captured = { evaluate: null, tools: [], hooks: [] };
+  const captured = { evaluate: null, tools: [], hooks: [], asserts: [] };
   const ctx = {
     location: { directory: os.tmpdir() },
     agent: { transform: async (fn) => { fn({ list: () => [], get: () => undefined, update: () => {}, default: () => {} }); } },
@@ -56,6 +56,10 @@ function makeCtx(opts = {}) {
     },
     permission: opts.noPermission ? undefined : {
       hook: async (name, fn) => { if (name === 'evaluate') captured.evaluate = fn; },
+      assert: async (input) => {
+        captured.asserts.push(input);
+        if (opts.assert) return opts.assert(input);
+      },
     },
   };
   return { ctx, captured };
@@ -194,24 +198,65 @@ await checkAsync('文件读取仅队员保留原权限', async () => {
 
 await checkAsync('请求工具表仅队长收窄，直接调用也会被拒绝', async () => {
   const before = captured.tools.find(t => t.name === 'hook:execute.before').execute;
-  const work = ['read', 'grep', 'glob', 'shell', 'edit', 'execute', 'webfetch', 'mcp_search', 'cohub_graph_query'];
-  const dispatch = ['question', 'todowrite', 'subagent', 'close_job'];
+  const work = ['read', 'grep', 'glob', 'shell', 'edit', 'execute', 'webfetch', 'mcp_search', 'cohub_graph_query',
+    'compress_file', 'acp_other', 'mcp__bili__compress', 'decompress', 'council_session'];
+  const dispatch = ['question', 'todowrite', 'subagent', 'close_job', 'acp_status', 'compress'];
   for (const agent of ['co-orchestrator', 'co-orchestrator-gpt', 'co-explorer', 'build']) {
     const captain = agent.startsWith('co-orchestrator');
     const names = [...dispatch, ...work];
     const tools = Object.fromEntries(names.map(name => [name, { description: name }]));
-    const subagent = tools.subagent;
+    const original = { ...tools };
     await captured.context({ agent, tools });
     assert.deepEqual(Object.keys(tools), captain ? dispatch : names);
-    assert.equal(tools.subagent, subagent);
-    await before({ agent, tool: 'subagent', input: { agent: 'co-explorer' } });
+    for (const tool of dispatch) {
+      assert.equal(tools[tool], original[tool]);
+      const input = tool === 'subagent' ? { agent: 'co-explorer' } : tool === 'compress' ? { content: 'm00001–m00003 摘要' } : {};
+      await before({ agent, tool, sessionID: 's-' + agent, input });
+    }
+    const withoutACP = { subagent: original.subagent };
+    await captured.context({ agent, tools: withoutACP });
+    assert.deepEqual(Object.keys(withoutACP), ['subagent']);
     for (const tool of work) {
       const call = () => before({ agent, tool, input: {} });
-      if (captain) await assert.rejects(call, /主代理只能调度/);
+      if (captain) await assert.rejects(call, /主代理不能直接使用/);
       else await call();
     }
   }
   assert.equal(captured.tools.find(t => t.name === 'close_job').options.codemode, false);
+  assert.deepEqual(
+    captured.asserts.filter(a => a.action === 'acp_status' || a.action === 'compress')
+      .map(a => a.agent + ':' + a.action).sort(),
+    [
+      'build:acp_status', 'build:compress',
+      'co-explorer:acp_status', 'co-explorer:compress',
+      'co-orchestrator-gpt:acp_status', 'co-orchestrator-gpt:compress',
+      'co-orchestrator:acp_status', 'co-orchestrator:compress',
+    ],
+  );
+  for (const call of captured.asserts) {
+    assert.deepEqual(call.resources, ['*']);
+    assert.equal(typeof call.sessionID, 'string');
+  }
+});
+
+await checkAsync('ACP 会话工具执行前按精确工具名求值：用户拒绝直接阻断', async () => {
+  const { captured: c3 } = await boot({
+    get: async () => ({ agent: 'co-orchestrator' }),
+    assert: async (input) => {
+      if (input.action === 'compress') throw new Error('Permission compress denied by user');
+    },
+  });
+  const before = c3.tools.find(t => t.name === 'hook:execute.before').execute;
+  for (const agent of ['co-orchestrator', 'co-fixer']) {
+    await assert.rejects(
+      () => before({ agent, tool: 'compress', sessionID: 's1', input: { content: 'm00001–m00002 摘要' } }),
+      /denied by user/,
+    );
+  }
+  assert.deepEqual(
+    c3.asserts.filter(a => a.action === 'compress').map(a => a.agent),
+    ['co-orchestrator', 'co-fixer'],
+  );
 });
 
 // ---------- 3) tool.transform：council_session 的包装存在且身份缺失仍被拒 ----------

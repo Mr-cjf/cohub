@@ -34,9 +34,19 @@ export function isCaptain(name: string): boolean {
   return (CAPTAIN_AGENTS as readonly string[]).includes(name);
 }
 
-/** 两代宿主共用的调度辅助工具。原生委派单独按队员名授权（v1 task / v2 subagent）。 */
+/**
+ * 由 ACP 插件注册、自主会话管理的工具。ACP 在 OpenCode V2 里把宿主权限 action
+ * 标成字面量 `"allow"`，因此除了 V1 的 `permission`/`tools` 继承，V2 调用前还必须
+ * 按精确工具名调用宿主 `permission.assert`，否则用户的 `compress: deny/ask` 会被绕过。
+ */
+export const CAPTAIN_ACP_SESSION_TOOLS = ['acp_status', 'compress'] as const;
+
+/** 主会话自行管理交互、待办和压缩。只保留宿主实际提供且用户允许的工具。 */
+const CAPTAIN_SESSION_TOOLS = ['question', 'todowrite', ...CAPTAIN_ACP_SESSION_TOOLS] as const;
+
+/** 两代宿主共用，原生委派另按队员授权。变更时同步 .rules/05-opencode-plugin-dev.md 和契约测试。 */
 export const CAPTAIN_SUPPORT_TOOLS = [
-  'question', 'todowrite', 'close_job',
+  ...CAPTAIN_SESSION_TOOLS, 'close_job',
 ] as const;
 
 /** 显式关闭旧宿主的常用工具开关，并让 v2 同名动作在权限求值时也受控。 */
@@ -61,7 +71,7 @@ function optionalToolPermission(source: Record<string, unknown>, name: string): 
 }
 
 /**
- * hooks.agent 和 config 合并后共用同一份规则。通配拒绝在前，唯一的例外是调度工具。
+ * hooks.agent 和 config 合并后共用同一份规则。先通配拒绝，再按名称保留调度和主会话工具。
  * 不展开用户的任意工具授权，避免后置的通配模式或新装的 MCP 工具重新开放工作能力。
  */
 export function applyCaptainScope(
@@ -76,13 +86,18 @@ export function applyCaptainScope(
     tools[name] = false;
   }
   for (const name of CAPTAIN_SUPPORT_TOOLS) {
-    // 保留用户对交互、待办工具的限制，插件自有的调度工具沿用原有授权。
-    const optional = name === 'question' || name === 'todowrite';
+    const optional = CAPTAIN_SESSION_TOOLS.some(tool => tool === name);
     permission[name] = optional ? optionalToolPermission(source, name) : 'allow';
     tools[name] = permission[name] !== 'deny';
   }
   permission.task = task;
   tools.task = true;
+  // OpenCode 2.x 的 ACP 插件把 acp_status/compress 等工具的宿主权限 action 标成字面量
+  // `"allow"`（`options.permission`），宿主的工具快照在 CoHub context 钩子之前就按
+  // action 过滤整件工具。上面的通配 deny 会把 `"allow"` 一并遮掉，导致主代理还没轮到
+  // 精确名单检查就看不到这两个工具。这里只让该 action 可达；工具名仍由
+  // `CAPTAIN_SUPPORT_TOOLS`（context 裁剪 + execute.before）精确限制，绝不放开任意工具。
+  permission.allow = 'allow';
   config.permission = permission;
   config.tools = tools;
 }

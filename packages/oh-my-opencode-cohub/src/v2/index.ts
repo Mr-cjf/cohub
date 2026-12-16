@@ -31,7 +31,7 @@ import { watchConfigFiles } from './hot-reload';
 import { setEffectiveRefreshPermission } from '../graphify/roles';
 import { applyCaptainGuardHook, isCaptainTool } from './captain-guard';
 import { withResolvedCallerAgent } from './tool-caller';
-import { listTeamMembers, isCaptain } from '../orchestrator-task-scope';
+import { CAPTAIN_ACP_SESSION_TOOLS, listTeamMembers, isCaptain } from '../orchestrator-task-scope';
 import {
   USER_CONFIG_PATH,
   PROJECT_CONFIG_RELATIVE,
@@ -89,6 +89,13 @@ interface V2Context {
   };
   permission?: {
     hook: (name: 'evaluate', fn: (input: unknown) => unknown) => Promise<unknown>;
+    /** 按会话的实际规则求值（deny 拒绝、ask 等待用户、allow 放行） */
+    assert?: (input: {
+      sessionID: string;
+      agent?: string;
+      action: string;
+      resources: string[];
+    }) => Promise<unknown>;
   };
 }
 
@@ -133,6 +140,7 @@ interface V1Hooks {
    */
   reloadConfig?: (projectDir?: string) => Record<string, AgentOverride>;
 }
+
 interface V1ToolInput {
   tool: string;
   sessionID: string;
@@ -483,11 +491,26 @@ export function createV2Plugin(): V2PluginDefinition {
       // v1 的 callID ↔ v2 的 id；v1 的 output.args ↔ v2 可变的 input
       if (hooks['tool.execute.before'] && ctx.tool) {
         const before = hooks['tool.execute.before'];
+        const acpSessionTools = new Set<string>(CAPTAIN_ACP_SESSION_TOOLS);
         await ctx.tool.hook('execute.before', async (raw) => {
           const e = raw as { agent?: string; tool: string; sessionID: string; id: string; input: unknown };
           // 宿主在直接调用和 Code Mode 内部调用前都会给出本次调用的真实 agent。
           if (e.agent && isCaptain(e.agent) && !isCaptainTool(e.tool)) {
-            throw new Error(`主代理只能调度，不能直接使用 ${e.tool}。请通过 subagent 委派给对应队员。`);
+            throw new Error(`主代理不能直接使用 ${e.tool}。主代理仅可调度和管理当前会话，项目工作请通过 subagent 委派给对应队员。`);
+          }
+          // ACP 工具把宿主 action 写成字面量 `"allow"`，宿主快照只看 action，不会按工具名
+          // 自动检查用户的 compress/acp_status 规则，ACP 执行器也不调用 permission.assert。
+          // 这里按当前会话补做精确工具名的权限求值：allow 立即放行，deny 抛错，ask 进入宿主审批。
+          if (acpSessionTools.has(e.tool)) {
+            if (typeof ctx.permission?.assert !== 'function') {
+              throw new Error(`无法确认用户是否允许主代理使用 ${e.tool}：当前 OpenCode 不提供 permission.assert。`);
+            }
+            await ctx.permission.assert({
+              sessionID: e.sessionID,
+              ...(e.agent ? { agent: e.agent } : {}),
+              action: e.tool,
+              resources: ['*'],
+            });
           }
           const args = (e.input && typeof e.input === 'object' ? e.input : {}) as Record<string, unknown>;
           await before(

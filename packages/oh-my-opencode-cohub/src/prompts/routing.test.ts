@@ -23,17 +23,21 @@ const explorer = readPrompt('explorer');
 const fixer = readPrompt('fixer');
 
 describe('主代理纯调度禁止条款（完整保留）', () => {
-  test('角色开头禁止使用文件/代码工具，仅允许调度工具', () => {
-    expect(orchestrator).toContain('绝不亲自使用任何文件/代码操作工具');
+  test('两位主代理都能管理本会话，文件和代码工作仍须委派', () => {
     for (const prompt of [orchestrator, orchestratorGpt]) {
-      expect(prompt).toContain('只用调度工具');
+      expect(prompt).toContain('绝不亲自使用任何文件/代码操作工具');
+      for (const tool of ['question', 'todowrite', 'close_job', 'acp_status', 'compress']) {
+        expect(prompt).toContain('`' + tool + '`');
+      }
+      expect(prompt).toContain('直接调用 `compress`');
+      expect(prompt).not.toContain('所有工具操作必须委派');
       expect(prompt).toContain('OpenCode 2.x 调用 `subagent`，用 `agent`');
       expect(prompt).toContain('OpenCode 1.x 调用 `task`，用 `subagent_type`');
     }
   });
 
-  test('critical 规则 2 禁止委派无例外，且无主代理轻量只读例外', () => {
-    expect(orchestrator).toContain('所有工具操作必须委派——无例外');
+  test('规则 2 不允许主代理自行处理轻量只读操作', () => {
+    expect(orchestrator).toContain('文件和代码操作必须委派');
     expect(orchestrator).toContain('Orchestrator 禁止使用任何文件/代码操作工具');
     // 已撤回的"主代理轻量只读直达"不得残留为例外
     expect(orchestrator).not.toContain('轻量只读');
@@ -252,9 +256,10 @@ describe('GPT 专用 orchestrator 变体（co-orchestrator-gpt）', () => {
     expect(orchestratorGpt).toContain('全面');
   });
 
-  test('纯调度约束：绝不亲自使用任何文件/代码操作工具，仅用调度工具', () => {
+  test('GPT 主代理把查文件交给队员，直接管理当前会话', () => {
     expect(orchestratorGpt).toContain('绝不亲自使用任何文件/代码操作工具');
-    expect(orchestratorGpt).toContain('调度工具');
+    expect(orchestratorGpt).toContain('@co-explorer 查文件');
+    expect(orchestratorGpt).toContain('主代理直接管理当前会话');
   });
 
   test('原 DS orchestrator 不含 GPT 专属短语（分诊交给 co-planner）', () => {
