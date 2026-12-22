@@ -1,0 +1,90 @@
+{
+  "name": "dsh-cohub-office",
+  "version": "0.1.0",
+  "description": "CoHub 办公室插件：把 CoHub 委派生命周期（cohubLifecycle）投影为可浏览的办公室面板与官方右侧栏 tab；首期仅支持 CoHub 委派事件。",
+  "type": "module",
+  "engines": {
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2"
+  },
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./client": {
+      "default": "./lib/client.js"
+    }
+  },
+  "files": [
+    "lib",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "assets.generated.json",
+    "scripts/save-office-local-assets.mjs",
+    "vendor/claude-office/LICENSE",
+    "vendor/claude-office/NOTICE.md",
+    "vendor/claude-office/UPSTREAM.md",
+    "vendor/claude-office/PATCHES.md",
+    "vendor/claude-office/public"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-home-paths && bun run scripts/build-office-upstream.js && bun run scripts/build-client.js",
+    "build:server": "bun build src/index.ts --outdir lib --target node --format esm --external @deepseek-ai/cordis --external @deepseek-ai/schemastery --external @deepseek-ai/dsh-home-paths",
+    "build:office": "bun run scripts/build-office-upstream.js",
+    "build:client": "bun run scripts/build-client.js",
+    "gen-assets": "node scripts/gen-office-assets.mjs",
+    "typecheck": "bun run typecheck:src && bun run typecheck:test",
+    "typecheck:src": "bunx typescript@5.9.3 --noEmit -p tsconfig.typecheck.json",
+    "typecheck:test": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.typecheck.office.json",
+    "test:all": "node scripts/test-all.mjs",
+    "prepublishOnly": "npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1 || ^0.3.0-rc.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-home-paths": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-home-paths": "0.2.2-rc.1",
+    "@types/node": "^24.0.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "license": "MIT",
+  "keywords": [
+    "deepseek-assistant",
+    "dsh",
+    "plugin",
+    "cohub",
+    "office"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mr-cjf/cohub.git",
+    "directory": "packages/dsh-cohub-office"
+  }
+}

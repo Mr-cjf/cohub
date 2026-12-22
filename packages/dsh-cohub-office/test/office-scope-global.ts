@@ -9,7 +9,8 @@
 //  3. OfficeView：全局域**没有会话下拉**，同一角色跨两个 root 仍只显示一个人物（2 条任务）；
 //  4. 官方 SDK（dsh-client-ui-sidebar-right）schema 的注册 mock：Tabs.register + pane per-session slot
 //     + close handler；**不注册** guide.entry（宿主默认卡片与其 openTab(kind) 打开链保持生效）；
-//     新 tabs 是加法，不抢 settings.section 的组件；A/B 注入各自独立、引用计数正确。
+//     T3 起办公室是独立插件：只注册办公室自己的 main / sidebar.panellist / 右栏 tab，
+//     **不再注册** settings.section（设置页归内核 dsh-cohub 自己）；A/B 注入各自独立、引用计数正确。
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -72,22 +73,11 @@ const NOW = Date.now();
 }
 
 // ── 2. 真实 client 源 ────────────────────────────────────────────────
-// 源码里 `installCompactConfirmation` 只有一对空标记行（真函数体在
-// src/client/compact-confirmation.js，由 scripts/build-client.js 在构建时内联进
-// factory）。若直接 new Function(源码)，apply 第一句就抛
-// `ReferenceError: installCompactConfirmation is not defined`——压缩确认、办公室、
-// 右栏 tab 会一起装不上。这里按**与构建同源**的规则先内联一次，测的才是产物会有的
-// 作用域；标记或脚本缺失即硬失败，绝不静默跳过（跳过等于测了个不存在的模块）。
-const COMPACT_MARKER = /\/\/ BEGIN COMPACT_CONFIRMATION[\s\S]*?\/\/ END COMPACT_CONFIRMATION/;
-const compactSource = readFileSync(join(process.cwd(), "src", "client", "compact-confirmation.js"), "utf8");
-if (compactSource.indexOf("function installCompactConfirmation(") < 0) {
-  throw new Error("src/client/compact-confirmation.js 不是预期的压缩确认脚本");
-}
-let src = readFileSync(join(process.cwd(), "src", "client", "index.js"), "utf8");
-if (!COMPACT_MARKER.test(src)) {
-  throw new Error("src/client/index.js 缺少 COMPACT_CONFIRMATION 拼装标记，无法复刻构建内联");
-}
-src = src.replace(COMPACT_MARKER, () => compactSource);
+// 办公室插件是独立包：它的客户端源码不内联 compact-confirmation（设置页与压缩确认属于内核
+// dsh-cohub），src/client/index.js 本身即可直接 new Function 求值——只需 scripts/build-client.js
+// 把 ROLE_CATALOG 数据与 lib/office-upstream.js 内联进 factory。这里直接加载源码，
+// 若加载失败即硬失败，绝不静默跳过（跳过等于测了个不存在的模块）。
+const src = readFileSync(join(process.cwd(), "src", "client", "index.js"), "utf8");
 let captured: any = null;
 (globalThis as any).window = { __ModuleLoader__: { load: (spec: any) => { captured = spec; } } };
 new Function(src)();
@@ -111,8 +101,7 @@ const ReactStub = {
 // 客户端 bundle 的外部依赖白名单与 test/client-runtime-0.2.ts 保持一致：
 //   react                        —— 手写 createElement 的设置页 + OfficeUpstream 闭包；
 //   @deepseek-ai/dsh-client-ui-primitives —— index.js 取 MarkdownText 有 try/catch，
-//   但内联进 factory 作用域的 compact-confirmation 取 Modal **没有** try/catch
-//   （src/client/compact-confirmation.js:199 在 apply 里同步执行），缺了就整条测试被打断。
+//   办公室客户端只取 MarkdownText 之类的可选能力（有回退），模块级仍给出 stub；
 // 除此之外任何模块名都视为越界（宿主不保证存在）。两个 stub 必须模块级可见：
 // 一个在 factory 加载期被取，一个在 apply 里被取。
 const primitivesStub = {
@@ -258,13 +247,11 @@ let sessionUpdatedAt = NOW;
 {
   const slotInjected: string[] = [];
   const registrations: any[] = [];
-  let settingsComponent: unknown = null;
   const localeStub = { register: () => () => {}, bind: (_ns: string) => (key: string) => key };
   const slotsStub = {
     inject: (name: string, cb: () => unknown) => { slotInjected.push(name); return cb(); },
     register: (options: any, comp: unknown) => {
       registrations.push(options);
-      if (options.name === "settings.section") settingsComponent = comp;
       return () => {};
     },
   };
@@ -316,8 +303,10 @@ let sessionUpdatedAt = NOW;
     paneSlot !== undefined && paneSlot.key === internals.OFFICE_TAB_ID && typeof paneSlot.inject === "function");
   check("close handler 按 kind 注册（宿主 tab 关闭时回调）",
     closeHandlers.length === 1 && closeHandlers[0].kind === internals.OFFICE_TAB_KIND && typeof closeHandlers[0].fn === "function");
-  check("新 tabs 是加法：settings.section 仍被注册且组件独立（不被 tabs 覆盖）",
-    slotInjected.includes("settings.section") && registrations.some((r) => r.name === "settings.section") && settingsComponent !== null);
+  check("T3 独立插件：办公室不再注册 settings.section（设置页归内核 dsh-cohub 插件自己）",
+    !slotInjected.includes("settings.section") && !registrations.some((r) => r.name === "settings.section"));
+  check("办公室只注册自己的 slot：main / sidebar.panellist / sidebar.right.pane.tab",
+    slotInjected.includes("main") && slotInjected.includes("sidebar.panellist") && slotInjected.includes("sidebar.right.pane.tab"));
   check("左侧栏办公室面板仍是 main key=office（全局域默认入口）",
     registrations.some((r) => r.name === "main" && r.key === "office"));
   check("defaultOfficePanel 公开契约 = 全局作用域 + 不选会话",

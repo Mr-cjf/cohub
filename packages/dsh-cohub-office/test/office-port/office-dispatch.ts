@@ -9,9 +9,11 @@
 //   ⑥ observer 缺省 / 抛错时，派发调用原行为不变（返回文本与抛错一致）。
 import assert from "node:assert/strict";
 import { OfficeStore } from "../../src/office-store.ts";
-import { createOfficeObserver } from "../../src/office-observer.ts";
-import { createDelegateTool } from "../../src/delegate.ts";
-import { createDelegateBatchTool } from "../../src/delegate_batch.ts";
+// 内核派发实现按源码相对路径引用（测试不发布；办公室插件运行期只经 cohubLifecycle 事件，
+// 不 import 内核内部模块——见 src/index.ts 的 ctx.inject(["cohubLifecycle"], …)）。
+import { createDelegateTool } from "../../../dsh-cohub/src/delegate.ts";
+import { createDelegateBatchTool } from "../../../dsh-cohub/src/delegate_batch.ts";
+import { officeLifecycle } from "../helpers/lifecycle-harness.ts";
 
 let failures = 0;
 async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -52,7 +54,7 @@ const rootExec = (rootId: string, signal?: AbortSignal): any => ({
 
 await test("batch：同角色并发 + 重复 task.id + 逆序完成 + 跨根 → 逐条正确归属", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store); // 两个 root 共享同一个 observer（同 index.ts）
+  const { observer } = officeLifecycle(store); // 两个 root 共享同一个 observer（同 index.ts）
   const spawns: Deferred[] = [];
   const ctx = makeCtx(async () => {
     const d = newDeferred();
@@ -101,7 +103,7 @@ await test("batch：同角色并发 + 重复 task.id + 逆序完成 + 跨根 →
 
 await test("batch：resolve 但 stopReason=error → failed（不是 completed）", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const ctx = makeCtx(async () => ({
     childId: "child-err",
     id: "child-err",
@@ -116,7 +118,7 @@ await test("batch：resolve 但 stopReason=error → failed（不是 completed�
 
 await test("batch：spawn 抛错 → failed，不残留 starting", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const ctx = makeCtx(async () => { throw new Error("startActivation 失败：X"); });
   const tool: any = createDelegateBatchTool(ctx, () => [], { observer });
   await tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-S"));
@@ -128,7 +130,7 @@ await test("batch：spawn 抛错 → failed，不残留 starting", async () => {
 
 await test("batch：result 永不 settle + 父取消 → aborted；迟到结果不覆盖", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const pending: Deferred = newDeferred();
   const ctx = makeCtx(async () => ({
     childId: "child-never",
@@ -151,7 +153,7 @@ await test("batch：result 永不 settle + 父取消 → aborted；迟到结果�
 
 await test("delegate：成功路径记 completed，任务标题不含 prompt 正文", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const ctx = makeCtx(async () => ({
     childId: "child-d1",
     id: "child-d1",
@@ -172,7 +174,7 @@ await test("delegate：成功路径记 completed，任务标题不含 prompt 正
 
 await test("delegate：spawn 抛错 → failed（结构化失败仍抛出）", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const ctx = makeCtx(async () => { throw new Error("spawn 挂了"); });
   const tool: any = createDelegateTool(ctx, () => [], { observer }, () => ({}));
   await assert.rejects(tool.execute({ skill: "co-fixer", prompt: "p" }, rootExec("root-F")));
@@ -183,7 +185,7 @@ await test("delegate：spawn 抛错 → failed（结构化失败仍抛出）", a
 
 await test("batch：strict 契约重写也纳入观测（attempt 递增、各自终态）", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
-  const observer = createOfficeObserver(store);
+  const { observer } = officeLifecycle(store);
   const valid = JSON.stringify({ changed: ["src/a.ts"], verification: "node test/x.ts 全 PASS" });
   let n = 0;
   const ctx = makeCtx(async () => {

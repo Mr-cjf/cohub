@@ -1,9 +1,10 @@
 // 后台批量的真实执行路径 × 办公室观测。所有子代理与 jobs 均为离线契约桩。
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDelegateBatchTool } from "../../src/delegate_batch.ts";
+// 内核派发实现按源码相对路径引用（测试不发布）；办公室插件运行期只经 cohubLifecycle 事件。
+import { createDelegateBatchTool } from "../../../dsh-cohub/src/delegate_batch.ts";
 import { OfficeStore } from "../../src/office-store.ts";
-import { createOfficeObserver } from "../../src/office-observer.ts";
+import { officeLifecycle } from "../helpers/lifecycle-harness.ts";
 
 type Outcome = { output: Array<{ type: string; text: string }>; stopReason: string };
 const completed = (text: string): Outcome => ({ output: [{ type: "text", text }], stopReason: "completed" });
@@ -55,7 +56,7 @@ function harness(options: {
       },
     },
   };
-  const observer = options.observer ?? createOfficeObserver(store);
+  const observer = options.observer ?? officeLifecycle(store).observer;
   const tool: any = createDelegateBatchTool(
     ctx,
     () => options.strict ? [{ name: "co-fixer", outputContract: "strict" }] as any : [],
