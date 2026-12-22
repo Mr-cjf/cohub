@@ -507,10 +507,30 @@ check("未知/非法探针输入不会让 hasNativeCapability 抛异常", () => 
   assert.ok(Object.isFrozen(report.entries));
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
-group("C. 前向探测（仅当宿主未来真的发布 park/resume 才放行）");
+check("N4：恶意 ctx（Proxy 陷阱 / getter 抛错 / get 返回抛错代理）绝不抛异常，返回完整全缺失报告", () => {
+  const traps: unknown[] = [
+    new Proxy({}, { get() { throw new Error("trap"); } }),
+    { get get() { throw new Error("getter"); } },
+    { get() { throw new Error("get throws"); } },
+    { get() { return new Proxy({}, { get() { throw new Error("nested"); } }); } },
+  ];
+  for (const ctx of traps) {
+    let report: NativeCapabilityReport | undefined;
+    assert.doesNotThrow(() => { report = detectNativeCapabilities(ctx); });
+    assert.ok(report !== undefined);
+    assert.strictEqual(report!.entries.length, NATIVE_CAPABILITY_CATALOG.length, "必须返回与目录等长的完整报告");
+    assert.strictEqual(report!.background.canSubmitBackground, false);
+    assert.strictEqual(report!.background.actions.pause.available, false);
+    assert.ok(report!.missing.length > 0);
+    assert.strictEqual(report!.complete, false);
+    assert.strictEqual(report!.degraded, true);
+  }
+});
 
-check("模拟未来宿主 parkActivation+resumeActivation：pause/resume 门控自动转可用", () => {
+// ═══════════════════════════════════════════════════════════════════════════
+group("C. 前向探测（仅当宿主未来真的发布前向预留/推测接口才放行；park/resume 与 idle 保活独立判据）");
+
+check("模拟未来宿主 parkActivation+resumeActivation+retainActivationWhileIdle：pause/resume 门控自动转可用", () => {
   const future = makeRc4Ctx({
     subagents: {
       startActivation() {},
@@ -518,6 +538,7 @@ check("模拟未来宿主 parkActivation+resumeActivation：pause/resume 门控�
       interrupt() {},
       parkActivation() {},
       resumeActivation() {},
+      retainActivationWhileIdle() {},
     },
   });
   const report = detectNativeCapabilities(future);
@@ -531,6 +552,39 @@ check("模拟未来宿主 parkActivation+resumeActivation：pause/resume 门控�
   assert.strictEqual(backgroundControlDenial(report, "pause"), undefined);
   assert.strictEqual(backgroundControlDenial(report, "resume"), undefined);
   assert.strictEqual(requireNativeCapability(report, "subagents.pauseResume").ok, true);
+});
+
+check("S4：pauseKeepAlive 独立探测——只有 parkActivation+resumeActivation 时 pauseResume 可用但 idle 保活仍 missing", () => {
+  const pairOnly = makeRc4Ctx({
+    subagents: {
+      startActivation() {},
+      sendMessage() {},
+      interrupt() {},
+      parkActivation() {},
+      resumeActivation() {},
+    },
+  });
+  const report = detectNativeCapabilities(pairOnly);
+  assert.strictEqual(report.byId["subagents.pauseResume"].status, "available");
+  assert.strictEqual(report.byId["subagents.resumeSameChannel"].status, "available");
+  assert.strictEqual(report.byId["subagents.pauseKeepAlive"].status, "missing", "未提供 retainActivationWhileIdle 不得宣称 idle 保活");
+  assert.strictEqual(report.background.canPause, false, "pause 门控同时要求 pauseKeepAlive，缺保活必须拒绝");
+  assert.strictEqual(report.background.pauseResumeSupported, false);
+  assert.deepStrictEqual([...report.background.actions.pause.missing], ["subagents.pauseKeepAlive"]);
+  const denied = backgroundControlDenial(report, "pause");
+  assert.ok(denied !== undefined);
+  if (denied !== undefined) {
+    assert.strictEqual(denied.capability, "subagents.pauseKeepAlive");
+    assert.ok(denied.reason.includes("pauseKeepAlive"));
+  }
+  assert.ok(report.background.note.includes("idle 保活"));
+  assert.ok(report.background.note.includes("必须以 CAPABILITY_UNAVAILABLE 降级拒绝"));
+  // rc.4：note 精确陈述具体缺失项，而不是笼统的「park/resume 与 idle 保活不可用」；探测名标注为预留/推测
+  assert.ok(rc4Report.background.note.includes("park/resume 原子对"));
+  assert.ok(rc4Report.background.note.includes("idle 保活（独立探测）"));
+  assert.ok(rc4Report.byId["subagents.pauseKeepAlive"].probe.includes("retainActivationWhileIdle"));
+  assert.ok(rc4Report.byId["subagents.pauseKeepAlive"].probe.includes("预留/推测"));
+  assert.ok(rc4Report.byId["subagents.pauseResume"].probe.includes("预留/推测"));
 });
 
 check("仅有 parkActivation 半套接口：仍视为不支持（必须原子成对）", () => {
@@ -588,6 +642,9 @@ check("状态机冻结：转移表合法、终态无出边、暂停恢复路径�
   assert.strictEqual(isBackgroundStateTransition("running", "interrupting"), true);
   assert.strictEqual(isBackgroundStateTransition("running", "paused"), false, "暂停必须经 interrupting，不得跳步");
   assert.strictEqual(isBackgroundStateTransition("interrupting", "paused"), true);
+  // B1：pause 执行器失败的回滚路径 interrupting → running 必须在冻结状态机内合法
+  assert.strictEqual(isBackgroundStateTransition("interrupting", "running"), true, "pause 失败回滚 interrupting → running 必须合法");
+  assert.strictEqual(isBackgroundStateTransition("interrupting", "cancelled"), true);
   assert.strictEqual(isBackgroundStateTransition("paused", "running"), true);
   assert.strictEqual(isBackgroundStateTransition("paused", "interrupting"), false);
   assert.strictEqual(isBackgroundStateTransition("paused", "cancelled"), true);
@@ -730,6 +787,18 @@ check("state：枚举/状态转移/终态 outcome 一致性全部受检", () => 
   assert.ok(errorsOf({ ...sampleStateCompleted, state: "cancelled", outcome: "cancelled" }).some((line) => line.includes("outcome")));
   // 取消终态（无 outcome）合法
   assert.strictEqual(validateBackgroundEvent({ ...sampleStatePaused, state: "cancelled", previous: "paused", reason: "control-cancel" }).ok, true);
+  // S7：未绑定 dispatchId 的 cancelled 终态事件（以 taskId 关联）合法；其它状态缺 dispatchId 仍非法
+  const cancelledNoDispatch: Record<string, unknown> = { ...sampleStatePaused, state: "cancelled", previous: "running", reason: "control-cancel" };
+  delete cancelledNoDispatch.dispatchId;
+  assert.strictEqual(validateBackgroundEvent(cancelledNoDispatch).ok, true, "cancelled 终态可省略 dispatchId");
+  const pausedNoDispatch: Record<string, unknown> = { ...sampleStatePaused };
+  delete pausedNoDispatch.dispatchId;
+  assert.ok(errorsOf(pausedNoDispatch).some((line) => line.includes("dispatchId")), "非终态缺 dispatchId 仍报错");
+  const completedNoDispatch: Record<string, unknown> = { ...sampleStateCompleted };
+  delete completedNoDispatch.dispatchId;
+  assert.ok(errorsOf(completedNoDispatch).some((line) => line.includes("dispatchId")), "completed 缺 dispatchId 仍报错");
+  // B1：interrupting → running（pause 失败回滚）事件合法
+  assert.strictEqual(validateBackgroundEvent({ ...sampleStatePaused, state: "running", previous: "interrupting", reason: "pause-failed" }).ok, true);
   // 全部终态 outcome=state 合法（cancelled 除外）
   for (const terminal of ["completed", "failed", "timeout", "aborted"] as const) {
     const ok = validateBackgroundEvent({ ...sampleStateCompleted, state: terminal, previous: "running", outcome: terminal });
