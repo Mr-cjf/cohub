@@ -25,9 +25,19 @@ import { createDelegateBatchTool } from "./delegate_batch.ts";
 // 内核生命周期服务（T2）：版本化公开服务 cohubLifecycle —— 只发布委派生命周期事件与只读配置快照。
 // 内核不再内联办公室：办公室等可选功能由外部插件经 ctx.inject(["cohubLifecycle"], …) 订阅。
 import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
+// 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
+import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
+import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
+// 整合接线 a：路由回执台账（cohubRouteReceipts）——按 taskId+attempt / dispatchId 对回执做准入与新旧判定。
+import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receipt.ts";
+// 批5：delegate_control 工具面（后台任务发现 / 查询 / 控制）+ M2 开关 delegateControl.enabled。
+import { DelegateControlConfig, installDelegateControlTool, isDelegateControlEnabled } from "./delegate-control.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
+// 批4 入口瘦身：cohub 自有入口（待办提醒 / 压缩确认 / job_output 自定义视图）的恢复开关真值源；
+// 三个键默认全 false = 由 DSH 原生能力接管，显式置 true 才恢复 cohub 旧入口（见 native-takeover.ts）。
+import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
@@ -428,6 +438,22 @@ const DelegationContextBudgetConfig = z.object({
   maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
 });
 
+/** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管；只有严格布尔 true 才恢复）。
+ *  - todoReminder：恢复 cohub 的待办提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒），默认停用避免与原生提醒双提醒；
+ *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认停用由原生 /compact 与自动压缩接管；
+ *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
+ *  字段虽为 volatile，但读取时机不同（不要照抄「设置页可改、每次现读」的一概而论）：
+ *  - todoReminder：服务端在每次 turn-stopping / 派发返回时现读 volatile 值；宿主推送新配置后下一次事件即生效，无需重载；
+ *  - compactConfirm：服务端仅在插件 apply 挂载时读取一次；切换后必须重载 cohub 插件行（必要时刷新页面）；
+ *  - jobOutputView：纯客户端开关，客户端订阅 configForms 快照，在就绪 / 开关变化时自动挂载或卸载入口。
+ *  三个键都不在 cohub 设置页或官方表单中渲染；需在 profile 的 cordis.patch.yml（或等价的 volatile 配置源）显式配置，
+ *  模板与用户说明见 cordis.patch.yml 的 nativeTakeover 段与 README「后台控制面与原生接管开关」。 */
+const NativeTakeoverSettingsSchema = z.object({
+  todoReminder: z.boolean().default(false),
+  compactConfirm: z.boolean().default(false),
+  jobOutputView: z.boolean().default(false),
+}).default({});
+
 export const Config = z.object({
   /** 多模型共识 councillors（M4：非空时注册 council_session 工具） */
   councillors: z.array(Councillor).default([]),
@@ -470,6 +496,15 @@ export const Config = z.object({
   /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理默认等待完成通知。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateBackground: volatileSchema(DelegateBackgroundConfig),
+  /** delegate_control 控制面开关（批5 / M2「开关试用」）：默认关闭。
+   *  关闭：工具定义仍全局常驻注册（保证 lead-guard 白名单名校验通过），但 when 恒为 false →
+   *  对模型不可见、不进 schema、不可执行；现有默认工具面与行为逐字不变（仍前台、仍按既有配置）。
+   *  开启：对非子代理会话（主代理 / 纯调度队长）暴露 delegate_control（list/status/steer/pause/resume/cancel），
+   *  由 cohubBackgroundTasks 服务执行；pause/resume 仍集中由 native-capabilities 门控（rc.4 恒返
+   *  CAPABILITY_UNAVAILABLE）。本开关不改变 delegate / delegate_batch 的委派与后台提交判定
+   *  （仍由 delegateBackground 与显式 background 参数决定）。
+   *  volatile：设置页可改、热生效（when / include 每次读取开关快照）。 */
+  delegateControl: volatileSchema(DelegateControlConfig),
   /** 子代理工具表裁剪（P1-1）：按角色 deny 裁剪，默认开启，失败自动回退全量工具 */
   toolFilter: ToolFilterConfig,
   /** 子代理独立精简 preset：按 skill 映射 readonly / write preset，默认开启。
@@ -498,11 +533,13 @@ export const Config = z.object({
    *  委派前统一准入（delegate / delegate_batch 单发、批发、前台、后台共用一个 assert）。
    *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
   delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
+  /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
+  nativeTakeover: volatileSchema(NativeTakeoverSettingsSchema),
 });
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema };
+export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, DelegateControlConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -553,6 +590,7 @@ const CohubSettingsSchema = z.object({
   delegateRetry: DelegateRetry,
   resultBudget: ResultBudgetConfig,
   delegateBackground: DelegateBackgroundConfig,
+  delegateControl: DelegateControlConfig,
 });
 
 /** 本包内置的 agent preset 目录（随 files 字段打包进 npm 包） */
@@ -747,6 +785,8 @@ export function apply(ctx: any, config: any) {
     delegateRetry: config.delegateRetry.get(),
     resultBudget: config.resultBudget.get(),
     delegateBackground: config.delegateBackground.get(),
+    // 批5：delegate_control 可见性开关（默认 false）。每次读取现取 volatile 当前值 → 设置页热改即生效。
+    delegateControl: readVolatile(config.delegateControl),
     delegateSubagentPreset: config.delegateSubagentPreset.get(),
     // 团队过滤（Config.teams / activeTeam）：派发层据此限定可派角色；activeTeam 为空 → 不限制。
     // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效；
@@ -760,6 +800,9 @@ export function apply(ctx: any, config: any) {
     // 普通执行父而错误允许隐式继承。两者都是 volatile，故每次现取（与上面 teams 同一条通道）。
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
+    // 批4：入口瘦身恢复开关（默认全 false = 原生接管）。每次现取，delegate / delegate_batch 的
+    // resolveRuntimeConfig 经它判定是否恢复 cohub 的 todo-nudge（停用时零 deferContext 注入）。
+    nativeTakeover: resolveNativeTakeover(config.nativeTakeover),
   });
   const currentSkills = () => config.skills.get();
 
@@ -786,6 +829,63 @@ export function apply(ctx: any, config: any) {
     ctx.logger?.warn?.("[cohub lifecycle] 服务提供失败（已忽略，订阅不可用）：" + (error instanceof Error ? error.message : String(error)));
   }
   ctx.effect(() => () => lifecycle.dispose(), "cohub: lifecycle");
+
+  // ③c 后台任务控制表（批2）：独立于办公室 / observer 的 cohubBackgroundTasks 服务。
+  //     · delegate / delegate_batch 显式 background 或按 delegateBackground 配置后台提交时，提交前登记 taskId，
+  //       提交后绑定 jobId → childSessionId/runId/attempt/dispatchId；终态结算与取消竞态只结算一次。
+  //     · 控制面：list/get/steer/cancel/cancelBatch/releaseSession；pause/resume 经 native-capabilities 门控
+  //       返回 CAPABILITY_UNAVAILABLE（rc.4 不支持，绝不宣称已暂停）。
+  //     · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级为仅内部登记。
+  const backgroundTasks: BackgroundTasksService = createBackgroundTaskRegistry({
+    ctx,
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+    // 批3：background/* 是独立事件族，交给 lifecycle 的独立消费面（on("background/…") / subscribeBackground）。
+    // 只做消费转发：不进 delegate/start|bind|end，不进 lifecycle.subscribe，不改任何派发/预算语义。
+    publish: (event) => { lifecycle.ingestBackgroundEvent(event); },
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-tasks] 服务提供失败（已忽略，仅内部登记可用）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => backgroundTasks.dispose(), "cohub: background-tasks");
+
+  // ③d 后台终态通知去重中继（批3）：只消费 lifecycle 接纳的 background/* 事件。
+  //     · 同一任务同一终态至多入账一条通知；重试 / 恢复 / 重复终态不再发；不碰预算、不串任务。
+  //     · S1「仅台账」：本批只交付去重台账——创建时**不传 deliver**，插件内也**没有 on() 订阅方**，
+  //       因此这里不会向主代理 / 用户发任何展示通知（展示与完成通知仍由宿主原生 jobs 负责）。
+  //       中继仅以 cohubBackgroundNotices 暴露只读台账（stats / getNotice / hasNotified），供外部注入方
+  //       查询或自行 on() 消费；不要把它当作已经接线的通知管道。
+  //     · S5：订阅登记进同一个 effect：释放时先退订（停止把新事件投进将释放的 relay），再 dispose relay。
+  const backgroundNotices = createBackgroundNoticeRelay({
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-notice] 服务提供失败（已忽略，去重中继仍随 lifecycle 事件工作）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => {
+    const unsubscribe = lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });
+    return () => {
+      try { unsubscribe(); } catch { /* 已释放 */ }
+      backgroundNotices.dispose();
+    };
+  }, "cohub: background-notices");
+
+  // ③e 路由回执台账（整合接线 a）：delegate / delegate_batch 的每条路由回执经 recordRouteReceipt 入账。
+  //     · 准入规则：带 taskId 必须带合法 attempt（≥1 整数）；同 attempt 不同 dispatchId → ASSOCIATION_CONFLICT；
+  //       同 attempt 阶段只允许严格升级 selected → unconfirmed → confirmed；旧 attempt 迟到 → STALE_ATTEMPT。
+  //     · 观测设施：记账失败一律吞掉，绝不影响派发 / 预算 / 回执文本；以 cohubRouteReceipts 暴露只读查询
+  //       （latestFor / get / stats），随插件 dispose 置终态。
+  //     · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级：台账仍随派发记账，只是不暴露服务。
+  const routeReceipts = new RouteReceiptLedger();
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_ROUTE_RECEIPTS_SERVICE, routeReceipts);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub route-receipts] 服务提供失败（已忽略，台账仍随派发记账）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => routeReceipts.dispose(), "cohub: route-receipts");
 
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的
@@ -818,6 +918,10 @@ export function apply(ctx: any, config: any) {
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：只搬运事件，绝不改变派发 / 取消语义（观察者由外部插件订阅）。
     observer: lifecycle.observer,
+    // 批2：后台任务控制表（提交前 taskId → jobId → childSessionId 绑定；取消/终态结算统一入口）。
+    backgroundTasks,
+    // 整合接线 a：路由回执台账（回执按 taskId+attempt / dispatchId 入账；观测设施，异常不影响派发）。
+    routeReceipts,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -839,7 +943,25 @@ export function apply(ctx: any, config: any) {
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
     observer: lifecycle.observer,
+    // 批2：后台任务控制表（同上；delegate_batch 缺省按 delegateBackground 配置，须全部角色命中 defaultFor 才后台）。
+    backgroundTasks,
+    // 整合接线 a：路由回执台账（同上；后台项带 taskId+attempt+dispatchId，前台项带 dispatchId+attempt）。
+    routeReceipts,
   }, () => currentSettings()));
+
+  // ④c2 delegate_control 控制面（批5）：后台任务的发现 / 查询 / 控制工具。
+  //    · 始终注册定义（静态工具名在目录中，lead-guard 的 tools.restrict 白名单校验不会报未知名字）；
+  //      开关关闭时 when 恒为 false → 不进模型 schema / 不可执行，默认工具面与行为逐字不变。
+  //    · 开关开启后只对非子代理会话可见（roles.ts 的 deny 表同时裁掉子代理侧同名工具）。
+  //    · 身份/授权取自 exec.agent（owner 或真实存活祖先），pause/resume 等能力门控统一在服务层。
+  //    · 用 getter 读 volatile 开关：设置页热改后下一次工具判定即生效，无需重挂载。
+  ctx.effect(() => {
+    const control = installDelegateControlTool(ctx, {
+      backgroundTasks,
+      readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl)),
+    });
+    return () => control.dispose();
+  }, "cohub.delegateControl()");
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
   //    · 0.3 通过 tools.include 按当前 scope 提供工具。旧版使用 register 的 when，
@@ -924,7 +1046,12 @@ export function apply(ctx: any, config: any) {
   //    再走一步逼模型回写状态。官方语义见 todo-gate.ts 头部注释（@mode serial + 被 await）。
   //    注册包在 effect 内并返回 off → 插件卸载时自动摘监听（todo-gate.ts 的 ⑧）。
   //    纯副作用增强：内部全程 try/catch 吞错，任何失败都不得影响 turn 关闭。
-  ctx.effect(() => registerTodoGate(ctx), "cohub.todoGate()");
+  //    批4 入口瘦身：cohub 待办提醒默认停用（nativeTakeover.todoReminder 缺省 false）——原生提醒接管，
+  //    本闸门每次 turn-stopping 现读开关，false 时静默（不读投影、不 steer），避免双提醒；
+  //    显式置 nativeTakeover.todoReminder=true 即恢复 cohub 旧闸门（volatile，改后下一次 turn-stopping 生效）。
+  ctx.effect(() => registerTodoGate(ctx, {
+    enabled: () => resolveNativeTakeover(config.nativeTakeover).todoReminder,
+  }), "cohub.todoGate()");
   // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
   //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
   //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
@@ -986,8 +1113,14 @@ export function apply(ctx: any, config: any) {
   //    （CompactConfirmRemoteService：服务键/命名空间 cohub.compactConfirm，wire 端点
   //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
   //    effect 的 dispose 收尾，服务随插件卸载一同释放。
-  ctx.effect(() => {
-    const installed = installCompactConfirmation(ctx);
-    return () => installed.dispose();
-  }, "cohub.compactConfirm()");
+  //    批4 入口瘦身：cohub 的确认按钮 / 压力建议 / 交接草稿默认停用（原生 /compact 与自动压缩接管，
+  //    不注册 Remote 服务、不挂客户端 header 入口）；只有显式 nativeTakeover.compactConfirm=true 才恢复
+  //    （挂载时读取，恢复后需重载插件生效）。上下文预算守卫（⑫ cohub.contextBudget()）与 token 告警（⑥）
+  //    与原生自动压缩均不受影响、始终保留。
+  if (resolveNativeTakeover(config.nativeTakeover).compactConfirm) {
+    ctx.effect(() => {
+      const installed = installCompactConfirmation(ctx);
+      return () => installed.dispose();
+    }, "cohub.compactConfirm()");
+  }
 }

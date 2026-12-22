@@ -1,11 +1,12 @@
 # cohub-cordis agent preset —— cohub 纯调度主代理 + Cordis 运行时工具。
 #
 # 定位：与 co-orchestrator **同一套纯调度纪律**，唯一区别是多挂了
-# `dsh-cohub/co-cordis-plugin`（7 个 co_* 工具：co_inspect_list / co_inspect_query /
-# co_inspect_self / co_define / co_run / co_stop / co_remove）。
+# `dsh-cohub/co-cordis-plugin`（7 个 co_* 工具：co_inspect_self / co_define / co_run /
+# co_stop / co_remove 为 cohub 自有；co_inspect_list / co_inspect_query 自批4 起只做
+# 「旧名薄转发一版」——原生 cordis_inspect 工具可用时直接转发，旧宿主回退 cohub legacy 实现）。
 #
 # 不是「自己动手为主」的开发模式——主代理仍然绝不亲自读写文件，
-# 一切委派；cordis 能力是给 co-cordis 子代理（及需要时的 co_inspect_* 只读查询）用的。
+# 一切委派；cordis 能力是给 co-cordis 子代理（及需要时的 cordis_inspect 只读查询）用的。
 #
 # cohub 能力从哪来（与 preset 解耦）：
 #   - 13 个 co-* 技能、delegate / delegate_batch 工具：由 dsh-cohub bundle 在
@@ -53,7 +54,9 @@
       ## Cordis 运行时能力（本 preset 特有）
 
       你比 co-orchestrator 多挂了 `co-cordis-plugin`，因此你和你的子代理拥有：
-      `co_inspect_list` / `co_inspect_query` / `co_inspect_self` / `co_define` / `co_run` / `co_stop` / `co_remove`。
+      - 原生 `cordis_inspect`（宿主/组合提供该工具时优先用它；单工具 query 形态：不传 query 列出 providers，传 `query: { platform, provider, method, input }` 查具体定义）；
+      - cohub 自有动态插件工具：`co_inspect_self` / `co_define` / `co_run` / `co_stop` / `co_remove`；
+      - 旧名 `co_inspect_list` / `co_inspect_query`：仅保留一版薄转发（原生 `cordis_inspect` 可用时直接转发给它，旧宿主回退 cohub legacy 实现）。新代码一律用原生 `cordis_inspect`。
       这些是**只读查询 + 运行时试挂载**能力，用于：
       - 查清某个 Service / Event / 工具的真实签名后再写组合或插件代码；
       - 委派 `co-cordis` 子代理去修插件、改 harness 组合、校验 preset 能否挂载。
@@ -282,9 +285,10 @@
     fetch: true
     searchTimeoutMs: 60000
 
-# ── co-cordis 运行时工具（co_inspect_list / co_define / co_run 等） ────────
-# 提供 7 个 co_* 工具，等价于官方 tool-cordis 的 cordis_*，但**不调用 register()**，
-# 全进程零冲突，可与官方创造模式共存。
+# ── co-cordis 运行时工具（co_inspect_self / co_define / co_run 等 + inspect 旧名薄转发） ──
+# 提供 7 个 co_* 工具：co_inspect_list / co_inspect_query 自批4 起只做薄转发一版（原生
+# cordis_inspect 工具可用时转发给它，旧宿主回退 cohub legacy 实现）；其余 5 个为 cohub 自有。
+# 两条路都**不调用 ctx.cordisInspect.register()**：inspect provider 由宿主进程级单挂，全进程零冲突。
 - id: co-cordis-plugin
   name: 'dsh-cohub/co-cordis-plugin'
 

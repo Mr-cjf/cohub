@@ -2,6 +2,31 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **后台任务控制面 `delegate_control`（默认关闭）**：新增 `delegateControl.enabled` 开关（缺省 `false`，工具对模型不可见、不可执行）。开启后非子代理会话可 `list` / `status` / `steer` / `pause` / `resume` / `cancel` 本会话提交的后台任务；cancel 支持整批与成员隔离，owner 校验不可绕过；`pause` / `resume` 受宿主能力门控，rc.4 恒返回 `CAPABILITY_UNAVAILABLE`。配套新增 `cohubBackgroundTasks` 服务与 `background/*` 事件族（`background/task-created`、`background/control`、`background/state`）。
+- **原生接管恢复开关 `nativeTakeover`（默认全 false）**：`todoReminder` / `compactConfirm` / `jobOutputView` 三个键默认 `false`（由 DSH 原生提醒、`/compact`、jobs 视图接管）；显式置 `true` 才恢复 cohub 旧入口。详见 README「后台控制面与原生接管开关」。
+- 新增 `cohubBackgroundNotices` 终态通知去重台账与 `cohubRouteReceipts` 路由回执台账两个只读服务。**通知中继本版只做台账**：不传 `deliver`、没有 `on()` 订阅方，不向主代理或用户展示通知，展示与完成通知仍由宿主原生 jobs 负责。
+
+### 变更（含破坏性变更）
+
+- **破坏性变更：开启 `delegateBackground` 的部署，`delegate_batch` 省略 `background` 时改为自动后台提交。** 批量与单发 `delegate` 统一走 `decideBackgroundMode`：仅当 `delegateBackground.enabled === true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名 `skill.name`，与单发同口径）时，省略 `background` 才会为每项注册独立后台 job 并立即返回 `submitted` + `jobId`；显式 `background: false` 仍强制前台。此前批量只认显式 `background: true`、不读 `delegateBackground`，因此已配置 `defaultFor` 的部署升级后同一调用会从「前台等结果」变为「后台提交」。**默认安装（`enabled: false`）行为不变**：两工具均前台。官方 orchestrator 提示词、README 已同步为配置驱动口径。
+- 降级差异在 `delegate_batch` 工具描述中写明：单发后台 start 失败且尚未开始运行时会回退前台同步执行；批量某项后台提交失败只在该项返回 error，不回退前台，也不影响其它已提交 job。
+
+### 修复
+
+- 后台任务控制事件契约补充：`accepted` 只表示控制请求已进入控制表处理，**不代表最终生效**（被拒绝的请求同样先 `accepted` 再 `rejected`）；最终结果只看 `applied` / `rejected`，`delegate_control` 的返回不含 `accepted` 字段（看 `ok` / `cancelled` / `state`）。契约注释与 README 已写明。
+- cancel 成功路径改为先发 `control applied` 再结算并发出 `background/state(cancelled)` 终态事件，消费方可按 `accepted → applied → terminal` 顺序读取。
+- `delegate_control` 的 `tools.include` 分支：无 scope 枚举不再无条件泄露工具定义（按 `visibleFor` 判定，关闭/释放后返回 `[]`），并接收 `include` 返回的 disposer 在卸载时释放；注册抛错只告警不拖垮插件。
+- `cohubBackgroundNotices` 的 `lifecycle.subscribeBackground` 订阅与 relay 释放登记进同一个 effect：先退订再 dispose，消除释放窗口内继续向已释放 sink 投递的泄漏。
+- `co_inspect_query` 转发原生 `cordis_inspect` 时，`input` 未传则省略该键（不再发送 `input: undefined`）。
+- 清理若干实现细节：删除 `emitTerminalEvents` 中的无效赋值；`index.ts` 的配置 schema 改名 `NativeTakeoverSettingsSchema`，与 `native-takeover.ts` 的 `NativeTakeoverConfig` 接口区分；补充 `cancelBatch` 空批次静默返回 `[]` 的说明与路由回执 `attempt: 1` 占位口径的文档。
+- **修复 `nativeTakeover` 客户端恢复开关在正常异步加载下不生效（批 6 H1）**：此前客户端在 `apply` 时只同步读取一次 `configForms` 快照来做是否恢复 `compactConfirm` / `jobOutputView`，而宿主 `ConfigFormController` 初始快照为 `loading`、describe 完成后才异步变 `ready`，导致开关即使为 `true` 也几乎必然读不到。现在改为订阅配置快照：`loading`/`unavailable`/读取失败一律按停用，就绪后若键值为严格 `true` 才挂载，键值反复切换时只做一次安装或卸载（不重复注册），插件卸载时退订并释放全部 slot / style / effect 清理。`compact-confirmation.js` 的生命周期与槽位注册、`registerJobOutputView` 现在都返回幂等释放函数，安装中途抛错会回滚已登记资源并按停用处理。同步补充异步时序测试（loading → ready、describe 失败后重试成功、开关切换、卸载清理）。
+- **设置页「CoHub 代理」区分三套互不替代的草稿（批 6 H2）**：内置角色动作条改称「保存覆盖 / 放弃覆盖修改 / 还原内置默认」，自定义角色改称「保存自定义角色 / 放弃自定义角色修改」，运行模型区独立为页面底部「运行模型配置」并改称「保存模型路由 / 放弃模型修改」；模型区明确标注为 `Config.skills` 独立草稿，不随另两套保存提交，移除与现场矛盾的旧提示（原「提示词与工具由插件维护」）。仅文案与提示调整，保存、放弃、重置的写入范围与热更新语义不变。
+- **配置模板与用户文档更正（批 6 M4/M5/M6）**：`cordis.patch.yml` 将 `delegateControl` 注释与键移到 `graphify` 键之后，使 graphify 说明紧贴其键；新增 `nativeTakeover` 段并逐项写明默认 `false`、恢复的行为与生效时机。更正 `NativeTakeoverSettingsSchema` 注释：`todoReminder` 服务端每次事件现读、`compactConfirm` 仅挂载时读取一次需重载插件、`jobOutputView` 由客户端订阅快照自动挂载/卸载。README 同步更新默认行为（原生 jobs、原生 `/compact`、原生提醒接管）、设置页「CoHub 代理」的团队/角色双 tab 与实际模型编辑控件、三条保存路径、`delegateControl` 开关与 volatile 生效口径。
+
 ## [0.14.0] - 2026-12-22
 
 ### 新增

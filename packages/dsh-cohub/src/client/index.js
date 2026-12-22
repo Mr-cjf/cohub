@@ -235,15 +235,29 @@ window.__ModuleLoader__.load({
         model.args ? disclosure('调用参数', h('pre', { className: 'job-original' }, model.args)) : null);
     }
     function registerJobOutputView(ctx) {
-      ctx.effect(function () {
+      var disposeStyle = ctx.effect(function () {
         if (typeof document === 'undefined') return;
         var style = document.createElement('style'); style.textContent = JOB_OUTPUT_CSS; document.head.appendChild(style);
         return function () { style.remove(); };
       }, 'cohub: job output styles');
       // inject 负责 seat 生命周期；返回 register disposer，卸载时恢复原生注册。
-      return ctx.slots.inject('tool.call.toolview', function () {
-        return ctx.slots.register({ name: 'tool.call.toolview', key: 'job_output', priority: JOB_OUTPUT_PRIORITY }, JobOutputView);
-      });
+      var disposeSlot;
+      try {
+        disposeSlot = ctx.slots.inject('tool.call.toolview', function () {
+          return ctx.slots.register({ name: 'tool.call.toolview', key: 'job_output', priority: JOB_OUTPUT_PRIORITY }, JobOutputView);
+        });
+      } catch (error) {
+        if (typeof disposeStyle === 'function') disposeStyle();
+        throw error;
+      }
+      // 批6 H1：返回的释放函数同时注销 slot 注册与样式；开关关闭或插件卸载时调用，幂等。
+      var disposed = false;
+      return function () {
+        if (disposed) return;
+        disposed = true;
+        if (typeof disposeSlot === 'function') disposeSlot();
+        if (typeof disposeStyle === 'function') disposeStyle();
+      };
     }
 
     // BEGIN COMPACT_CONFIRMATION
@@ -358,6 +372,7 @@ window.__ModuleLoader__.load({
       saving: "保存中…",
       saved: "已保存。",
       discard: "放弃修改",
+      teamDiscard: "放弃团队修改",
       loadProvidersFailed: "模型供应商列表加载失败",
       emptyModel: "该供应商未提供模型目录",
       "skill.co-orchestrator": "调度编排",
@@ -450,9 +465,10 @@ window.__ModuleLoader__.load({
       roleAdd: "添加角色",
       roleRemove: "删除",
       roleEmpty: "还没有自定义角色，点「添加角色」开始。",
-      roleSaved: "已保存，约 1 秒后生效，无需重启。",
-      roleDirty: "有未保存的修改。",
-      roleSavedLabel: "保存",
+      roleSaved: "自定义角色已保存，约 1 秒后生效，无需重启。",
+      roleDirty: "自定义角色有未保存的修改。",
+      roleSavedLabel: "保存自定义角色",
+      rolesDiscard: "放弃自定义角色修改",
       roleUnsaved: "未命名角色",
       roleErrSummary: "有 {count} 处不合法，已标红，未保存。",
       roleErrNameRequired: "名称必填。",
@@ -506,16 +522,16 @@ window.__ModuleLoader__.load({
       roleOverrideTitle: "覆盖内置定义",
       roleOverrideNameNote: "内置角色名不可修改。",
       roleOverrideKindNote: "角色类型是身份，不可覆盖。",
-      roleOverridePromptNote: "改动将覆盖内置提示词，可点「恢复默认」还原。",
-      roleOverrideDiffNote: "只有与内置默认不同的字段会被写进 roleOverrides。",
-      roleOverrideReset: "恢复默认",
-      roleOverrideSave: "保存",
-      roleOverrideCancel: "取消",
-      roleOverrideEmptyPrompt: "提示词留空视为恢复默认，不会写入覆盖。",
+      roleOverridePromptNote: "改动将覆盖内置提示词，可点「还原内置默认」还原。",
+      roleOverrideDiffNote: "只有与内置默认不同的字段会被写进 roleOverrides；由「保存覆盖」提交。",
+      roleOverrideReset: "还原内置默认",
+      roleOverrideSave: "保存覆盖",
+      roleOverrideCancel: "放弃覆盖修改",
+      roleOverrideEmptyPrompt: "提示词留空视为还原内置默认，不会写入覆盖。",
       roleOverrideTierInvalid: "档位不合法：请选择一个档位。",
       roleOverrideSaved: "覆盖已保存。",
       roleOverrideFailed: "覆盖保存失败，请重试。",
-      roleOverrideResetModelNote: "「恢复默认」只还原提示词 / 档位 / 工具，模型配置请在模型区单独恢复默认。",
+      roleOverrideResetModelNote: "「还原内置默认」会立即清除该角色的全部覆盖字段，不影响运行模型；「保存覆盖」只写 roleOverrides，模型改动请用页面底部的「保存模型路由」提交。",
       // ── 模板新建 / 绑定工具 / 运行模型 ──────────────────────────────
       roleTemplateSection: "选择一个模板开始",
       roleTemplateHint: "选中模板会自动填好名称（加 -copy 后缀防重名）、职责、提示词、档位与绑定工具。",
@@ -533,7 +549,7 @@ window.__ModuleLoader__.load({
       roleToolsEmpty: "还没绑定工具：保存后按档位组合兜底。",
       roleToolsShellWarn: "勾了 Shell 但没勾文件读写：子代理无法定位或修改文件，建议同时勾上「文件读写」。",
       roleModelTitle: "运行模型",
-      roleModelBuiltinNote: "提示词与工具由插件维护，模型路由可单独配置。",
+      roleModelDraftHint: "独立草稿：本区改动写入 Config.skills，不随「保存覆盖」或「保存自定义角色」提交；需点页面底部的「保存模型路由」才落盘，「重置本角色模型」只清空该角色的草稿。",
       roleModelInherit: "继承",
       roleModelProvider: "供应商",
       roleModelModel: "模型",
@@ -549,7 +565,11 @@ window.__ModuleLoader__.load({
       roleModelEffortUnsupported: "该模型不支持调整推理强度",
       roleModelMaxOutput: "最大输出",
       roleModelMaxOutputPlaceholder: "例如 4000",
-      roleModelReset: "恢复默认",
+      roleModelReset: "重置本角色模型",
+      skillsBarTitle: "运行模型配置",
+      skillsBarHint: "上方各角色的模型改动统一写入 Config.skills 草稿，与角色覆盖、自定义角色互不影响；请用这里的按钮整份保存或放弃。",
+      skillsDiscard: "放弃模型修改",
+      skillsSave: "保存模型路由",
       roleMainBadge: "通用编排主代理 · 纯调度 · 不绑定档位",
       roleMainNew: "以此模板新建",
       roleMainDetail: "查看详情",
@@ -603,6 +623,7 @@ window.__ModuleLoader__.load({
       saving: "Saving…",
       saved: "Saved.",
       discard: "Discard",
+      teamDiscard: "Discard team changes",
       loadProvidersFailed: "Failed to load the provider catalog",
       emptyModel: "This provider publishes no model catalog",
       "skill.co-orchestrator": "Orchestrator",
@@ -693,9 +714,10 @@ window.__ModuleLoader__.load({
       roleAdd: "Add role",
       roleRemove: "Remove",
       roleEmpty: "No custom roles yet. Click \"Add role\" to start.",
-      roleSaved: "Saved. Takes effect in about 1 second — no restart needed.",
-      roleDirty: "Unsaved changes.",
-      roleSavedLabel: "Save",
+      roleSaved: "Custom roles saved. Takes effect in about 1 second — no restart needed.",
+      roleDirty: "Custom roles have unsaved changes.",
+      roleSavedLabel: "Save custom roles",
+      rolesDiscard: "Discard custom role changes",
       roleUnsaved: "Unnamed role",
       roleErrSummary: "{count} invalid field(s), highlighted in red. Nothing was saved.",
       roleErrNameRequired: "Name is required.",
@@ -749,16 +771,16 @@ window.__ModuleLoader__.load({
       roleOverrideTitle: "Override the built-in definition",
       roleOverrideNameNote: "A built-in role name cannot be changed.",
       roleOverrideKindNote: "The role type is its identity and cannot be overridden.",
-      roleOverridePromptNote: "Edits replace the built-in prompt; use \"Restore default\" to undo.",
-      roleOverrideDiffNote: "Only fields that differ from the built-in default are written to roleOverrides.",
-      roleOverrideReset: "Restore default",
-      roleOverrideSave: "Save",
-      roleOverrideCancel: "Cancel",
+      roleOverridePromptNote: "Edits replace the built-in prompt; use \"Restore built-in defaults\" to undo.",
+      roleOverrideDiffNote: "Only fields that differ from the built-in default are written to roleOverrides; \"Save override\" submits them.",
+      roleOverrideReset: "Restore built-in defaults",
+      roleOverrideSave: "Save override",
+      roleOverrideCancel: "Discard override edits",
       roleOverrideEmptyPrompt: "An empty prompt counts as restoring the default and is not written.",
       roleOverrideTierInvalid: "Invalid tier — pick one of the listed tiers.",
       roleOverrideSaved: "Override saved.",
       roleOverrideFailed: "Saving the override failed. Please retry.",
-      roleOverrideResetModelNote: "\"Restore default\" only restores prompt / tier / tools; reset the model separately in the Model block.",
+      roleOverrideResetModelNote: "\"Restore built-in defaults\" immediately clears all overridden fields for this role and leaves runtime model routing untouched; \"Save override\" writes roleOverrides only — submit model changes with \"Save model routing\" at the bottom of the page.",
       roleTemplateSection: "Start from a template",
       roleTemplateHint: "Picking a template fills in the name (-copy suffix avoids collisions), description, prompt, tier and bound tools.",
       roleTemplateBlank: "Blank role",
@@ -775,7 +797,7 @@ window.__ModuleLoader__.load({
       roleToolsEmpty: "No tools bound yet — saving falls back to the tier combination.",
       roleToolsShellWarn: "Shell is checked without file tools: the child agent cannot locate or edit files. Consider adding \"File access\".",
       roleModelTitle: "Model",
-      roleModelBuiltinNote: "Prompt and tools are maintained by the plugin; model routing can be configured separately.",
+      roleModelDraftHint: "Separate draft: edits here go into Config.skills and are not submitted by \"Save override\" or \"Save custom roles\". Click \"Save model routing\" at the bottom of the page to persist them; \"Reset this role's model\" only clears this role's draft.",
       roleModelInherit: "Inherited",
       roleModelProvider: "Provider",
       roleModelModel: "Model",
@@ -790,7 +812,11 @@ window.__ModuleLoader__.load({
       roleModelEffortUnsupported: "This model does not support reasoning effort",
       roleModelMaxOutput: "Max output",
       roleModelMaxOutputPlaceholder: "e.g. 4000",
-      roleModelReset: "Reset",
+      roleModelReset: "Reset this role's model",
+      skillsBarTitle: "Runtime model routing",
+      skillsBarHint: "Model edits from every role above go into one Config.skills draft, independent of role overrides and custom roles. Save or discard that whole draft with the buttons here.",
+      skillsDiscard: "Discard model changes",
+      skillsSave: "Save model routing",
       roleMainBadge: "General orchestrator · dispatch only · no tier",
       roleMainNew: "New role from this template",
       roleMainDetail: "View details",
@@ -3672,6 +3698,7 @@ window.__ModuleLoader__.load({
         ".cohub-tab-panel{display:flex;flex-direction:column;gap:12px;}",
         ".cohub-tab-panel[hidden]{display:none;}",
         ".cohub-tab-panel>.cohub-roles{border-top:none;padding-top:0;margin-top:0;}",
+        ".cohub-skills-bar{display:flex;flex-direction:column;gap:6px;margin-top:4px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l2);}",
         ".cohub-tab-hint{color:var(--dsw-alias-label-secondary);}",
         ".cohub-template-head{align-items:center;}",
         ".cohub-templates .cohub-checks{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));}",
@@ -4034,6 +4061,8 @@ window.__ModuleLoader__.load({
         }
         return React.createElement("div", { className: "cohub-detail-block cohub-model-block" },
           React.createElement("p", { className: "cohub-label" }, t("roleModelTitle")),
+          // 批6 H2：模型区写的是独立的 skills 草稿，提示语直接跟在控件上方说明由哪条动作条提交。
+          React.createElement("p", { className: "cohub-desc" }, t("roleModelDraftHint")),
           React.createElement("div", { className: "cohub-model-pair" },
             React.createElement("div", { className: "cohub-field" },
               React.createElement("label", { className: "cohub-label" }, t("roleModelProvider")),
@@ -4412,9 +4441,9 @@ window.__ModuleLoader__.load({
           }),
           // 模型区（供应商 / 模型 / 推理强度 / 最大输出）：与自定义角色共用 renderRoleModel，
           // 按**内置角色名**定位 Config.skills 里的那一行（不是 customRoles，也不吃 roleOverrides）。
-          // 它走独立的 skills 草稿 → 保存通道，所以「保存」「恢复默认」只作用于上面的 roleOverrides。
+          // 它走独立的 skills 草稿 → 保存通道，所以「保存覆盖」「还原内置默认」只作用于上面的 roleOverrides。
+          // 批6 H2：模型区自带草稿说明（roleModelDraftHint），不再在编辑面板里放与可编辑现状矛盾的旧提示。
           renderRoleModel(name, locked),
-          React.createElement("p", { className: "cohub-desc" }, t("roleModelBuiltinNote")),
           React.createElement("p", { className: "cohub-desc" }, t("roleOverrideDiffNote")),
           React.createElement("div", { className: "cohub-actions" },
             React.createElement("button", {
@@ -4503,10 +4532,7 @@ window.__ModuleLoader__.load({
             ? React.createElement("div", { key: "builtin-detail" },
               renderRoleDetail(name),
               // 编辑面板里已有模型区：同时展开详情时不重复渲染同一块，
-              // 避免同一角色名出现两组会互相打脸的模型控件。
-              editing
-                ? null
-                : React.createElement("p", { className: "cohub-desc" }, t("roleModelBuiltinNote")),
+              // 避免同一角色名出现两组会互相打脸的模型控件（说明随 renderRoleModel 一起出现）。
               editing ? null : renderRoleModel(name, locked)
             )
             : null
@@ -5246,7 +5272,7 @@ window.__ModuleLoader__.load({
             onClick: function () {
               props.discardTeams();
             }
-          }, t("discard")),
+          }, t("teamDiscard")),
           React.createElement("button", {
             type: "button",
             className: "cohub-button cohub-button-primary",
@@ -5311,7 +5337,7 @@ window.__ModuleLoader__.load({
             onClick: function () {
               props.discardRoles();
             }
-          }, t("discard")),
+          }, t("rolesDiscard")),
           React.createElement("button", {
             type: "button",
             className: "cohub-button cohub-button-primary",
@@ -5341,24 +5367,29 @@ window.__ModuleLoader__.load({
       }
 
       // 模型区写的是 Config.skills（属于角色侧），所以这条动作条留在「角色」tab 里。
-      var skillsBar = React.createElement("div", { className: "cohub-actions" },
-        status !== null ? React.createElement("p", { className: statusClass }, status) : null,
-        React.createElement("button", {
-          type: "button",
-          className: "cohub-button cohub-button-ghost",
-          disabled: !state.dirty || state.saving,
-          onClick: function () {
-            props.discard();
-          }
-        }, t("discard")),
-        React.createElement("button", {
-          type: "button",
-          className: "cohub-button cohub-button-primary",
-          disabled: !state.dirty || !state.writable || state.saving || state.conflicted,
-          onClick: function () {
-            props.save();
-          }
-        }, t(state.saving ? "saving" : "save"))
+      // 批6 H2：独立成带标题和说明的「运行模型配置」区块，与上方角色动作条（roleOverrides / customRoles）明确区分。
+      var skillsBar = React.createElement("div", { className: "cohub-skills-bar" },
+        React.createElement("p", { className: "cohub-sublabel" }, t("skillsBarTitle")),
+        React.createElement("p", { className: "cohub-desc" }, t("skillsBarHint")),
+        React.createElement("div", { className: "cohub-actions" },
+          status !== null ? React.createElement("p", { className: statusClass }, status) : null,
+          React.createElement("button", {
+            type: "button",
+            className: "cohub-button cohub-button-ghost",
+            disabled: !state.dirty || state.saving,
+            onClick: function () {
+              props.discard();
+            }
+          }, t("skillsDiscard")),
+          React.createElement("button", {
+            type: "button",
+            className: "cohub-button cohub-button-primary",
+            disabled: !state.dirty || !state.writable || state.saving || state.conflicted,
+            onClick: function () {
+              props.save();
+            }
+          }, t(state.saving ? "saving" : "skillsSave"))
+        )
       );
 
       // tab 栏放标题下方：只切渲染分支，不动任何草稿（草稿都在 controller 闭包里）。
@@ -5430,17 +5461,105 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /* ── 批4 入口瘦身：客户端恢复开关读取 ─────────────────────────────── */
+    // 与 src/native-takeover.ts 同口径：读 configForms scope 快照的 value.nativeTakeover 三键
+    // （默认全 false = 原生能力接管）；只有严格 === true 才恢复注册 cohub 自有入口。
+    // scope 缺失 / 快照读取失败 / 字段残缺一律返回 {}（按停用处理，绝不抛错）。
+    function readNativeTakeover(scope) {
+      try {
+        var snapshot = scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
+        var value = snapshot && typeof snapshot === "object" && snapshot.value !== undefined ? snapshot.value : snapshot;
+        var takeover = value && typeof value === "object" && value.nativeTakeover !== null && typeof value.nativeTakeover === "object"
+          ? value.nativeTakeover
+          : null;
+        return takeover || {};
+      } catch (error) {
+        return {};
+      }
+    }
+    function nativeTakeoverEntryEnabled(scope, key) {
+      // 宿主 ConfigFormController 从 ready 退回 unavailable 时会保留上一次的 value（只改 status），
+      // 因此必须同时要求 status 为 ready；快照不带 status 的旧桩仍按 value 判定。
+      try {
+        var snapshot = scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
+        if (snapshot && typeof snapshot === "object" && snapshot.status !== undefined && snapshot.status !== "ready") return false;
+      } catch (error) {
+        return false;
+      }
+      return readNativeTakeover(scope)[key] === true;
+    }
+    /**
+     * 批6 H1：按 configForms 快照动态安装 / 卸下两个客户端恢复入口。
+     * 宿主 ConfigFormController 新建时快照是 {status:"loading", value:undefined}，describe 完成后才推 ready；
+     * apply 只读一次必然读不到开关。因此订阅 scope，每次快照变化重算目标状态，只在开/关翻转时安装或释放；
+     * scope 缺失 / unavailable / 字段非严格 true 一律停用。返回总释放函数（由 ctx.effect 托管，插件卸载时调用）。
+     */
+    function installNativeTakeoverEntries(ctx, scope) {
+      var installed = { compactConfirm: false, jobOutputView: false };
+      var disposers = { compactConfirm: null, jobOutputView: null };
+      var stopped = false;
+      function release(key) {
+        var dispose = disposers[key];
+        disposers[key] = null;
+        installed[key] = false;
+        if (typeof dispose === "function") {
+          // 单个入口释放失败不能阻断另一个入口或订阅清理。
+          try { dispose(); } catch (error) {}
+        }
+      }
+      function sync(key, install) {
+        var want = nativeTakeoverEntryEnabled(scope, key);
+        if (!want) {
+          if (installed[key] || disposers[key] !== null) release(key);
+          return;
+        }
+        if (installed[key]) return;
+        installed[key] = true;
+        try {
+          var dispose = install();
+          disposers[key] = typeof dispose === "function" ? dispose : null;
+        } catch (error) {
+          // 安装失败按停用处理（fail-closed），不让一次异步快照派发打断设置页其余订阅者。
+          installed[key] = false;
+          disposers[key] = null;
+        }
+      }
+      function reconcile() {
+        if (stopped) return;
+        sync("compactConfirm", function () {
+          return installCompactConfirmation(ctx, require);
+        });
+        sync("jobOutputView", function () {
+          return registerJobOutputView(ctx);
+        });
+      }
+      var unsubscribe = null;
+      try {
+        if (scope && typeof scope.subscribe === "function") unsubscribe = scope.subscribe(reconcile);
+      } catch (error) {
+        unsubscribe = null;
+      }
+      reconcile();
+      return function () {
+        if (stopped) return;
+        stopped = true;
+        try { if (typeof unsubscribe === "function") unsubscribe(); } catch (error) {}
+        unsubscribe = null;
+        release("compactConfirm");
+        release("jobOutputView");
+      };
+    }
+
     /* ── 插件体 ───────────────────────────────────────────────────── */
 
     function apply(ctx, integrations) {
-      installCompactConfirmation(ctx, require);
-      registerJobOutputView(ctx);
-      ctx.effect(function () {
-        return ctx.locale.register(NS, { zh: zh, en: en });
-      }, "cohub: settings dictionaries");
-
-      installCss();
-
+      // 批4 入口瘦身：先读 cohub 配置作用域（与设置页模型路由同一份 configForms scope），再决定是否注册
+      // 两个 cohub 自有入口（均默认停用，交给原生能力接管）：
+      //   · compactConfirm → 上下文整理确认按钮 / 压力建议 / 交接草稿（原生 /compact 与自动压缩接管；
+      //                      服务端 Remote 服务同样默认不挂，见 src/index.ts）；
+      //   · jobOutputView  → job_output 自定义结果卡（原生 jobs 展示与完成通知接管，不遮蔽原生 job_output 视图）。
+      // 恢复方式：在 cohub 配置里显式置 nativeTakeover.compactConfirm / .jobOutputView = true 后重载插件与页面。
+      // 批6 H1：快照是异步就绪的（loading → ready），交给 installNativeTakeoverEntries 订阅后重评估。
       var scope = null;
       if (ctx.configForms && typeof ctx.configForms.get === "function") {
         try {
@@ -5449,6 +5568,14 @@ window.__ModuleLoader__.load({
           scope = null;
         }
       }
+      ctx.effect(function () {
+        return installNativeTakeoverEntries(ctx, scope);
+      }, "cohub: native takeover entries");
+      ctx.effect(function () {
+        return ctx.locale.register(NS, { zh: zh, en: en });
+      }, "cohub: settings dictionaries");
+
+      installCss();
 
       var controller = buildSkillsController(ctx, scope);
       // T2：内核客户端不再内联办公室——不再创建办公室作用域（global / per-session）、不再接线
@@ -5608,6 +5735,10 @@ window.__ModuleLoader__.load({
       jobResultModel: jobResultModel,
       JobOutputView: JobOutputView,
       registerJobOutputView: registerJobOutputView,
+      // 批4：客户端恢复开关读取（默认停用；test/client-runtime-0.2.ts 与 test/native-takeover.ts 断言用）。
+      readNativeTakeover: readNativeTakeover,
+      nativeTakeoverEntryEnabled: nativeTakeoverEntryEnabled,
+      installNativeTakeoverEntries: installNativeTakeoverEntries,
       JOB_OUTPUT_PRIORITY: JOB_OUTPUT_PRIORITY,
       JOB_OUTPUT_CSS: JOB_OUTPUT_CSS,
       normalizeTab: normalizeTab,

@@ -1,0 +1,491 @@
+// test/route-wiring.ts —— 整合接线（a/b/c）的针对性门禁。
+//
+// 覆盖：
+//   A. 接线 a（RouteReceiptLedger 入工具）：
+//      · 服务常量 COHUB_ROUTE_RECEIPTS_SERVICE / RouteReceiptSink / recordRouteReceipt 的容错契约；
+//      · delegate 前台：回执带 dispatchId + attempt 入账（无 taskId → 按 dispatchId 记账）；
+//      · delegate 后台：pending 回执按 taskId + attempt=1 记 selected，运行完的 confirmed 回执按
+//        同一 taskId + attempt + dispatchId 严格升级（attempts 不重复计）；
+//      · delegate_batch 前台：每任务各自 dispatchId + attempt 入账（不串号）；后台：pending → confirmed 升级；
+//      · 台账准入：带 taskId 缺 attempt → INVALID_ATTEMPT；旧 attempt 迟到 → STALE_ATTEMPT。
+//   B. 接线 b（S7「两工具 fallback registry 无 publish」）：
+//      · resolveBackgroundPublisher：ctx.get / ctx.cohubLifecycle / ctx.reflect.get 三种通道 + ingest 抛错隔离；
+//      · getFallbackBackgroundRegistry：同 ctx 共享同一实例（list/stats/on 可对账）；ctx 有 lifecycle 时补等价
+//        publish（background/* 事件进 lifecycle.ingestBackgroundEvent）；没有 lifecycle 时 warn 留痕但照常工作；
+//      · 端到端：未注入 backgroundTasks 的 delegate 与 delegate_batch 落在同一张共享控制表（不再各建孤立实例）。
+//   C. 接线 c：index.ts 源码断言 —— routeReceipts 实例化 / provide / dispose / 两工具传参，以及批2/3 的
+//      backgroundTasks / lifecycle / background-notices / delegate_control 接线在合并后仍完整。
+//
+// 用法：node test/route-wiring.ts（node >= 24 类型剥离；离线、不写盘、不触网络）。
+import { readFileSync } from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createDelegateTool } from "../src/delegate.ts";
+import type { SkillRouteConfig } from "../src/delegate.ts";
+import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+import { getFallbackBackgroundRegistry, resolveBackgroundPublisher } from "../src/background-tasks.ts";
+import { COHUB_LIFECYCLE_SERVICE } from "../src/lifecycle.ts";
+import {
+  COHUB_ROUTE_RECEIPTS_SERVICE,
+  RouteReceiptLedger,
+  recordRouteReceipt,
+} from "../src/route-receipt.ts";
+import type { RouteReceipt } from "../src/route-receipt.ts";
+import { makeToolRunContext, makeSessionHeader, makeSessionId } from "./types/test-stubs.ts";
+
+let pass = 0;
+let fail = 0;
+function check(name: string, cond: boolean, detail?: unknown): void {
+  console.log("  " + name + ": " + (cond ? "PASS" : "FAIL"));
+  if (!cond && detail !== undefined) {
+    let shown: string;
+    try {
+      shown = typeof detail === "string" ? detail : JSON.stringify(detail);
+    } catch {
+      shown = String(detail);
+    }
+    console.log("    ↳ " + shown);
+  }
+  if (cond) pass++;
+  else fail++;
+}
+function group(title: string): void {
+  console.log("===== " + title + " =====");
+}
+
+const ROUTED: SkillRouteConfig[] = [{ name: "co-fixer", provider: "pa", model: "m1" } as SkillRouteConfig];
+
+interface StubOptions {
+  providers?: string[];
+  models?: Record<string, string[]>;
+  headerFor?: (spec: any, childId: string) => Record<string, unknown> | undefined;
+  /** 生命周期服务的挂载通道：get / prop（ctx.cohubLifecycle）/ reflect（ctx.reflect.get） */
+  withLifecycle?: "get" | "prop" | "reflect";
+  respond?: (attemptNo: number) => any;
+}
+
+/** 本地桩：subagents.startActivation / jobs / sessions / 可选 cohubLifecycle；不触网络、不读盘。 */
+function makeStubCtx(options: StubOptions = {}) {
+  const spawned: any[] = [];
+  const logs: string[] = [];
+  const warns: string[] = [];
+  const jobs: Array<{ id: string; done: any; cancel: any }> = [];
+  const sessions: Record<string, any> = {};
+  const events: any[] = [];
+  const listeners: Array<(session: any, event: any) => void> = [];
+  const lifecycle = {
+    ingestBackgroundEvent(event: any) {
+      events.push(event);
+      return true;
+    },
+    subscribeBackground() {
+      return () => { /* 本测试不订阅通知中继 */ };
+    },
+  };
+  const sessionsService = {
+    get(id: string) {
+      return sessions[id];
+    },
+  };
+  const jobsService = {
+    start(input: any): string {
+      const id = "job" + (jobs.length + 1);
+      const handle: any = typeof input?.run === "function" ? input.run() : undefined;
+      jobs.push({ id, done: handle?.done, cancel: handle?.cancel });
+      return id;
+    },
+  };
+  const ctx: any = {
+    logger: {
+      info(message: string) { logs.push(String(message)); },
+      warn(message: string) { logs.push(String(message)); warns.push(String(message)); },
+    },
+    llm: {
+      listProviders: () => (options.providers ?? ["pa", "pb"]).map((id) => ({ id })),
+      async listModels(provider: string) {
+        return (options.models?.[provider] ?? ["m1"]).map((id) => ({ id, name: id }));
+      },
+      async resolveModelInfo(provider: string, model: string) {
+        return { provider, id: model, name: model };
+      },
+    },
+    subagents: {
+      async startActivation(spec: any) {
+        spawned.push(spec);
+        const childId = "c" + spawned.length;
+        const config = options.headerFor !== undefined
+          ? options.headerFor(spec, childId)
+          : (spec?.agentOptions?.provider === undefined
+            ? undefined
+            : { provider: spec.agentOptions.provider, model: spec.agentOptions.model });
+        if (config !== undefined) {
+          sessions[childId] = { id: childId, requestHeader: () => ({ config }) };
+        }
+        const attemptNo = spawned.length;
+        const outcome = options.respond !== undefined
+          ? options.respond(attemptNo)
+          : { output: [{ type: "text", text: "OK" }], stopReason: "completed" };
+        const result = Promise.resolve(outcome);
+        return {
+          childId,
+          messageId: "m-" + childId,
+          result,
+          async dispose() {
+            delete sessions[childId];
+          },
+        };
+      },
+    },
+    jobs: jobsService,
+    get(name: string) {
+      if (name === "sessions") return sessionsService;
+      if (name === "jobs") return jobsService;
+      if (name === "cohubLifecycle") return options.withLifecycle === "get" ? lifecycle : undefined;
+      return undefined;
+    },
+  };
+  if (options.withLifecycle === "prop") ctx.cohubLifecycle = lifecycle;
+  if (options.withLifecycle === "reflect") {
+    ctx.reflect = { get: (name: string) => (name === "cohubLifecycle" ? lifecycle : undefined) };
+  }
+  // 观察器通道（RouteEpochObserver.attach 需要 ctx.on）；本测试不广播事件，实际路由走活会话 requestHeader()。
+  ctx.on = (_name: string, fn: (session: any, event: any) => void) => {
+    listeners.push(fn);
+    return () => {
+      const at = listeners.indexOf(fn);
+      if (at >= 0) listeners.splice(at, 1);
+    };
+  };
+  return { ctx, spawned, logs, warns, jobs, sessions, events, lifecycle };
+}
+
+function makeExec(onBatchEvents?: (envelope: any) => void) {
+  return makeToolRunContext({
+    agent: {
+      id: "p-route-wiring",
+      session: { header: makeSessionHeader({ delegationDepth: 0, id: makeSessionId("p-route-wiring") }) },
+    },
+    signal: new AbortController().signal,
+    ...(onBatchEvents === undefined ? {} : { onBatchEvents }),
+  });
+}
+
+function resultOf(envelope: any, index: number): any {
+  return envelope?.results?.[index];
+}
+
+const HEADER = () => ({ provider: "pa", model: "m1" });
+const SAME_PROVIDER = { providers: ["pa"], models: { pa: ["m1"] }, headerFor: HEADER };
+
+// ───────────────────────── A. 接线 a：RouteReceiptLedger 入工具 ─────────────────────────
+group("A1. 服务常量 / RouteReceiptSink / recordRouteReceipt 容错");
+{
+  check("服务常量 COHUB_ROUTE_RECEIPTS_SERVICE === cohubRouteReceipts", COHUB_ROUTE_RECEIPTS_SERVICE === "cohubRouteReceipts");
+  check("生命周期服务名 COHUB_LIFECYCLE_SERVICE === cohubLifecycle（与 background-tasks 内部字面量一致）",
+    COHUB_LIFECYCLE_SERVICE === "cohubLifecycle");
+  check("recordRouteReceipt：无 sink → 安全返回 undefined", recordRouteReceipt(undefined, { phase: "selected", jobId: "j" } as any) === undefined);
+  check("recordRouteReceipt：无回执 → 安全返回 undefined", recordRouteReceipt(new RouteReceiptLedger(), undefined) === undefined);
+  let threw = false;
+  try {
+    recordRouteReceipt({ record() { throw new Error("sink 爆炸"); } }, { phase: "selected", jobId: "j" } as any);
+  } catch {
+    threw = true;
+  }
+  check("recordRouteReceipt：sink 抛错被吞（观测设施绝不影响派发）", threw === false);
+
+  const ledger = new RouteReceiptLedger();
+  const pending = recordRouteReceipt(ledger, { phase: "selected", taskId: "T1", attempt: 1, jobId: "j1" } as any);
+  check("recordRouteReceipt 透传台账准入结果（selected 受理）",
+    (pending as any)?.accepted === true && ledger.latestFor("T1")?.phase === "selected");
+  const upgraded = recordRouteReceipt(ledger, {
+    phase: "confirmed", taskId: "T1", attempt: 1, dispatchId: "d1", childId: "c1",
+  } as any);
+  check("同 attempt 的 selected → confirmed 严格升级被接纳",
+    (upgraded as any)?.accepted === true && ledger.latestFor("T1")?.dispatchId === "d1" && ledger.latestFor("T1")?.phase === "confirmed");
+  recordRouteReceipt(ledger, { phase: "confirmed", taskId: "T1", attempt: 2, dispatchId: "d2", childId: "c2" } as any);
+  const stale = recordRouteReceipt(ledger, {
+    phase: "confirmed", taskId: "T1", attempt: 1, dispatchId: "d1", childId: "c1",
+  } as any);
+  check("旧 attempt 迟到回执 → STALE_ATTEMPT 拒收（不串绑到新 attempt）",
+    (stale as any)?.accepted === false && (stale as any)?.code === "STALE_ATTEMPT", stale);
+  const noAttempt = recordRouteReceipt(ledger, { phase: "selected", taskId: "T9", jobId: "j9" } as any);
+  check("带 taskId 缺 attempt → INVALID_ATTEMPT 拒收", (noAttempt as any)?.code === "INVALID_ATTEMPT", noAttempt);
+}
+
+group("A2. delegate 前台：成功回执按 dispatchId + attempt 入账");
+{
+  const ledger = new RouteReceiptLedger();
+  const stub = makeStubCtx(SAME_PROVIDER);
+  const tool: any = createDelegateTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
+  const text = String(await tool.execute({ skill: "co-fixer", prompt: "前台任务" }, makeExec()));
+  const match = /dispatch=([^\s·\]]+)/.exec(text);
+  check("前台回执文本带上 dispatch= 与 attempt=1", match !== null && text.includes("attempt=1"), text);
+  const receipt: RouteReceipt | undefined = match === null ? undefined : ledger.get(match[1]);
+  check("台账按 dispatchId 记到前台成功回执", receipt !== undefined && receipt.phase === "confirmed", receipt);
+  check("前台回执带 attempt=1 / childId=c1，且不带 taskId（无控制表任务）",
+    receipt?.attempt === 1 && receipt?.childId === "c1" && receipt?.taskId === undefined, receipt);
+  const st = ledger.stats();
+  check("前台台账计数：accepted=1 / confirmed=1 / attempts=0（仅 dispatchId 路径不计任务 attempt）",
+    st.accepted === 1 && st.confirmed === 1 && st.attempts === 0, st);
+}
+
+group("A3. delegate 后台：pending(selected, taskId+attempt=1) → 运行完(confirmed, +dispatchId) 同 attempt 升级");
+{
+  const ledger = new RouteReceiptLedger();
+  const stub = makeStubCtx(SAME_PROVIDER);
+  const tool: any = createDelegateTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
+  const text = String(await tool.execute({ skill: "co-fixer", prompt: "后台任务", background: true }, makeExec()));
+  check("后台提交返回提交通知并带 pending 回执行（job + task + attempt，无 dispatch）",
+    text.includes("已在后台启动") && text.includes("job=job1") && text.includes("task=") && text.includes("attempt=1") && !text.includes("dispatch="), text);
+  const registry = getFallbackBackgroundRegistry(stub.ctx, stub.ctx.logger);
+  const tasks = registry.list();
+  check("后台提交：控制表登记 1 个任务且 jobs.start 被调用", tasks.length === 1 && stub.jobs.length === 1, { tasks: tasks.length, jobs: stub.jobs.length });
+  const taskId = tasks[0]?.taskId;
+  const pending = taskId === undefined ? undefined : ledger.latestFor(taskId);
+  check("pending 回执按 taskId + attempt=1 入账：phase=selected / jobId=job1 / 无 dispatchId",
+    pending?.phase === "selected" && pending?.attempt === 1 && pending?.jobId === "job1" && pending?.taskId === taskId && pending?.dispatchId === undefined, pending);
+  check("pending 阶段计数：attempts=1 / selected=1 / accepted=1",
+    ledger.stats().attempts === 1 && ledger.stats().selected === 1 && ledger.stats().accepted === 1, ledger.stats());
+
+  const settled = await stub.jobs[0]?.done;
+  check("后台 job 完成", settled?.status === "completed");
+  const finalReceipt = taskId === undefined ? undefined : ledger.latestFor(taskId);
+  check("运行完的 confirmed 回执按同一 taskId + attempt=1 入账：带 dispatchId / childId=c1",
+    finalReceipt?.phase === "confirmed" && typeof finalReceipt?.dispatchId === "string" && finalReceipt?.childId === "c1" && finalReceipt?.attempt === 1, finalReceipt);
+  check("台账按 dispatchId 也能查到同一份 confirmed 回执",
+    finalReceipt?.dispatchId !== undefined && ledger.get(finalReceipt.dispatchId)?.phase === "confirmed");
+  const st = ledger.stats();
+  check("同 attempt 升级不重复计 attempts：attempts=1 / selected=1 / confirmed=1 / accepted=2 / duplicates=0",
+    st.attempts === 1 && st.selected === 1 && st.confirmed === 1 && st.accepted === 2 && st.duplicates === 0, st);
+}
+
+group("A4. delegate_batch 前台：每个任务按各自 dispatchId + attempt 入账（不串号）");
+{
+  const ledger = new RouteReceiptLedger();
+  const stub = makeStubCtx(SAME_PROVIDER);
+  const tool: any = createDelegateBatchTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
+  const envelopes: any[] = [];
+  await tool.execute({
+    tasks: [
+      { id: "t1", skill: "co-fixer", prompt: "任务一" },
+      { id: "t2", skill: "co-fixer", prompt: "任务二" },
+    ],
+  }, makeExec((envelope: any) => envelopes.push(envelope)));
+  const e0 = resultOf(envelopes[0], 0);
+  const e1 = resultOf(envelopes[0], 1);
+  const d0 = e0?.routeReceipt?.dispatchId;
+  const d1 = e1?.routeReceipt?.dispatchId;
+  check("前台批量两条回执都带 dispatchId（互不相同）与 attempt=1",
+    typeof d0 === "string" && typeof d1 === "string" && d0 !== d1 && e0?.routeReceipt?.attempt === 1 && e1?.routeReceipt?.attempt === 1,
+    { d0, d1 });
+  const r0 = d0 === undefined ? undefined : ledger.get(d0);
+  const r1 = d1 === undefined ? undefined : ledger.get(d1);
+  check("台账按各自 dispatchId 查到对应台前回执（confirmed，childId 各自归属）",
+    r0?.phase === "confirmed" && r1?.phase === "confirmed" && typeof r0?.childId === "string" && typeof r1?.childId === "string" && r0?.childId !== r1?.childId,
+    { r0, r1 });
+  check("前台批量回执不带 taskId（未走控制表）", r0?.taskId === undefined && r1?.taskId === undefined);
+  const st = ledger.stats();
+  check("前台批量台账计数：accepted=2 / confirmed=2 / attempts=0",
+    st.accepted === 2 && st.confirmed === 2 && st.attempts === 0, st);
+}
+
+group("A5. delegate_batch 后台：pending(selected, taskId+attempt=1) → 运行完(confirmed, +dispatchId) 同 attempt 升级");
+{
+  const ledger = new RouteReceiptLedger();
+  const stub = makeStubCtx(SAME_PROVIDER);
+  const tool: any = createDelegateBatchTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
+  const envelopes: any[] = [];
+  await tool.execute({
+    tasks: [{ id: "b1", skill: "co-fixer", prompt: "后台批量任务" }],
+    background: true,
+  }, makeExec((envelope: any) => envelopes.push(envelope)));
+  const entry = resultOf(envelopes[0], 0);
+  const pendingFromEntry = entry?.routeReceipt;
+  check("后台批量条目 status=submitted，回执 phase=selected 且带 taskId + attempt=1",
+    entry?.status === "submitted" && pendingFromEntry?.phase === "selected" && typeof pendingFromEntry?.taskId === "string" && pendingFromEntry?.attempt === 1,
+    pendingFromEntry);
+  const taskId = pendingFromEntry?.taskId;
+  const pending = typeof taskId === "string" ? ledger.latestFor(taskId) : undefined;
+  check("pending 回执已按 taskId + attempt=1 入账（selected / jobId）",
+    pending?.phase === "selected" && pending?.taskId === taskId && pending?.attempt === 1 && typeof pending?.jobId === "string", pending);
+  check("pending 阶段计数：attempts=1 / selected=1 / accepted=1",
+    ledger.stats().attempts === 1 && ledger.stats().selected === 1 && ledger.stats().accepted === 1, ledger.stats());
+
+  const settled = await stub.jobs[0]?.done;
+  check("后台批量 job 完成", settled?.status === "completed");
+  const finalReceipt = typeof taskId === "string" ? ledger.latestFor(taskId) : undefined;
+  check("运行完回执按同一 taskId + attempt=1 升级为 confirmed（带 dispatchId + childId）",
+    finalReceipt?.phase === "confirmed" && typeof finalReceipt?.dispatchId === "string" && typeof finalReceipt?.childId === "string" && finalReceipt?.attempt === 1,
+    finalReceipt);
+  const st = ledger.stats();
+  check("后台批量台账计数：attempts=1 / selected=1 / confirmed=1 / accepted=2 / duplicates=0",
+    st.attempts === 1 && st.selected === 1 && st.confirmed === 1 && st.accepted === 2 && st.duplicates === 0, st);
+}
+
+// ───────────────────────── B. 接线 b：S7 fallback 可对账 ─────────────────────────
+group("B1. resolveBackgroundPublisher：三种解析通道 + ingest 抛错隔离");
+{
+  const calls: any[] = [];
+  const lifecycle = {
+    ingestBackgroundEvent(event: any) {
+      calls.push(event);
+      return true;
+    },
+  };
+  const viaGet = resolveBackgroundPublisher({ get: (name: string) => (name === "cohubLifecycle" ? lifecycle : undefined) });
+  check("ctx.get('cohubLifecycle') 解析到 publisher", typeof viaGet === "function");
+  viaGet?.({ type: "background/task-created" } as any);
+  check("publisher 被调用 → lifecycle.ingestBackgroundEvent 收到事件",
+    calls.length === 1 && calls[0]?.type === "background/task-created", calls);
+  const viaProp = resolveBackgroundPublisher({ cohubLifecycle: lifecycle });
+  check("ctx.cohubLifecycle 属性通道解析到 publisher", typeof viaProp === "function");
+  const viaReflect = resolveBackgroundPublisher({
+    reflect: { get: (name: string) => (name === "cohubLifecycle" ? lifecycle : undefined) },
+  });
+  check("ctx.reflect.get('cohubLifecycle', false) 通道解析到 publisher", typeof viaReflect === "function");
+  check("解析不到 lifecycle → undefined（不伪造发布）",
+    resolveBackgroundPublisher({ get: () => undefined }) === undefined && resolveBackgroundPublisher(undefined) === undefined);
+  check("lifecycle 缺失 ingestBackgroundEvent 方法 → undefined",
+    resolveBackgroundPublisher({ get: () => ({}) }) === undefined);
+
+  const warns: string[] = [];
+  const broken = { ingestBackgroundEvent() { throw new Error("ingest 爆炸"); } };
+  const viaBroken = resolveBackgroundPublisher({ get: () => broken }, { warn: (message: string) => warns.push(message) });
+  let threw = false;
+  try {
+    viaBroken?.({ type: "background/task-created" } as any);
+  } catch {
+    threw = true;
+  }
+  check("ingest 抛错被吞并 warn 留痕（发布失败不影响控制表）",
+    threw === false && warns.some((m) => m.includes("lifecycle 事件发布失败")), warns);
+}
+
+group("B2. getFallbackBackgroundRegistry：同 ctx 共享同一实例；无 lifecycle 时 warn 留痕但照常工作");
+{
+  const warns: string[] = [];
+  const bare: any = { logger: { warn: (message: string) => warns.push(message), info: () => {} } };
+  const r1 = getFallbackBackgroundRegistry(bare, bare.logger);
+  const r2 = getFallbackBackgroundRegistry(bare, bare.logger);
+  check("同 ctx 两次获取返回同一实例（共享一张表，可对账）", r1 === r2);
+  const other = getFallbackBackgroundRegistry({}, undefined);
+  check("不同 ctx 各自独立实例", r1 !== other);
+  check("无 lifecycle 时创建即 warn 留痕（自持本地控制表，说明如何对账）",
+    warns.length === 1 && warns[0].includes("cohubBackgroundTasks") && warns[0].includes("自持本地控制表"), warns);
+  const draft = r1.prepareTask({ origin: "delegate", ownerSessionId: "o1", parentSessionId: "o1", skill: "co-fixer", title: "t" } as any);
+  check("自持控制表照常 prepareTask / list / stats",
+    draft.taskId.length > 0 && r1.list().length === 1 && r1.stats().active === 1, r1.stats());
+  r1.dispose();
+}
+
+group("B3. ctx 可解析 lifecycle 时：fallback 控制表补等价 publish（事件进入 background/* 家族）");
+{
+  const events: any[] = [];
+  const lifecycle = {
+    ingestBackgroundEvent(event: any) {
+      events.push(event);
+      return true;
+    },
+  };
+  const host: any = { get: (name: string) => (name === "cohubLifecycle" ? lifecycle : undefined) };
+  const registry = getFallbackBackgroundRegistry(host);
+  const draft = registry.prepareTask({ origin: "delegate_batch", ownerSessionId: "owner-1", parentSessionId: "owner-1", skill: "co-fixer", title: "事件" } as any);
+  await registry.bindJob(draft.taskId, "job-1");
+  await registry.bindAttempt(draft.taskId, { attempt: 1, dispatchId: "dispatch-1", childSessionId: "child-1" });
+  check("fallback registry 经等价 publish 把 background/* 事件送进 lifecycle.ingestBackgroundEvent",
+    events.length > 0 && events.every((e) => typeof e?.type === "string" && e.type.startsWith("background/")), events.map((e) => e?.type));
+  check("事件带 taskId + jobId 关联键", events.some((e) => e.taskId === draft.taskId && e.jobId === "job-1"), events[0]);
+  registry.dispose();
+}
+
+group("B4. S7 端到端：未注入 backgroundTasks 的 delegate / delegate_batch 共享同一 fallback 控制表");
+{
+  const stub = makeStubCtx(SAME_PROVIDER);
+  const delegateTool: any = createDelegateTool(stub.ctx, () => ROUTED, {});
+  await delegateTool.execute({ skill: "co-fixer", prompt: "后台单发", background: true }, makeExec());
+  const shared = getFallbackBackgroundRegistry(stub.ctx, stub.ctx.logger);
+  check("delegate 的后台任务出现在同 ctx 的共享控制表（可见可对账）",
+    shared.list().some((t) => t.origin === "delegate"), shared.list().map((t) => t.origin));
+  await stub.jobs[0]?.done;
+  check("delegate 后台终态在共享表可见（terminal=1）", shared.stats().terminal === 1, shared.stats());
+
+  const batchTool: any = createDelegateBatchTool(stub.ctx, () => ROUTED, {});
+  const envelopes: any[] = [];
+  await batchTool.execute({
+    tasks: [{ id: "sb1", skill: "co-fixer", prompt: "后台批量" }],
+    background: true,
+  }, makeExec((envelope: any) => envelopes.push(envelope)));
+  await stub.jobs[1]?.done;
+  const origins = shared.list().map((t) => t.origin);
+  check("delegate_batch 的后台任务进入同一张共享表（不是另一份孤立实例）",
+    origins.includes("delegate") && origins.includes("delegate_batch") && shared.list().length === 2, origins);
+  check("两个工具共享的控制表统计：terminal=2", shared.stats().terminal === 2, shared.stats());
+  check("无 lifecycle 的宿主照常走后台（不禁止既有行为），并有 warn 留痕说明自持控制表",
+    shared.stats().terminal === 2 && stub.warns.some((m) => m.includes("[cohub background-tasks]") && m.includes("自持本地控制表")),
+    stub.warns);
+}
+
+group("B5. S7：ctx 带 lifecycle 时工具 fallback 路径的事件真实进入 ingestBackgroundEvent");
+{
+  const stub = makeStubCtx({ ...SAME_PROVIDER, withLifecycle: "get" });
+  const tool: any = createDelegateTool(stub.ctx, () => ROUTED, {});
+  await tool.execute({ skill: "co-fixer", prompt: "后台带生命周期", background: true }, makeExec());
+  await stub.jobs[0]?.done;
+  check("delegate 后台事件经 fallback registry 的等价 publish 进入 lifecycle",
+    stub.events.length > 0 && stub.events.every((e) => typeof e?.type === "string" && e.type.startsWith("background/")),
+    stub.events.map((e) => e?.type));
+  check("已接等价 publish 时不再出现「自持本地控制表」降级警告",
+    !stub.warns.some((m) => m.includes("自持本地控制表")), stub.warns);
+}
+
+// ───────────────────────── C. 接线 c：index.ts 源码接线断言 ─────────────────────────
+group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通知中继 + 批5 控制面在合并后完整");
+{
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(path.join(here, "../src/index.ts"), "utf8");
+  check("导入 RouteReceiptLedger 与 COHUB_ROUTE_RECEIPTS_SERVICE",
+    source.includes("import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from \"./route-receipt.ts\";"));
+  check("实例化 RouteReceiptLedger", source.includes("const routeReceipts = new RouteReceiptLedger();"));
+  check("provide cohubRouteReceipts 服务", source.includes("ctx.provide(COHUB_ROUTE_RECEIPTS_SERVICE, routeReceipts)"));
+  check("dispose 时释放台账", source.includes("ctx.effect(() => () => routeReceipts.dispose(), \"cohub: route-receipts\")"));
+  const injected = source.match(/^\s+routeReceipts,\s*$/gm) ?? [];
+  check("两个工具（delegate / delegate_batch）的 options 都注入 routeReceipts", injected.length === 2, injected.length);
+  check("批2/3：backgroundTasks / lifecycle / background-notices 的 provide 与 dispose 仍在",
+    source.includes("ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks)")
+    && source.includes("ctx.effect(() => () => backgroundTasks.dispose(), \"cohub: background-tasks\")")
+    && source.includes("ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle)")
+    && source.includes("ctx.effect(() => () => lifecycle.dispose(), \"cohub: lifecycle\")")
+    && source.includes("ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices)")
+    && source.includes("const unsubscribe = lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });")
+    && /try \{ unsubscribe\(\); \} catch \{ \/\* 已释放 \*\/ \}\s+backgroundNotices\.dispose\(\);\s+\};\s+\}, "cohub: background-notices"\)/.test(source));
+  check("批3：backgroundTasks 的 publish 接到 lifecycle.ingestBackgroundEvent，通知中继订阅 lifecycle.subscribeBackground",
+    source.includes("publish: (event) => { lifecycle.ingestBackgroundEvent(event); }")
+    && source.includes("lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); })"));
+  check("S1：通知中继只做台账（创建时不传 deliver、插件内无 on 订阅方），并在源码注释里写明仅台账",
+    source.includes("S1「仅台账」") && !/createBackgroundNoticeRelay\(\{[^}]*deliver\s*:/.test(source) && !/backgroundNotices\.on\(/.test(source));
+  check("批5：delegate_control 安装并随 dispose 释放",
+    source.includes("installDelegateControlTool(ctx, {")
+    && source.includes("return () => control.dispose();")
+    && source.includes("readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl))"));
+  const btLines = source.match(/^\s+backgroundTasks,\s*$/gm) ?? [];
+  check("两工具的 options 都注入 backgroundTasks（2 处工具 + 1 处 delegate_control 安装 = 3）且 routeReceipts 恰 2 处",
+    btLines.length === 3 && (source.match(/^\s+routeReceipts,\s*$/gm) ?? []).length === 2, btLines.length);
+  const root = path.join(here, "..");
+  const orchestratorMd = readFileSync(path.join(root, "skills/orchestrator.md"), "utf8");
+  const readme = readFileSync(path.join(root, "README.md"), "utf8");
+  const changelog = readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
+  check("B1：orchestrator 提示词与 README 同步为配置驱动口径（省略 background 看 delegateBackground.enabled + defaultFor 全命中），不再写「只认显式 true / 不会被自动打开」",
+    orchestratorMd.includes("省略时看全局 `delegateBackground` 配置") && orchestratorMd.includes("enabled: true") && orchestratorMd.includes("defaultFor` 命中本批**全部**角色")
+    && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
+    && readme.includes("破坏性变更") && readme.includes("省略 `background` 的判定") && !readme.includes("不会把普通批量自动转成后台"));
+  check("B1/S1：CHANGELOG 记录破坏性变更与默认安装行为不变；仅台账说明同步到 README/CHANGELOG",
+    changelog.includes("## [Unreleased]") && changelog.includes("破坏性变更：开启 `delegateBackground` 的部署") && changelog.includes("默认安装（`enabled: false`）行为不变")
+    && readme.includes("仅台账") && changelog.includes("通知中继本版只做台账"));
+}
+
+console.log("");
+if (fail > 0) {
+  console.error(`❌ ${fail} 个断言 FAIL（PASS ${pass} / 共 ${pass + fail}）`);
+  process.exit(1);
+}
+console.log(`✅ route-wiring：${pass} 项断言全部 PASS`);

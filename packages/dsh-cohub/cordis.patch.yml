@@ -33,10 +33,11 @@
         #   - { name: co-oracle,   provider: deepseek-official, model: deepseek-v4-pro, reasoningEffort: high }
         #   - { name: co-explorer, reasoningEffort: low }   # 只降档，模型仍用父会话的
         skills: []
-        # customRoles：用户自定义团队角色（内置 13 个角色之外）。默认 []，即只用内置角色。
+        # customRoles：用户自定义团队角色（内置 18 个角色之外：co-orchestrator + 17 个专职代理）。
+        # 默认 []，即只用内置角色。
         # DSH 0.2 起本字段同样是 volatile（设置页可改、热生效），此处为组合层初始值。
         # 每项字段（schema 层校验，缺必填字段即拒绝挂载）：
-        #   name         kebab-case（^[a-z0-9]+(-[a-z0-9]+)*$），必填，不得与内置 13 个角色重名
+        #   name         kebab-case（^[a-z0-9]+(-[a-z0-9]+)*$），必填，不得与内置 18 个角色重名
         #   description  非空，必填，一句话职责（什么时候该派给它）
         #   prompt       非空，必填，该角色的任务指令（未来映射为子代理 brief）
         #   tools        可选，工具插件 id 数组（如 tool-fs / tool-web / tool-pwsh），默认 []；
@@ -158,6 +159,35 @@
         #     cli: graphify            # 或绝对路径，如 C:\Users\me\AppData\Roaming\npm\graphify.cmd
         graphify:
           enabled: false
+        # delegateControl（批5 / M2「开关试用」）：delegate_control 工具面开关，**默认关闭**（enabled: false）。
+        # 关闭时：工具不进入模型 schema、不可执行，默认仍为前台、现有默认行为逐字不变。
+        # 启用后：主代理 / 纯调度队长（非子代理会话）获得 delegate_control 工具
+        #   （list / status / steer / pause / resume / cancel，cancel 支持 batchId 整批与 batchId+itemId 成员）；
+        #   每轮新用户消息由工具说明引导先 list 发现仍活跃的后台任务。
+        #   只有任务 owner 或真实存活的祖先会话可控制；整批/成员取消仅 owner。
+        #   pause / resume 仍集中受 native-capabilities 门控：rc.4 宿主恒返 CAPABILITY_UNAVAILABLE（不支持暂停/恢复）。
+        # 本开关不改变 delegate / delegate_batch 的委派与后台提交判定（仍由 delegateBackground 与显式 background 参数决定）。
+        # 示例（启用）：
+        #   delegateControl:
+        #     enabled: true
+        delegateControl:
+          enabled: false
+        # nativeTakeover（批4 入口瘦身恢复开关）：三个键**默认全 false** = 由 DSH 原生能力接管；
+        # 只有严格布尔 true 才恢复 cohub 自有入口（"true" / 1 一律按 false）。cohub 设置页不渲染这三个键，
+        # 需在 profile 的 cordis.patch.yml（或等价的 volatile 配置源）里显式配置：
+        #   · todoReminder: true  恢复 cohub 委派返回提醒（todo-nudge）与收尾闸门（todo-gate）；
+        #     false 由原生提醒接管。服务端在每次 turn-stopping / 派发返回时现读 volatile 值，
+        #     配置推送后下一次事件即生效，无需重载插件。
+        #   · compactConfirm: true  恢复 cohub 上下文整理入口（确认按钮 / 压力建议 / 交接草稿）；
+        #     false 由原生 /compact 与自动压缩接管。仅插件挂载时读取一次，切换后须重载 cohub 插件行
+        #     （必要时刷新页面）才生效。
+        #   · jobOutputView: true  恢复 cohub job_output 自定义 Markdown 结果视图（摘要 / 变更 / 验证 / 显示原文）；
+        #     false 使用原生 jobs 展示与完成通知。纯客户端开关：客户端订阅 configForms 快照，配置就绪或变化时
+        #     自动挂载 / 卸载（读不到一律按 false）；若只改了 profile 文件，仍需宿主重载 cohub 插件行并刷新页面。
+        nativeTakeover:
+          todoReminder: false
+          compactConfirm: false
+          jobOutputView: false
 
 # ── tool-cordis：本文件【刻意不挂】────────────────────────────────────────────
 # @deepseek-ai/dsh-tool-cordis 会把一组 Host 级 inspect provider（Service /

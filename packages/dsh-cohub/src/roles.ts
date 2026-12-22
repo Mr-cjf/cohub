@@ -154,6 +154,7 @@ const READ_ONLY_DENY: readonly string[] = [
   "workflow",
   "delegate",
   "delegate_batch",
+  "delegate_control",
   "subagent",
   "subagent_fork",
 ];
@@ -164,6 +165,7 @@ const WRITE_DENY: readonly string[] = [
   "workflow",
   "delegate",
   "delegate_batch",
+  "delegate_control",
   "subagent",
   "subagent_fork",
 ];

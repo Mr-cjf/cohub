@@ -1,21 +1,23 @@
 # dsh-cohub
 
-> 本文对应 **v0.14.0**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.14.0** 及其后的 Unreleased 变更（含 `nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
 
 ## 后台结果与等待方式
 
-`job_output` 的工具详情默认按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」。勾选「显示原文」可查看完整返回文本和状态。空结果、错误和其它后台任务也保留可读展示。
+`job_output` 的工具详情默认由 DSH 原生 jobs 视图展示。若显式开启 `nativeTakeover.jobOutputView: true`（默认 `false`），CoHub 会恢复自己的自定义结果视图：按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」，勾选「显示原文」可查看完整返回文本和状态。开启方式与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关默认全关)。
 
 后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮。完成通知和空闲唤醒由宿主及其配置决定；通知已带完整正文时直接使用，缺少正文才非阻塞读取一次 `job_output`。避免反复查询状态；用户要求进度、通知缺失恢复或明确阻塞依赖时仍可手动读取。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
 
 每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
 
-## 会话内上下文整理确认
+## 会话内上下文整理确认（可选，默认停用）
 
-会话标题栏的「上下文整理」可随时重开专用弹窗。服务端返回 `offer` 时，同一会话同一 epoch 仅自动提示一次，claim/dismiss 由服务端持久化；切换会话不会中断任务。弹窗只显示最近一次真实压力 tokens（含缓存命中）和已配置阈值，未知数值隐去，不显示百分比或固定 272K。此提示与宿主原生 auto 压缩策略独立。
+> 本节描述 `nativeTakeover.compactConfirm: true` 时的恢复行为。该键默认 `false`：会话标题栏不显示 CoHub 的「上下文整理」入口，由宿主原生 `/compact` 与自动压缩策略接管。开启后需重载 CoHub 插件行（必要时刷新页面）。
+
+启用后，会话标题栏的「上下文整理」可随时重开专用弹窗。服务端返回 `offer` 时，同一会话同一 epoch 仅自动提示一次，claim/dismiss 由服务端持久化；切换会话不会中断任务。弹窗只显示最近一次真实压力 tokens（含缓存命中）和已配置阈值，未知数值隐去，不显示百分比或固定 272K。此提示与宿主原生 auto 压缩策略独立。
 
 原生 provider 的「压缩并继续」走 CoHub RPC 的真实压缩动作；Billion Context 的「请求 Billion Context 压缩」先准备并预览短请求，再提示「会增加一次模型调用，是否发送」。第二次点击「填入当前会话草稿」前重读并核验源会话、nonce、epoch、provider 指纹和 idle；切换会话或配置后旧请求失效。当前 SDK 的 `SessionInput.submit(mode?, source?)` 返回 `void`，无法可靠确认提交，因此使用 `conversation.input.requestDraftInitialization(binding, { prompt, whenDraftExists: "keep" })`，仅 `applied` 标记已填稿，由用户自行发送；已有草稿保留，失败保留请求，取消不调用模型。界面不会把待发送请求或模型文字回复标成已发送、已压缩；压缩结果须以实际 compress 工具结果或 ACP 状态核验。不可用 provider 禁止压缩并显示原因。
 
@@ -105,8 +107,8 @@ dsh plugin --profile web add dsh-cohub-office@0.1.0
 - 查看附件、查证或改动文件时，队长用 `delegate` 派给一名队员，多项独立任务用 `delegate_batch` 并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
 - 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
 - 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
-- 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 的委派返回提醒与收尾闸门优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
-- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/todo-nudge.ts` 委派返回后提醒回写；`src/todo-gate.ts` turn-stopping 收尾门禁（仅 Todo 面板且残留 `in_progress` 时）；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化。
+- 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用。CoHub 的委派返回提醒与收尾闸门是**可选的恢复入口**：只有 `nativeTakeover.todoReminder: true` 才启用（默认 `false`，由原生提醒接管）；启用后优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
+- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化；`src/todo-nudge.ts`（委派返回后提醒回写）与 `src/todo-gate.ts`（turn-stopping 收尾门禁，仅 Todo 面板且残留 `in_progress` 时）仅在 `nativeTakeover.todoReminder: true` 时生效，默认停用。
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
@@ -182,41 +184,48 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ## 使用
 
-### 后台批量派发（`delegate_batch` + `background: true`）
+### 后台批量派发（`delegate_batch`）
 
-`delegate_batch` 默认等整批结果返回。加顶层 `background: true` 后语义改为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
+`delegate_batch` 默认等整批结果返回。顶层 `background: true` 语义为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
 
-- 结果用 `job_output` 取，取消用 `job_kill`；后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
-- 失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
+- **省略 `background` 的判定**：与单发 `delegate` 共用同一规则——仅当 `delegateBackground.enabled === true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名，兜底后为 `co-fixer` 等）时才自动后台；否则前台等待。配置缺省 `enabled: false` → 始终前台。
+- **破坏性变更（开启 `delegateBackground` 的部署必读）**：0.14.x 及以前批量只认显式 `background: true`，不读 `config.delegateBackground`。升级后，已开启 `delegateBackground` 且 `defaultFor` 命中的部署里，省略 `background` 的批量调用会从「前台等结果」变成「立刻返回 `submitted` + `jobId`」。不想自动后台请显式写 `background: false`，或调整 `defaultFor`；默认安装（`enabled: false`）行为不变。
+- **降级差异**：单发 `delegate` 后台 start 失败且尚未开始运行时会丢弃草稿、回退前台同步执行；`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响。
+- 结果用 `job_output` 取，取消用 `job_kill`（开启 `delegateControl` 后也可用 `delegate_control` 查看/取消后台任务）；失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
 - 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
-- 前台批量行为不变（`background` 缺省 `false`，不传即旧行为）。
+- 前台批量行为不变（`background: false` 强制前台；默认配置下省略同样走前台）。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（并行 subagent）→ co-planner 方案 → 审核 → 执行 → 验证
 3. 子代理统一通过 DSH 原生 subagent 工具委派，后台任务走 job board
 
-### settings 卡片
+### 设置页（「CoHub 代理」）
 
-**DSH 0.2 起**：本插件**注册独立的设置页**「CoHub 代理模型」——客户端模块
+**DSH 0.2 起**：本插件**注册独立的设置页**「设置 → CoHub 代理」——客户端模块
 （`src/client/index.js`）向 `settings.section` slot 注册一个 section（`order: 12`，插在
-「模型」10 与「插件」15 之间），每个内置角色一行：供应商下拉 + 模型下拉（可降级手填）。
-页面通过 `configForms` 读写 Config 的 volatile `skills` 字段（走 `mutate` 提交，携带读取时的
-revision 做冲突栅栏），因此改完保存即生效，无需重启。
+「模型」10 与「插件」15 之间）。页面分「团队」「角色」两个 tab（默认落在「团队」）：
 
-`reasoningEffort` 仍通过官方表单（`SettingsForms.describe()` 从真实 Loader entry 的
-`fiber.runtime.Config` 投影）配置，在官方表单里是文本字段（档位随模型变化，静态枚举无法表达），
-留空 = 不覆盖；可填档位见上文
+- **团队**：查看、新增、修改或删除团队（成员、队长、说明等）；这里的保存只写 `teams`。
+- **角色**：角色库分内置角色与自定义角色。自定义角色可新建、按模板填充并编辑名称 / 职责 / 提示词 / 类型 / 档位 / 绑定工具；内置角色只读展示目录，可点「编辑」修改字段级覆盖，或「以此模板新建」一条自定义角色。
+- **运行模型**：每个角色卡展开（查看详情）或处于编辑态时显示「运行模型」区——供应商下拉 + 模型下拉（可降级手填）、推理强度分段按钮（默认跟随会话）、最大输出数字输入框。「重置本角色模型」只清空该角色的模型草稿。模型配置写的是 `Config.skills` 中按角色名的一条路由，**是独立草稿**。
+- **三条保存路径互不替代**：
+  - 内置角色编辑区的「保存覆盖」只提交 `roleOverrides`；「还原内置默认」立即清除该角色的覆盖字段（不动模型草稿）。
+  - 自定义角色区的「保存自定义角色」只提交 `customRoles`；「放弃自定义角色修改」只丢弃这部分草稿。
+  - 页面底部「运行模型配置」区的「保存模型路由」只提交 `Config.skills`；「放弃模型修改」只丢弃模型草稿。模型区里的改动**不会**被「保存覆盖」或「保存自定义角色」顺带提交。
+
+页面通过 `configForms` 读写 Config 的 volatile 字段（走 `mutate` 提交，携带读取时的
+revision 做冲突栅栏），因此保存后约 1 秒内生效，无需重启。`reasoningEffort` 就在角色卡的运行模型区用分段按钮选择，档位来自模型目录，留空（默认）表示不覆盖；可填档位见上文
 [按代理配置推理强度](#按代理配置推理强度reasoningeffort)。
 
-`npm run test:client`（`test/client-runtime-0.2.ts`，120 条断言）覆盖该页的渲染契约与写回契约：
+`npm run test:client`（`test/client-runtime-0.2.ts`）覆盖该页的渲染契约、写回契约与原生恢复开关的异步时序（先 `loading` 后 `ready`、describe 失败/重试、开关反复切换、卸载清理）：
 `value=""` 继承占位项、目录加载中/失败降级手填、已存值不可用时 disabled 回显、只读连接、
 revision 冲突拒绝保存、只写显式配置的代理等。
 
-官方表单提交后无需重启即生效：Config 的 `skills` / `schedule` / `delegateRetry` 是 `.volatile()` 字段，
-官方设置页按**活动 profile entry id** 投影这些字段，改动经 `entry.update({config})` 写入 profile patch 后，
+生效链路：Config 的 `skills` 等字段标为 `.volatile()`。模型路由经本页 `mutate` 写入 profile patch 后，
 由 Loader 以 `loader/volatile-update` 提交到运行中的同一 Volatile 引用（无需重挂载）；
 插件每次 delegate 工具 execute 时 `get()` 当前快照，因此下一次工具调用即见更新，正在执行的一次使用起始快照。
-`test/host-integration.ts` 用真实 Loader + `SettingsForms.describe()` 验证了这条链路（含提交后 describe 的 value 与 `config.get()` 一致）。
+`test/host-integration.ts` 用真实 Loader + `SettingsForms.describe()` 验证了 volatile 字段的投影与提交链路（含提交后 describe 的 value 与 `config.get()` 一致）。
+**不要把「volatile」理解为每个字段都会自动出现在官方设置页**：官方表单只投影它支持的 schema 形状；`nativeTakeover` 三个键在 CoHub 设置页和官方表单中都不渲染，必须按下节在 profile 模板里显式配置。
 
 ## 配置（profile 的 cordis.patch.yml，按行 id "cohub" 覆盖）
 
@@ -313,6 +322,44 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 完整字段含义与缺省见 [`cordis.patch.yml`](cordis.patch.yml) 顶部注释块。
 
+### 后台控制面与原生接管开关（默认全关）
+
+以下开关默认关闭，不配置即维持既有行为（工具面、提醒、结果视图都不变）：
+
+```yaml
+- id: cohub
+  name: 'dsh-cohub'
+  config:
+    # 后台任务控制面：默认关闭（工具对模型不可见、不可执行）。
+    # 开启后仅非子代理会话（主代理 / 纯调度队长）可见并可调用 delegate_control：
+    #   list / status / steer / pause / resume / cancel（含整批与成员取消，owner 校验）。
+    # pause / resume 受宿主能力门控，当前 rc.4 一律返回 CAPABILITY_UNAVAILABLE。
+    # 本开关不改变 delegate / delegate_batch 的后台提交判定。
+    delegateControl: { enabled: false }
+    # 原生接管（入口瘦身）：三个键默认 false = 由 DSH 原生能力接管；
+    # 显式置 true 才恢复 cohub 旧入口（严格 === true，字符串 "true" / 1 不算）。
+    nativeTakeover:
+      todoReminder: false     # true = 恢复 cohub 自有提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒）
+      compactConfirm: false   # true = 恢复 cohub 上下文整理入口（确认按钮 / 压力建议 / 交接草稿）
+      jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
+```
+
+`delegateBackground` 的默认配置仍是 `enabled: false`（单发与批量的配置驱动后台都关闭）。
+
+三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
+
+| 键 | 默认 | 恢复后的行为 | 何时读取 / 如何生效 |
+| --- | --- | --- | --- |
+| `todoReminder` | `false` | 恢复 CoHub 的 `todo-nudge` 委派返回提醒与 `todo-gate` 收尾闸门；`false` 由原生提醒接管 | 服务端在每次 turn-stopping 与派发返回时经 `resolveNativeTakeover` 现读；宿主推送新 volatile 值后，下一次事件即生效，无需重载插件 |
+| `compactConfirm` | `false` | 恢复 CoHub 上下文整理入口（标题栏按钮 / 压力建议 / 交接草稿）；`false` 由原生 `/compact` 与自动压缩接管 | 服务端仅在插件挂载（`apply`）时读取一次；切换后必须重载 CoHub 插件行（必要时刷新页面） |
+| `jobOutputView` | `false` | 恢复 CoHub 的 `job_output` 自定义 Markdown 结果视图（摘要 / 变更 / 验证 / 显示原文）；`false` 使用原生 jobs 展示 | 纯客户端开关：客户端订阅 `configForms` 快照，配置就绪或键值变化时自动挂载 / 卸载对应入口，无需重启插件本身；快照未就绪、`unavailable` 或键值非严格 `true` 都按停用。若只改了 profile 文件，仍需重载 CoHub 插件行并刷新页面让新配置到达客户端 |
+
+三个键在 CoHub 设置页与官方表单中均不渲染；请在 profile 的 `cordis.patch.yml`（或等价的 volatile 配置源）的 `cohub.config.nativeTakeover` 下显式配置，模板与逐项说明见本包 [`cordis.patch.yml`](./cordis.patch.yml)。
+
+> 只有 volatile 推送、未重载插件行时的表现可能「半新半旧」：客户端入口（`jobOutputView`、`compactConfirm` 的标题栏按钮）随 `configForms` 快照先出现，而服务端能力（压缩确认闸门、`todo` 提醒）仍是 `apply` 时的旧值——看到入口可用但行为没变，先重载 CoHub 插件行并刷新页面再判定。
+
+**后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
+
 ### 按代理配置推理强度（reasoningEffort）
 
 每条 skill 路由可写的字段：`name`（必填）、`provider`、`model`、`maxTokens`、`reasoningEffort`。
@@ -342,8 +389,8 @@ skills:
 - 配了模型不支持的档位：DSH 会在发出请求前直接抛 `UNSUPPORTED_REASONING_EFFORT`（不做
   clamp/alias）。本插件因此在**provider+model 都确定**时先用 `resolveModelInfo` 预校验：
   不支持则丢弃该强度并告警（委派照常进行，按模型默认档跑）；查询不可用/抛错时放行不拦截。
-- 空串与纯空白视为「未配置」（官方设置页清空文本字段会写回 `""`）。
-- 本字段可选、无默认值：不配置时解析结果不含该键，官方表单也不会把默认档写回每条路由。
+- 空串与纯空白视为「未配置」；在角色卡运行模型区点选「默认」会清空该字段。
+- 本字段可选、无默认值：不配置时解析结果不含该键，设置页也不会把默认档写回每条路由。
 
 ### Graphify 代码图（可选，默认关闭）
 
@@ -403,7 +450,7 @@ graphify:
 
 ### 排查入口
 
-- 设置页「CoHub 代理模型」区块可确认模型路由是否生效。
+- 设置页「设置 → CoHub 代理」的「角色」tab 底部可确认模型路由草稿与保存状态；已保存的路由以配置和实际委派回执为准。
 - 行为异常时先确认宿主 DSH 版本（见「快速开始 → 前置条件」），再查看会话日志定位委派链路。
 
 ## 兼容性
@@ -548,7 +595,7 @@ src/
   text-utils.ts         文本处理小工具
   skills.ts             generate-skills.ts 生成物（禁止手编）
   shared/               主/客户端共享常量
-  client/index.js       客户端模块（设置页「CoHub 代理模型」section 注册）
+  client/index.js       客户端模块（设置页「CoHub 代理」section 注册：团队 / 角色双 tab）
 presets/
   co-orchestrator/          内置 agent preset（纯调度编排，委派工具面补全 + compaction）
   cohub-cordis/             内置 agent preset（创造模式 + 中文身份 + 自包含组合创作技能）
@@ -556,7 +603,7 @@ presets/
   cohub-subagent-write/     子代理可写 preset（工具面硬隔离）
 test/
   unit.ts               基础集成
-  client-runtime-0.2.ts 设置页渲染 / 写回契约（120 条断言）
+  client-runtime-0.2.ts 设置页渲染 / 写回契约 + 原生恢复开关异步时序
   delegate-p1.ts        P1 环境契约注入 + 重试 + 模型回退
   stall-p3.ts           停滞检测
   schedule-p3.ts        调度参数
