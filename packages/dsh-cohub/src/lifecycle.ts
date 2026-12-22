@@ -20,6 +20,19 @@
  * - 终态幂等：同一 dispatchId 的重复 / 迟到 end 只发布一次；end 之后迟到的 start / bind 忽略；
  * - 未知 dispatchId 的 end 仍会发布（带该 dispatchId），不吞掉可观测事实。
  *
+ * 后台控制事件（批 3；独立类型族，不并入上面的 v1 联合）：
+ * - `background/task-created` / `background/control` / `background/state`（`cohub.background/1`）
+ *   经 {@link CohubLifecycleService.ingestBackgroundEvent}（或 backgroundTasks 的 `options.publish`）
+ *   进入本服务，由 `on("background/…")` 与 `subscribeBackground` 分发给订阅者。
+ * - **完全隔离**：`subscribe` / `on("delegate/…")` / `getDispatch` 的语义与负载不变，
+ *   旧订阅者不会收到 background/*；`background/*` 只是被搬运，绝不会推出 `delegate/end`。
+ * - `delegate/end`（以及任何终态事件）只接受终态 outcome（completed / failed / cancelled /
+ *   timeout / aborted）；非终态 outcome 被丢弃并 warn。background/state 的非终态（queued /
+ *   running / interrupting / paused）只属于 background/*，不触发任何 delegate 终态事件。
+ * - 幂等与防串：同一 eventId 只转发一次；同一 taskId 的终态之后，迟到 / 重复的 state 一律丢弃；
+ *   attempt 小于任务最新 attempt 的旧事件（task-created / state）丢弃，旧 attempt 不覆盖新 attempt。
+ *   `background/control` 仅原样搬运（不修改任务快照、不产生或重置任何路由回执 / 计数）。
+ *
  * 配置快照（只读）：roles / teams / models / activeTeam。用 revision（自 1 起、内容变化才递增）
  * 标识快照版本；`getConfig()` 每次现读配置源并去重，变化时同步通知 `subscribeConfig` 订阅者。
  * 订阅者抛错同样被隔离。另以 `pollIntervalMs`（缺省 1000ms）轮询以捕获 volatile 配置的变化。
@@ -34,6 +47,19 @@ import type {
   SkillRouteConfig,
 } from "./delegate.ts";
 import type { OfficeRunModel } from "./run-model.ts";
+import {
+  BACKGROUND_EVENT_TYPES,
+  isBackgroundTerminalState,
+  validateBackgroundEvent,
+  type BackgroundEventType,
+  type BackgroundStateEvent,
+  type BackgroundTaskOrigin,
+  type BackgroundTaskState,
+  type BackgroundTerminalState,
+  type BackgroundTerminalOutcome,
+  type CohubBackgroundEvent,
+  type CohubBackgroundEventMap,
+} from "./native-capabilities.ts";
 
 /** Cordis 服务名（外部插件用 `ctx.inject(["cohubLifecycle"], …)` 订阅）。 */
 export const COHUB_LIFECYCLE_SERVICE = "cohubLifecycle";
@@ -45,6 +71,20 @@ export const COHUB_LIFECYCLE_PROTOCOL = "cohub.lifecycle/1" as const;
 export const LIFECYCLE_EVENT_START = "delegate/start" as const;
 export const LIFECYCLE_EVENT_BIND = "delegate/bind" as const;
 export const LIFECYCLE_EVENT_END = "delegate/end" as const;
+
+/** 终态 outcome 白名单：只有这些值才允许推出 delegate/end（非终态一律丢弃）。 */
+export const LIFECYCLE_TERMINAL_OUTCOMES = Object.freeze([
+  "completed",
+  "failed",
+  "cancelled",
+  "timeout",
+  "aborted",
+] as const);
+export type LifecycleTerminalOutcome = (typeof LIFECYCLE_TERMINAL_OUTCOMES)[number];
+
+export function isLifecycleTerminalOutcome(value: unknown): value is LifecycleTerminalOutcome {
+  return typeof value === "string" && (LIFECYCLE_TERMINAL_OUTCOMES as readonly string[]).includes(value);
+}
 
 /** 一次派发 attempt 的生命周期事件公共字段（全部冻结、只读）。 */
 export interface DelegateLifecycleEventBase {
@@ -87,7 +127,7 @@ export interface DelegateEndEvent extends DelegateLifecycleEventBase {
   readonly childSessionId: string;
   readonly startedAt: number;
   readonly endedAt: number;
-  readonly outcome: DelegateAttemptRecord["outcome"];
+  readonly outcome: LifecycleTerminalOutcome;
   readonly stopReason?: string;
 }
 
@@ -98,6 +138,35 @@ export interface CohubLifecycleEventMap {
   "delegate/start": DelegateStartEvent;
   "delegate/bind": DelegateBindEvent;
   "delegate/end": DelegateEndEvent;
+}
+
+/** `on()` 可订阅的全部事件类型：delegate/*（v1）与 background/*（独立族）。 */
+export type LifecycleEventTypeAll = CohubLifecycleEventType | BackgroundEventType;
+/** `on()` 的类型映射；delegate/* 的映射仍是原 v1 `CohubLifecycleEventMap`（未被改写）。 */
+export type LifecycleEventMapAll = CohubLifecycleEventMap & CohubBackgroundEventMap;
+
+/** 某后台任务的关联快照（只读；由 background/task-created 与 background/state 维护）。 */
+export interface BackgroundTaskSnapshot {
+  readonly taskId: string;
+  readonly ownerSessionId?: string;
+  readonly jobId?: string;
+  readonly origin?: BackgroundTaskOrigin;
+  readonly skill?: string;
+  readonly title?: string;
+  readonly parentSessionId?: string;
+  readonly rootSessionId?: string;
+  readonly itemId?: string;
+  readonly attempt?: number;
+  readonly dispatchId?: string;
+  readonly directionVersion?: number;
+  readonly childSessionId?: string;
+  readonly runId?: string;
+  readonly state?: BackgroundTaskState;
+  readonly terminal?: BackgroundTerminalState;
+  readonly outcome?: BackgroundTerminalOutcome;
+  readonly stopReason?: string;
+  readonly reason?: string;
+  readonly updatedAt?: number;
 }
 
 /** 只读角色视图（来自 resolveSkillSnapshot 的派生字段，不含提示词 / prompt 内容）。 */
@@ -164,7 +233,7 @@ export interface DispatchSnapshot {
   readonly childSessionId?: string;
   readonly ended: boolean;
   readonly endedAt?: number;
-  readonly outcome?: DelegateAttemptRecord["outcome"];
+  readonly outcome?: LifecycleTerminalOutcome;
   readonly stopReason?: string;
 }
 
@@ -197,9 +266,18 @@ export interface CohubLifecycleService {
   readonly version: typeof COHUB_LIFECYCLE_VERSION;
   readonly protocol: typeof COHUB_LIFECYCLE_PROTOCOL;
   /** 按事件类型订阅；返回取消订阅函数（幂等）。 */
-  on<K extends CohubLifecycleEventType>(type: K, listener: (event: CohubLifecycleEventMap[K]) => void): () => void;
-  /** 订阅全部事件；返回取消订阅函数（幂等）。 */
+  on<K extends LifecycleEventTypeAll>(type: K, listener: (event: LifecycleEventMapAll[K]) => void): () => void;
+  /** 订阅全部 delegate/* 事件（v1 语义不变；不会收到 background/*）；返回取消订阅函数（幂等）。 */
   subscribe(listener: (event: CohubLifecycleEvent) => void): () => void;
+  /** 订阅全部 background/* 事件（独立族；与 subscribe 隔离）；返回取消订阅函数（幂等）。 */
+  subscribeBackground(listener: (event: CohubBackgroundEvent) => void): () => void;
+  /**
+   * 接入一条 background/* 事件：校验 → 幂等 / attempt 栅栏 → 分发给 background 订阅者。
+   * 绝不推出 delegate/* 事件；返回是否被接受并转发。
+   */
+  ingestBackgroundEvent(event: unknown): boolean;
+  /** 按 taskId 查后台任务关联快照（只读；未见过 → undefined）。 */
+  getBackgroundTask(taskId: string): BackgroundTaskSnapshot | undefined;
   /** 按 dispatchId 查只读记录快照（start 见过即存在；end 之后保留到剪枝）。 */
   getDispatch(dispatchId: string): DispatchSnapshot | undefined;
   /** 现读并返回冻结的只读配置快照（内容变化时递增 revision 并通知 subscribeConfig 订阅者）。 */
@@ -217,6 +295,10 @@ const DEFAULT_CONFIG_POLL_MS = 1000;
 const MAX_DISPATCHES = 1000;
 /** legacy（无 dispatchId）映射表上限。 */
 const MAX_LEGACY_IDS = 1000;
+/** 后台任务关联快照上限（只淘汰已终态的最旧记录）。 */
+const MAX_BACKGROUND_TASKS = 500;
+/** 已转发的 background eventId 去重表上限（FIFO 淘汰；重投同 eventId 仍在该窗口内幂等）。 */
+const MAX_BACKGROUND_EVENT_IDS = 4000;
 
 let dispatchSeq = 0;
 
@@ -247,8 +329,31 @@ interface DispatchRecord {
   childSessionId?: string;
   ended: boolean;
   endedAt?: number;
-  outcome?: DelegateAttemptRecord["outcome"];
+  outcome?: LifecycleTerminalOutcome;
   stopReason?: string;
+}
+
+interface BackgroundTaskRecord {
+  taskId: string;
+  ownerSessionId?: string;
+  jobId?: string;
+  origin?: BackgroundTaskOrigin;
+  skill?: string;
+  title?: string;
+  parentSessionId?: string;
+  rootSessionId?: string;
+  itemId?: string;
+  attempt?: number;
+  dispatchId?: string;
+  directionVersion?: number;
+  childSessionId?: string;
+  runId?: string;
+  state?: BackgroundTaskState;
+  terminal?: BackgroundTerminalState;
+  outcome?: BackgroundTerminalOutcome;
+  stopReason?: string;
+  reason?: string;
+  updatedAt?: number;
 }
 
 type CohubConfigData = Pick<CohubConfigSnapshot, "activeTeam" | "roles" | "teams" | "models">;
@@ -375,6 +480,11 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
   const configListeners = new Set<(snapshot: CohubConfigSnapshot) => void>();
   const dispatches = new Map<string, DispatchRecord>();
   const legacyIds = new Map<string, string>();
+  // background/* 独立族：独立的类型表、全量订阅表与任务快照（与 delegate/* 的上面几组互不相通）。
+  const backgroundTypedListeners = new Map<BackgroundEventType, Set<(event: any) => void>>();
+  const backgroundListeners = new Set<(event: CohubBackgroundEvent) => void>();
+  const backgroundTasks = new Map<string, BackgroundTaskRecord>();
+  const seenBackgroundEventIds = new Set<string>();
 
   // ── 事件发布 ────────────────────────────────────────────────────────────────
   const publish = (event: CohubLifecycleEvent): void => {
@@ -386,6 +496,128 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
     if (anyListeners.size > 0) {
       for (const listener of [...anyListeners]) safeInvoke("subscribe", () => listener(event));
     }
+  };
+
+  const publishBackground = (event: CohubBackgroundEvent): void => {
+    if (disposed) return;
+    const typed = backgroundTypedListeners.get(event.type);
+    if (typed && typed.size > 0) {
+      for (const listener of [...typed]) safeInvoke(event.type + " on", () => listener(event));
+    }
+    if (backgroundListeners.size > 0) {
+      for (const listener of [...backgroundListeners]) safeInvoke("subscribeBackground", () => listener(event));
+    }
+  };
+
+  const rememberBackgroundEventId = (eventId: string): void => {
+    seenBackgroundEventIds.add(eventId);
+    while (seenBackgroundEventIds.size > MAX_BACKGROUND_EVENT_IDS) {
+      const first = seenBackgroundEventIds.values().next();
+      if (first.done === true) break;
+      seenBackgroundEventIds.delete(first.value);
+    }
+  };
+
+  const rememberBackgroundTask = (rec: BackgroundTaskRecord): void => {
+    backgroundTasks.delete(rec.taskId);
+    backgroundTasks.set(rec.taskId, rec);
+    while (backgroundTasks.size > MAX_BACKGROUND_TASKS) {
+      // 只淘汰已终态的最旧记录；活跃任务不淘汰（活跃数天然有界于后台容量）。
+      let victim: string | undefined;
+      for (const [id, candidate] of backgroundTasks) {
+        if (candidate.terminal !== undefined) { victim = id; break; }
+      }
+      if (victim === undefined) break;
+      backgroundTasks.delete(victim);
+    }
+  };
+
+  /**
+   * 接入 background/*（独立族）。只搬运 + 维护任务关联快照：
+   *   · 校验失败 → warn 丢弃；重复 eventId → 丢弃；
+   *   · 同一 taskId 已终态 → 之后任何 state 丢弃（不重发终态、不推出 end、不产生通知）；
+   *   · 旧 attempt（< 任务最新 attempt）的 task-created / state 迟到 → 丢弃（旧 attempt 不得覆盖新 attempt）；
+   *   · background/control 只原样转发：不改任务快照、不产生 / 重置路由回执、不触发任何 delegate 事件。
+   */
+  const ingestBackgroundEvent = (raw: unknown): boolean => {
+    if (disposed) return false;
+    try {
+      const validation = validateBackgroundEvent(raw);
+      if (!validation.ok) {
+        warn("[cohub lifecycle] 拒绝非法 background 事件（已忽略）：" + validation.errors.join("; "));
+        return false;
+      }
+      const event = validation.event;
+      if (seenBackgroundEventIds.has(event.eventId)) return false;
+      rememberBackgroundEventId(event.eventId);
+      const existing = backgroundTasks.get(event.taskId);
+      if (event.type === "background/control") {
+        if (existing === undefined) {
+          rememberBackgroundTask({
+            taskId: event.taskId,
+            ownerSessionId: event.ownerSessionId,
+            jobId: event.jobId,
+            updatedAt: event.at,
+          });
+        }
+        publishBackground(event);
+        return true;
+      }
+      // 终态之后：不再接受任何 task-created / state（终态幂等、不可回滚）。
+      if (existing?.terminal !== undefined) return false;
+      if (existing?.attempt !== undefined && typeof event.attempt === "number" && event.attempt < existing.attempt) return false;
+      const rec: BackgroundTaskRecord = existing ?? { taskId: event.taskId };
+      rec.ownerSessionId = event.ownerSessionId;
+      rec.jobId = event.jobId;
+      // attempt / dispatchId 只在事件真实携带时才对账落账：缺失或伪造的空值不得抹掉已绑定的关联。
+      if (typeof event.attempt === "number" && Number.isInteger(event.attempt) && event.attempt >= 1) rec.attempt = event.attempt;
+      if (typeof event.dispatchId === "string" && event.dispatchId.length > 0) rec.dispatchId = event.dispatchId;
+      rec.updatedAt = event.at;
+      if (event.type === "background/task-created") {
+        rec.origin = event.origin;
+        rec.skill = event.skill;
+        rec.title = event.title;
+        rec.parentSessionId = event.parentSessionId;
+        rec.rootSessionId = event.rootSessionId;
+        rec.itemId = event.itemId;
+        rec.directionVersion = event.directionVersion;
+      } else {
+        const state: BackgroundStateEvent = event;
+        rec.state = state.state;
+        rec.directionVersion = state.directionVersion;
+        rec.itemId = state.itemId ?? rec.itemId;
+        rec.childSessionId = state.childSessionId;
+        rec.runId = state.runId;
+        rec.stopReason = state.stopReason;
+        rec.reason = state.reason;
+        if (isBackgroundTerminalState(state.state)) {
+          rec.terminal = state.state as BackgroundTerminalState;
+          rec.outcome = state.outcome;
+        }
+      }
+      rememberBackgroundTask(rec);
+      publishBackground(event);
+      return true;
+    } catch (error) {
+      warn("[cohub lifecycle] ingestBackgroundEvent 处理失败（已忽略）：", error);
+      return false;
+    }
+  };
+
+  const getBackgroundTask = (taskId: string): BackgroundTaskSnapshot | undefined => {
+    if (typeof taskId !== "string" || taskId.length === 0) return undefined;
+    const rec = backgroundTasks.get(taskId);
+    if (rec === undefined) return undefined;
+    const snapshot: BackgroundTaskSnapshot = { taskId: rec.taskId };
+    for (const key of [
+      "ownerSessionId", "jobId", "origin", "skill", "title", "parentSessionId", "rootSessionId", "itemId",
+      "attempt", "dispatchId", "directionVersion", "childSessionId", "runId", "state", "terminal", "outcome",
+      "stopReason", "reason", "updatedAt",
+    ] as const) {
+      const value = rec[key];
+      if (value !== undefined) (snapshot as unknown as Record<string, unknown>)[key] = value;
+    }
+    return Object.freeze(snapshot);
   };
 
   const optionalBase = (rec: DispatchRecord): { teamId?: string; model?: OfficeRunModel } => {
@@ -519,6 +751,12 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
       const known = dispatches.get(dispatchId);
       // 终态幂等：同一 dispatchId 的重复 / 迟到 end 只发布一次。
       if (known?.ended === true) return;
+      // 终态闸门：delegate/end 只对终态 outcome 发出；非终态（running / paused / …）一律丢弃并 warn。
+      const outcome = (record as { outcome?: unknown }).outcome;
+      if (!isLifecycleTerminalOutcome(outcome)) {
+        warn("[cohub lifecycle] onAttempt 收到非终态 outcome（不发布 delegate/end）：", String(outcome));
+        return;
+      }
       const rec: DispatchRecord = known ?? { dispatchId, skill: String(record.skill ?? ""), attempt: Number(record.attempt ?? 0), ended: false };
       if (typeof record.skill === "string" && record.skill !== "") rec.skill = record.skill;
       if (typeof record.attempt === "number" && Number.isFinite(record.attempt)) rec.attempt = record.attempt;
@@ -530,7 +768,7 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
       rec.ended = true;
       const endedAt = typeof record.endedAt === "number" ? record.endedAt : Date.now();
       rec.endedAt = endedAt;
-      rec.outcome = record.outcome;
+      rec.outcome = outcome;
       if (record.stopReason !== undefined) rec.stopReason = record.stopReason;
       dispatches.delete(dispatchId);
       dispatches.set(dispatchId, rec);
@@ -547,7 +785,7 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
         childSessionId: typeof rec.childSessionId === "string" ? rec.childSessionId : "",
         startedAt: typeof rec.startedAt === "number" ? rec.startedAt : endedAt,
         endedAt,
-        outcome: record.outcome,
+        outcome,
         ...(record.stopReason !== undefined ? { stopReason: record.stopReason } : {}),
         ...optionalBase(rec),
       });
@@ -596,20 +834,37 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
     };
   };
 
-  const on = <K extends CohubLifecycleEventType>(type: K, listener: (event: CohubLifecycleEventMap[K]) => void): (() => void) => {
+  const on = <K extends LifecycleEventTypeAll>(type: K, listener: (event: LifecycleEventMapAll[K]) => void): (() => void) => {
     if (typeof listener !== "function") return () => {};
-    let set = typedListeners.get(type);
+    const entry = listener as (event: any) => void;
+    if ((BACKGROUND_EVENT_TYPES as readonly string[]).includes(type)) {
+      // background/*：独立的类型表，绝不进入 delegate 的 typedListeners / anyListeners。
+      const btype = type as unknown as BackgroundEventType;
+      let bset = backgroundTypedListeners.get(btype);
+      if (!bset) {
+        bset = new Set<(event: any) => void>();
+        backgroundTypedListeners.set(btype, bset);
+      }
+      bset.add(entry);
+      return () => {
+        const current = backgroundTypedListeners.get(btype);
+        if (!current) return;
+        current.delete(entry);
+        if (current.size === 0) backgroundTypedListeners.delete(btype);
+      };
+    }
+    const dtype = type as unknown as CohubLifecycleEventType;
+    let set = typedListeners.get(dtype);
     if (!set) {
       set = new Set<(event: any) => void>();
-      typedListeners.set(type, set);
+      typedListeners.set(dtype, set);
     }
-    const entry = listener as (event: any) => void;
     set.add(entry);
     return () => {
-      const current = typedListeners.get(type);
+      const current = typedListeners.get(dtype);
       if (!current) return;
       current.delete(entry);
-      if (current.size === 0) typedListeners.delete(type);
+      if (current.size === 0) typedListeners.delete(dtype);
     };
   };
 
@@ -618,6 +873,14 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
     anyListeners.add(listener);
     return () => {
       anyListeners.delete(listener);
+    };
+  };
+
+  const subscribeBackground = (listener: (event: CohubBackgroundEvent) => void): (() => void) => {
+    if (typeof listener !== "function") return () => {};
+    backgroundListeners.add(listener);
+    return () => {
+      backgroundListeners.delete(listener);
     };
   };
 
@@ -684,6 +947,10 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
     configListeners.clear();
     dispatches.clear();
     legacyIds.clear();
+    backgroundTypedListeners.clear();
+    backgroundListeners.clear();
+    backgroundTasks.clear();
+    seenBackgroundEventIds.clear();
   };
 
   const service: CohubLifecycleService = {
@@ -692,6 +959,9 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
     protocol: COHUB_LIFECYCLE_PROTOCOL,
     on,
     subscribe,
+    subscribeBackground,
+    ingestBackgroundEvent,
+    getBackgroundTask,
     getDispatch,
     getConfig,
     subscribeConfig,

@@ -27,6 +27,7 @@ import { createDelegateBatchTool } from "./delegate_batch.ts";
 import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
 // 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
 import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
+import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
@@ -798,6 +799,9 @@ export function apply(ctx: any, config: any) {
   const backgroundTasks: BackgroundTasksService = createBackgroundTaskRegistry({
     ctx,
     ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+    // 批3：background/* 是独立事件族，交给 lifecycle 的独立消费面（on("background/…") / subscribeBackground）。
+    // 只做消费转发：不进 delegate/start|bind|end，不进 lifecycle.subscribe，不改任何派发/预算语义。
+    publish: (event) => { lifecycle.ingestBackgroundEvent(event); },
   });
   try {
     if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks);
@@ -805,6 +809,21 @@ export function apply(ctx: any, config: any) {
     ctx.logger?.warn?.("[cohub background-tasks] 服务提供失败（已忽略，仅内部登记可用）：" + (error instanceof Error ? error.message : String(error)));
   }
   ctx.effect(() => () => backgroundTasks.dispose(), "cohub: background-tasks");
+
+  // ③d 后台终态通知去重中继（批3）：只消费 lifecycle 接纳的 background/* 事件。
+  //     · 同一任务同一终态至多入账一条通知；重试 / 恢复 / 重复终态不再发；不碰预算、不串任务。
+  //     · 本中继不直接发送原生消息（宿主 job 完成通知仍由宿主负责）；以 cohubBackgroundNotices
+  //       暴露，后续通知出口或批4通过 deliver / on() 消费去重后的通知。
+  const backgroundNotices = createBackgroundNoticeRelay({
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+  });
+  lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-notice] 服务提供失败（已忽略，去重中继仍随 lifecycle 事件工作）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => backgroundNotices.dispose(), "cohub: background-notices");
 
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的

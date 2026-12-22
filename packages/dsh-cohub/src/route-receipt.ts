@@ -54,10 +54,22 @@ export interface RouteEpochView extends RouteProposalView {
   adapterDefaults?: { reasoningEffort?: true; maxTokens?: true };
 }
 
+/**
+ * 实际路由的证据来源（批 3）：
+ * - `request/header`：子会话自身提交的 request/header 快照（观察器捕获或活会话 requestHeader()）；
+ * - `modelSelection.lastUsed`：宿主 modelSelection 投影里**最近一次请求头**的 lastUsed
+ *   （绝不读 pending / next —— 那只是提案，不是实际值）。
+ */
+export type RouteEvidenceSource = "request/header" | "modelSelection.lastUsed";
+export const ROUTE_EVIDENCE_REQUEST_HEADER = "request/header" as const;
+export const ROUTE_EVIDENCE_MODEL_SELECTION = "modelSelection.lastUsed" as const;
+
 /** 一次同步捕获的结果：读到 actual，或给出读不到的原因（detail 一律单行、有界）。 */
 export interface RouteCapture {
   actual?: RouteEpochView;
   detail?: string;
+  /** 实际值的证据来源（有 actual 时给出）。 */
+  evidence?: RouteEvidenceSource;
 }
 
 /** 一条路由回执（结构化；渲染见 {@link formatRouteReceipt}）。 */
@@ -75,6 +87,14 @@ export interface RouteReceipt {
   detail?: string;
   /** 实际值与预选值不同的字段（不归因 —— 继承/回退/别名由宿主决定）。 */
   mismatch?: RouteField[];
+  /** 实际值的证据来源（有 actual 时给出；缺省按 request/header 兼容旧捕获）。 */
+  evidence?: RouteEvidenceSource;
+  /** 关联的后台任务 id（后台任务回执才有；只做关联，不参与路由判定）。 */
+  taskId?: string;
+  /** 关联的 attempt dispatchId（与 delegate/start|bind|end 同一个 dispatchId）。 */
+  dispatchId?: string;
+  /** 关联的尝试序号（1-based）。 */
+  attempt?: number;
 }
 
 /** 渲染行的字符上限（回执不进 result-budget 裁剪，自己必须有界）。 */
@@ -149,6 +169,24 @@ function epochFromHeader(header: unknown): RouteEpochView | undefined {
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(maxTokens === undefined ? {} : { maxTokens }),
     ...(Object.keys(adapterDefaults).length === 0 ? {} : { adapterDefaults }),
+  };
+}
+
+/**
+ * 把 modelSelection 投影的 `lastUsed` 折成实际视图（只认 lastUsed，不读 pending / next）。
+ * 没有 provider/model 就没有路由证据 → undefined。
+ */
+function epochFromModelSelection(lastUsed: unknown): RouteEpochView | undefined {
+  if (lastUsed === null || lastUsed === undefined || typeof lastUsed !== "object") return undefined;
+  const view = lastUsed as { provider?: unknown; model?: unknown; reasoningEffort?: unknown };
+  const provider = tokenOf(view.provider);
+  const model = tokenOf(view.model);
+  if (provider === undefined && model === undefined) return undefined;
+  const reasoningEffort = tokenOf(view.reasoningEffort);
+  return {
+    ...(provider === undefined ? {} : { provider }),
+    ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
   };
 }
 
@@ -328,16 +366,50 @@ export class RouteEpochObserver {
       if (victim !== undefined) this.snapshots.delete(victim);
     }
     this.snapshots.set(id, actual.provider === undefined || actual.model === undefined
-      ? { actual, detail: "子会话 request/header 缺少 provider / model" }
-      : { actual });
+      ? { actual, detail: "子会话 request/header 缺少 provider / model", evidence: ROUTE_EVIDENCE_REQUEST_HEADER }
+      : { actual, evidence: ROUTE_EVIDENCE_REQUEST_HEADER });
   }
+}
+
+/**
+ * 投影兜底（批 3）：读宿主 `modelSelection` 投影的 **lastUsed**（最近一次 request/header 的配置）。
+ *
+ * 只认 lastUsed：pending / next 只是还没落地的提案，拿它当 actual 等于把预选洗成事实。
+ * 投影服务不存在 / 抛错 / 没有 lastUsed → 没有证据，返回 undefined（调用方如实 unconfirmed）。
+ */
+function projectionCapture(ctx: any, owner: any, session: any): RouteCapture | undefined {
+  for (const scope of [owner?.ctx, owner, ctx]) {
+    const projections = pickService("sessionProjections", scope);
+    if (projections === undefined) continue;
+    let state: any;
+    try {
+      if (typeof projections.snapshot === "function") {
+        const snapshot = projections.snapshot(session, ["modelSelection"]);
+        state = snapshot?.values?.modelSelection;
+      }
+      if (state === undefined && typeof projections.stateOf === "function") {
+        state = projections.stateOf(session, "modelSelection");
+      }
+    } catch {
+      continue;
+    }
+    if (state === undefined || state === null) continue;
+    const epoch = epochFromModelSelection(state.lastUsed);
+    if (epoch === undefined) continue;
+    return epoch.provider === undefined || epoch.model === undefined
+      ? { actual: epoch, evidence: ROUTE_EVIDENCE_MODEL_SELECTION, detail: "modelSelection.lastUsed 缺少 provider / model" }
+      : { actual: epoch, evidence: ROUTE_EVIDENCE_MODEL_SELECTION };
+  }
+  return undefined;
 }
 
 /**
  * 捕获某个 childId 的实际路由（**零 IO**）。
  *
- * 取证顺序：① {@link RouteEpochObserver} 的派发前快照（rc.5 上唯一可靠的时机）；
- * ② 兜底——子会话仍在内存注册表时同步读 `requestHeader()`（老宿主 / 未装观察器 / 事件早于绑定）。
+ * 取证顺序：① {@link RouteEpochObserver} 的派发前快照（rc.5 上唯一可靠的时机，来源 request/header）；
+ * ② 兜底——子会话仍在内存注册表时同步读 `requestHeader()`（来源 request/header）；
+ * ③ 投影兜底——宿主 `sessionProjections` 的 `modelSelection.lastUsed`（来源 modelSelection.lastUsed，
+ *   只认 lastUsed，绝不读 pending / next）。①②的完整证据优先于投影；都读不到就是 unconfirmed。
  * 永不抛错 —— 读不到只返回 detail，绝不把预选值冒充成 actual。
  *
  * @param observer - 派发前安装的观察器（没有就只走兜底读）。
@@ -362,28 +434,47 @@ export function captureRouteEpoch(
         : "子会话已释放且未捕获到自身 request/header，实际路由未确认",
     };
   }
+  let headerDetail: string | undefined;
+  let headerPartial: RouteCapture | undefined;
   if (typeof session.requestHeader !== "function") {
-    return { detail: "子会话缺少 requestHeader()（宿主版本不支持），实际路由未确认" };
+    headerDetail = "子会话缺少 requestHeader()（宿主版本不支持），实际路由未确认";
+  } else {
+    let raw: unknown;
+    let readFailed = false;
+    try {
+      raw = session.requestHeader();
+    } catch (error) {
+      readFailed = true;
+      headerDetail = "子会话 requestHeader() 读取失败：" + describeError(error);
+    }
+    if (!readFailed) {
+      if (raw === undefined || raw === null) {
+        headerDetail = "子会话尚未记录 request/header，实际路由未确认";
+      } else {
+        const actual = epochFromHeader(raw);
+        if (actual === undefined) {
+          headerDetail = "子会话 request/header 缺少 provider / model";
+        } else if (actual.provider !== undefined && actual.model !== undefined) {
+          return { actual, evidence: ROUTE_EVIDENCE_REQUEST_HEADER };
+        } else {
+          // 只有一半证据（如只有 model）：字段照实保留，整体仍算「未确认」—— 绝不能拿预选值补齐。
+          headerPartial = {
+            actual,
+            detail: "子会话 request/header 缺少 provider / model",
+            evidence: ROUTE_EVIDENCE_REQUEST_HEADER,
+          };
+        }
+      }
+    }
   }
-  let raw: unknown;
-  try {
-    raw = session.requestHeader();
-  } catch (error) {
-    return { detail: "子会话 requestHeader() 读取失败：" + describeError(error) };
+  // ③ 投影兜底：只有 lastUsed 是「已经发生过请求」的证据。
+  const projected = projectionCapture(ctx, owner, session);
+  if (projected !== undefined) {
+    const complete = projected.actual?.provider !== undefined && projected.actual?.model !== undefined;
+    if (complete || headerPartial === undefined) return projected;
   }
-  if (raw === undefined || raw === null) {
-    return { detail: "子会话尚未记录 request/header，实际路由未确认" };
-  }
-  const actual = epochFromHeader(raw);
-  if (actual === undefined) {
-    return { detail: "子会话 request/header 缺少 provider / model" };
-  }
-  // 只有一半证据（如只有 model）：字段照实保留，但整体仍算「未确认」—— 回执必须能看出
-  // provider 缺失，绝不能拿预选值把缺的那一半补齐。
-  if (actual.provider === undefined || actual.model === undefined) {
-    return { actual, detail: "子会话 request/header 缺少 provider / model" };
-  }
-  return { actual };
+  if (headerPartial !== undefined) return headerPartial;
+  return { detail: headerDetail ?? "未捕获到 request/header，实际路由未确认" };
 }
 
 /** 实际值与预选值的差异字段（只列字段名；不做归因）。 */
@@ -428,10 +519,24 @@ export function buildRouteReceipt(input: {
   capture?: RouteCapture;
   childId?: string;
   pendingJobId?: string;
+  taskId?: string;
+  dispatchId?: string;
+  attempt?: number;
 }): RouteReceipt | undefined {
   const childId = tokenOf(input.childId);
   const jobId = tokenOf(input.pendingJobId);
   if (childId === undefined && jobId === undefined) return undefined;
+  const taskId = tokenOf(input.taskId);
+  const dispatchId = tokenOf(input.dispatchId);
+  const attempt = typeof input.attempt === "number" && Number.isInteger(input.attempt) && input.attempt >= 1
+    ? input.attempt
+    : undefined;
+  // 关联键：只做去重/防串绑，不参与路由判定；没给就不出现在回执里（旧调用形状逐字不变）。
+  const association = {
+    ...(taskId === undefined ? {} : { taskId }),
+    ...(dispatchId === undefined ? {} : { dispatchId }),
+    ...(attempt === undefined ? {} : { attempt }),
+  };
   const selected = hasRouteProposal(input.selected) ? input.selected : undefined;
   if (childId === undefined) {
     // 后台刚提交：job 尚未派发，子会话不存在 → 实际值此刻没有任何证据，只标 selected。
@@ -439,6 +544,7 @@ export function buildRouteReceipt(input: {
       phase: "selected",
       ...(selected === undefined ? {} : { selected }),
       jobId,
+      ...association,
       detail: "后台任务尚未派发，实际路由待 job 运行时解析",
     };
   }
@@ -446,11 +552,16 @@ export function buildRouteReceipt(input: {
   if (selected === undefined && actual === undefined) return undefined;
   const confirmed = actual !== undefined && actual.provider !== undefined && actual.model !== undefined;
   const mismatch = mismatchOf(selected, actual);
+  const evidence: RouteEvidenceSource | undefined = actual === undefined
+    ? undefined
+    : (input.capture?.evidence ?? ROUTE_EVIDENCE_REQUEST_HEADER);
   return {
     phase: confirmed ? "confirmed" : "unconfirmed",
     ...(selected === undefined ? {} : { selected }),
     childId,
     ...(actual === undefined ? {} : { actual }),
+    ...(evidence === undefined ? {} : { evidence }),
+    ...association,
     ...(mismatch.length === 0 ? {} : { mismatch }),
     ...(confirmed
       ? {}
@@ -483,11 +594,13 @@ function describeControls(view: RouteProposalView | undefined, fromAdapterDefaul
  */
 export function renderRouteReceiptLine(receipt: RouteReceipt | undefined): string {
   if (receipt === undefined) return "";
-  const owner = receipt.childId !== undefined
-    ? "child=" + receipt.childId
-    : receipt.jobId !== undefined
-      ? "job=" + receipt.jobId
-      : "";
+  const ownerParts: string[] = [];
+  if (receipt.childId !== undefined) ownerParts.push("child=" + receipt.childId);
+  else if (receipt.jobId !== undefined) ownerParts.push("job=" + receipt.jobId);
+  if (receipt.taskId !== undefined) ownerParts.push("task=" + receipt.taskId);
+  if (receipt.dispatchId !== undefined) ownerParts.push("dispatch=" + receipt.dispatchId);
+  if (receipt.attempt !== undefined) ownerParts.push("attempt=" + String(receipt.attempt));
+  const owner = ownerParts.join(" · ");
   const selectedText = receipt.selected !== undefined
     ? "预选 " + describeProviderModel(receipt.selected.provider, receipt.selected.model)
       + describeControls(receipt.selected)
@@ -504,7 +617,10 @@ export function renderRouteReceiptLine(receipt: RouteReceipt | undefined): strin
     actualText = "实际 未确认";
   }
   const tags: string[] = [receipt.phase];
-  if (receipt.actual !== undefined) tags.push("来源 子会话 request/header");
+  if (receipt.actual !== undefined) {
+    const evidence = receipt.evidence ?? ROUTE_EVIDENCE_REQUEST_HEADER;
+    tags.push("来源 " + (evidence === ROUTE_EVIDENCE_MODEL_SELECTION ? "modelSelection.lastUsed" : "子会话 request/header"));
+  }
   if (receipt.mismatch !== undefined && receipt.mismatch.length > 0) {
     tags.push("实际≠预选：" + receipt.mismatch.join("/"));
   } else if (receipt.selected === undefined && receipt.actual !== undefined) {
@@ -525,4 +641,191 @@ export function renderRouteReceiptLine(receipt: RouteReceipt | undefined): strin
 export function formatRouteReceipt(receipt: RouteReceipt | undefined): string {
   const line = renderRouteReceiptLine(receipt);
   return line.length === 0 ? "" : "\n\n" + line;
+}
+
+/** 台账累计计数（只增不减：重试 / 恢复 / 重复投递都不会把任何一项清零）。 */
+export interface RouteReceiptLedgerStats {
+  readonly attempts: number;
+  readonly accepted: number;
+  readonly duplicates: number;
+  readonly stale: number;
+  readonly conflicts: number;
+  readonly rejected: number;
+  readonly confirmed: number;
+  readonly unconfirmed: number;
+  readonly selected: number;
+}
+
+/** 台账准入结果：拒收时带误码与原因，不回显被丢弃的回执为「已绑定」。 */
+export type RouteReceiptAdmission =
+  | { readonly accepted: true; readonly duplicate: boolean; readonly receipt: RouteReceipt }
+  | {
+    readonly accepted: false;
+    readonly code: "MISSING_ASSOCIATION" | "INVALID_ATTEMPT" | "STALE_ATTEMPT" | "ASSOCIATION_CONFLICT";
+    readonly detail: string;
+  };
+
+interface RouteAttemptEpoch {
+  attempt: number;
+  dispatchId?: string;
+  childIds: Set<string>;
+}
+
+function receiptFingerprint(receipt: RouteReceipt): string {
+  return JSON.stringify([
+    receipt.phase,
+    receipt.childId ?? null,
+    receipt.evidence ?? null,
+    receipt.actual ?? null,
+    receipt.selected ?? null,
+    receipt.mismatch ?? null,
+    receipt.detail ?? null,
+  ]);
+}
+
+/**
+ * 路由回执台账（批 3）：按 taskId / dispatchId / attempt 把关，保证
+ * - 旧 attempt 的回执绝不能绑到新 attempt（迟到 / 重放一律 STALE_ATTEMPT 拒收）；
+ * - 同一 attempt 内 dispatchId 前后不一致 → ASSOCIATION_CONFLICT 拒收（不静默改绑）；
+ * - 完全相同的回执重复投递 → duplicate:true 且 confirmed/unconfirmed/selected 不重复计数；
+ * - 计数（attempts/accepted/...）只增不减：重试或恢复只会在同一份计数上累加，没有 reset。
+ *
+ * 它只记账，不改路由、不改预算、不发通知；`background/control` 这类事件不该喂给它。
+ */
+export class RouteReceiptLedger {
+  private readonly attemptsByTask = new Map<string, RouteAttemptEpoch>();
+  private readonly receiptsByDispatch = new Map<string, RouteReceipt>();
+  private readonly latestByTask = new Map<string, RouteReceipt>();
+  private readonly fingerprintByKey = new Map<string, string>();
+  private readonly counters = {
+    attempts: 0,
+    accepted: 0,
+    duplicates: 0,
+    stale: 0,
+    conflicts: 0,
+    rejected: 0,
+    confirmed: 0,
+    unconfirmed: 0,
+    selected: 0,
+  };
+
+  record(receipt: RouteReceipt | undefined): RouteReceiptAdmission {
+    if (receipt === undefined || receipt === null || typeof receipt !== "object") {
+      return this.reject("MISSING_ASSOCIATION", "没有回执可登记：缺少 taskId / dispatchId 关联");
+    }
+    const taskId = tokenOf(receipt.taskId);
+    const dispatchId = tokenOf(receipt.dispatchId);
+    if (taskId === undefined && dispatchId === undefined) {
+      return this.reject("MISSING_ASSOCIATION", "回执缺少 taskId / dispatchId，无法与任务或尝试关联");
+    }
+    if (receipt.attempt !== undefined
+      && (typeof receipt.attempt !== "number" || !Number.isInteger(receipt.attempt) || receipt.attempt < 1)) {
+      return this.reject("INVALID_ATTEMPT", "attempt 必须是 ≥1 的整数");
+    }
+    if (taskId === undefined) {
+      // 只有 dispatchId：按 dispatchId 去重，不猜它属于哪个 attempt。
+      const onlyDispatch = dispatchId as string;
+      return this.admit(`dispatch:${onlyDispatch}`, receipt, receipt, onlyDispatch);
+    }
+    const current = this.attemptsByTask.get(taskId);
+    const attempt = receipt.attempt ?? current?.attempt ?? 1;
+    if (current !== undefined) {
+      if (attempt < current.attempt) {
+        this.counters.stale += 1;
+        this.counters.rejected += 1;
+        return {
+          accepted: false,
+          code: "STALE_ATTEMPT",
+          detail: `任务 ${taskId} 已进入 attempt ${current.attempt}，拒绝 attempt ${attempt} 的迟到回执`,
+        };
+      }
+      if (attempt === current.attempt
+        && current.dispatchId !== undefined
+        && dispatchId !== undefined
+        && current.dispatchId !== dispatchId) {
+        this.counters.conflicts += 1;
+        this.counters.rejected += 1;
+        return {
+          accepted: false,
+          code: "ASSOCIATION_CONFLICT",
+          detail: `任务 ${taskId} 的 attempt ${attempt} 已绑定 dispatchId ${current.dispatchId}，与回执的 ${dispatchId} 不一致`,
+        };
+      }
+    }
+    const normalized: RouteReceipt = receipt.attempt === attempt ? receipt : { ...receipt, attempt };
+    const key = dispatchId !== undefined ? `dispatch:${dispatchId}` : `task:${taskId}#${attempt}`;
+    const existing = this.fingerprintByKey.get(key);
+    const fingerprint = receiptFingerprint(normalized);
+    let stored: RouteReceipt;
+    if (existing !== undefined && existing === fingerprint) {
+      this.counters.duplicates += 1;
+      stored = (dispatchId !== undefined ? this.receiptsByDispatch.get(dispatchId) : this.latestByTask.get(taskId))
+        ?? Object.freeze(normalized);
+      return { accepted: true, duplicate: true, receipt: stored };
+    }
+    // 新 epoch：attempt 前进（或首次见任务）才计一次 attempts；同一 attempt 的更新不重复计。
+    if (current === undefined || attempt > current.attempt) {
+      this.counters.attempts += 1;
+      this.attemptsByTask.set(taskId, {
+        attempt,
+        dispatchId: dispatchId ?? (attempt === current?.attempt ? current.dispatchId : undefined),
+        childIds: new Set<string>(tokenOf(normalized.childId) === undefined ? [] : [tokenOf(normalized.childId) as string]),
+      });
+    } else {
+      if (current.dispatchId === undefined && dispatchId !== undefined) current.dispatchId = dispatchId;
+      const child = tokenOf(normalized.childId);
+      if (child !== undefined) current.childIds.add(child);
+    }
+    stored = Object.freeze(normalized);
+    this.fingerprintByKey.set(key, fingerprint);
+    if (dispatchId !== undefined) this.receiptsByDispatch.set(dispatchId, stored);
+    this.latestByTask.set(taskId, stored);
+    this.counters.accepted += 1;
+    this.counters[stored.phase] += 1;
+    return { accepted: true, duplicate: false, receipt: stored };
+  }
+
+  /** 某任务当前 attempt 的回执（旧 attempt 的迟到回执不会改写它）。 */
+  latestFor(taskId: string): RouteReceipt | undefined {
+    const id = tokenOf(taskId);
+    return id === undefined ? undefined : this.latestByTask.get(id);
+  }
+
+  /** 某 dispatchId 当时被接纳的回执（历史尝试仍可查，不参与「最新」）。 */
+  get(dispatchId: string): RouteReceipt | undefined {
+    const id = tokenOf(dispatchId);
+    return id === undefined ? undefined : this.receiptsByDispatch.get(id);
+  }
+
+  stats(): RouteReceiptLedgerStats {
+    return Object.freeze({ ...this.counters });
+  }
+
+  /** 释放内存表（幂等）；累计计数保留，不清零。 */
+  dispose(): void {
+    this.attemptsByTask.clear();
+    this.receiptsByDispatch.clear();
+    this.latestByTask.clear();
+    this.fingerprintByKey.clear();
+  }
+
+  private reject(code: "MISSING_ASSOCIATION" | "INVALID_ATTEMPT", detail: string): RouteReceiptAdmission {
+    this.counters.rejected += 1;
+    return { accepted: false, code, detail };
+  }
+
+  private admit(key: string, original: RouteReceipt, stored: RouteReceipt, dispatchId: string): RouteReceiptAdmission {
+    const fingerprint = receiptFingerprint(stored);
+    const existing = this.fingerprintByKey.get(key);
+    if (existing !== undefined && existing === fingerprint) {
+      this.counters.duplicates += 1;
+      return { accepted: true, duplicate: true, receipt: this.receiptsByDispatch.get(dispatchId) ?? Object.freeze(stored) };
+    }
+    const frozen = Object.freeze(original);
+    this.fingerprintByKey.set(key, fingerprint);
+    this.receiptsByDispatch.set(dispatchId, frozen);
+    this.counters.accepted += 1;
+    this.counters[frozen.phase] += 1;
+    return { accepted: true, duplicate: false, receipt: frozen };
+  }
 }
