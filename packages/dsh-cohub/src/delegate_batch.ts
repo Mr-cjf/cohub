@@ -4,6 +4,13 @@
 // 跳过 N2 停滞检测和 P1-2 重试，保持简单可靠。
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { formatBackgroundBatchNotice } from "./background-notice.ts";
+// 批2：后台任务控制表 + 统一后台判定（与 delegate 单发共用同一 helper）。
+import {
+  createBackgroundTaskRegistry,
+  decideBackgroundMode,
+  type BackgroundAttemptBinding,
+  type BackgroundTasksService,
+} from "./background-tasks.ts";
 import {
   buildRouteReceipt,
   captureRouteEpoch,
@@ -391,6 +398,11 @@ export function createDelegateBatchTool(
 ) {
   const envContract = createEnvContract(config);
   const envSig = createEnvSig(config);
+  // 批2：后台任务控制表（宿主 index.ts 注入；旧调用方/测试未注入时退回本地实例）。
+  const backgroundTasks: BackgroundTasksService = config.backgroundTasks ?? createBackgroundTaskRegistry({
+    ctx,
+    ...(ctx?.logger === undefined ? {} : { logger: ctx.logger }),
+  });
 
   function resolveRuntimeConfig() {
     const settingsNow = getSettings ? (getSettings() ?? {}) : {};
@@ -415,6 +427,14 @@ export function createDelegateBatchTool(
       customRoles: roleTables.customRoles,
       disabledSkills: config.disabledSkills,
     };
+    // 批2：后台判定配置与 delegate 单发同口径：settings 优先，config 兜底；enabled 缺省 false。
+    const bgCfg = settingsNow.delegateBackground ?? config.delegateBackground;
+    const background = {
+      enabled: bgCfg?.enabled === true,
+      defaultFor: Array.isArray(bgCfg?.defaultFor)
+        ? bgCfg.defaultFor.filter((name: unknown): name is string => typeof name === "string" && name.length > 0)
+        : ([] as string[]),
+    };
     return {
       wallClockBudgetMs: Math.max(0, scheduleCfg?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS),
       maxParallelBatch: Math.min(rawMaxParallel, MAX_BATCH_SIZE),
@@ -423,6 +443,7 @@ export function createDelegateBatchTool(
       presetEnabled,
       teamFilter,
       roleTables,
+      background,
     };
   }
 
@@ -508,6 +529,8 @@ export function createDelegateBatchTool(
     officeRootSessionId?: string;
     /** 真实解析到的团队 id（未配置团队时 undefined）。 */
     officeTeamId?: string | undefined;
+    /** 批2：真实派发成功后的子代理绑定回传（给控制表补 jobId→childSessionId）。 */
+    onAttemptBound?: (binding: BackgroundAttemptBinding) => void;
   }
 
   /**
@@ -703,6 +726,14 @@ export function createDelegateBatchTool(
           skill: input.skillName, attempt: attemptNo, childSessionId: childId, dispatchId,
         });
       } catch { /* 观测失败绝不影响派发 */ }
+      // 批2：把真实绑定写回后台任务控制表（attempt / dispatchId / childSessionId / runId）。
+      try {
+        input.onAttemptBound?.({
+          attempt: attemptNo,
+          dispatchId,
+          ...(childId.length > 0 ? { childSessionId: childId, runId: childId } : {}),
+        });
+      } catch { /* 绑定失败绝不影响派发 */ }
       // 防 unhandledRejection：result 的拒绝由下面的竞速消费，这里只是兜底旁路
       void started.result?.catch?.(() => { /* 消费于 raceInterrupt */ });
       // 结果 settle 的那一刻就补齐终态：超时 / 取消抢先时由 finally 的 finishOffice 收口，
@@ -911,8 +942,8 @@ export function createDelegateBatchTool(
    *     结果预算都在**各自的 job.run() 内**执行，job 之间互不取消、互不阻塞。
    *
    * 硬约束（对应实施合同）：
-   *   1. 只认 `args.background === true`，不看 `config.delegateBackground`：批量后台必须显式请求，
-   *      `false` / 省略一律走前台（不自动打开全局 enabled/defaultFor）。
+ *   1. 后台判定统一走 `decideBackgroundMode`（批2）：显式 `true`/`false` 强制；缺省时才看
+ *      `delegateBackground` 配置（enabled && defaultFor 命中本批**全部成员**才后台；缺省关闭 → 前台）。
    *   2. 无效 task（skill 非法 / 团队越界 / 粒度超限）**不启动 job**，只在自身条目返回 error。
    *   3. jobs 服务缺失、owner 无法解析、`jobs.start` 抛错（容量满 / 无 controller 服务该 owner）
    *      → **该项明确失败**，绝不悄悄回退前台（否则调用方会以为「已后台」而白等 jobId）。
@@ -960,6 +991,10 @@ export function createDelegateBatchTool(
       budget, toolFilterEnabled, presetEnabled, parentComposition,
       observer, officeDispatchPrefix, officeRootSessionId, officeTeamId,
     } = input;
+    // 批2：整批控制表分组 id（与办公室 dispatchId 前缀同源；缺省生成唯一批次号）。
+    const bgBatchId = officeDispatchPrefix !== undefined && officeDispatchPrefix.length > 0
+      ? officeDispatchPrefix
+      : "batch-" + batchStartedAt.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
 
     const results: DelegateBatchResult[] = [];
     const resultEvents: BatchEvent[][] = [];
@@ -1182,6 +1217,35 @@ export function createDelegateBatchTool(
         else parentSig.addEventListener("abort", onParentAbort, { once: true });
       }
 
+      // 批2：提交前生成 taskId 并登记控制表。每项独立 entry / 互斥锁 / requestCancel：
+      // 成员取消只 kill 本 jobId + abort 本项的 cancelAc（绝不触碰同批其它成员）。
+      const bgTask = backgroundTasks.prepareTask({
+        origin: "delegate_batch",
+        ownerSessionId: jobOwnerId,
+        parentSessionId: jobOwnerId,
+        skill: skill.name,
+        title: "delegate_batch:" + taskId + ":" + skill.name,
+        itemId: taskId,
+        batchId: bgBatchId,
+        ...(typeof officeRootSessionId === "string" && officeRootSessionId.length > 0 ? { rootSessionId: officeRootSessionId } : {}),
+        requestCancel: (info) => {
+          try {
+            const killFn = (jobs as any)?.kill;
+            if (typeof killFn === "function") {
+              const killed = killFn.call(jobs, info.jobId);
+              if (killed !== null && killed !== undefined && typeof (killed as any).then === "function") {
+                void Promise.resolve(killed).catch((error: unknown) => {
+                  ctx.logger?.warn?.("[cohub background-batch] jobs.kill 异步失败：" + describeJobStartError(error));
+                });
+              }
+            }
+          } catch (error) {
+            ctx.logger?.warn?.("[cohub background-batch] jobs.kill 失败（已改为 abort 本地运行体）：" + describeJobStartError(error));
+          }
+          try { cancelAc.abort(); } catch { /* 已中止 */ }
+        },
+      });
+
       let jobId: string | undefined;
       try {
         const startJob = (ownerValue: any) => jobs.start({
@@ -1203,9 +1267,17 @@ export function createDelegateBatchTool(
               officeTaskIndex: index,
               ...(officeRootSessionId === undefined ? {} : { officeRootSessionId }),
               ...(officeTeamId === undefined ? {} : { officeTeamId }),
+              // 批2：真实子代理绑定回调 → 写回控制表（jobId→childSessionId 映射 / attempt / dispatchId / runId）。
+              onAttemptBound: (binding: BackgroundAttemptBinding) => {
+                try {
+                  void backgroundTasks.bindAttempt(bgTask.taskId, binding).catch(() => { /* 绑定失败不影响派发 */ });
+                } catch { /* 绑定失败不影响派发 */ }
+              },
             });
             // 独立的吞掉旁路：job 生产方（jobs-local）会读 done，这里再挂一条防 unhandledRejection
             body.catch(() => { /* done 消费同一结果 */ });
+            /** 拒绝分支识别到的超时归因（jobs 终态仍按 failed 结算，控制表记 timeout）。 */
+            let bgTimeoutHint = false;
             const done = body.then(
               (outcome): any => {
                 if (cancelAc.signal.aborted) {
@@ -1229,13 +1301,38 @@ export function createDelegateBatchTool(
                 if (kind === "cancelled") {
                   return { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）" };
                 }
-                if (kind === "timeout") return { status: "failed", detail: message };
+                if (kind === "timeout") {
+                  bgTimeoutHint = true;
+                  return { status: "failed", detail: message };
+                }
                 return cancelAc.signal.aborted
                   ? { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）：" + message }
                   : { status: "failed", detail: message };
               },
-            ).then((settled: any) => {
+            ).then(async (settled: any) => {
               detachParentAbort();
+              // 批2：终态结算（first-wins）。取消经控制表已先结算 cancelled，这里对 killed 的结算会被忽略；
+              // 自然完成先结算则后续 cancel 得到 TERMINAL —— 取消与完成的竞态只结算一次。
+              try {
+                if (settled?.status === "completed") {
+                  await backgroundTasks.settleTask(bgTask.taskId, { state: "completed", outcome: "completed", stopReason: "completed" });
+                } else if (settled?.status === "killed") {
+                  const parentAborted = parentSig?.aborted === true;
+                  await backgroundTasks.settleTask(bgTask.taskId, parentAborted
+                    ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
+                    : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                } else if (bgTimeoutHint) {
+                  await backgroundTasks.settleTask(bgTask.taskId, {
+                    state: "timeout", outcome: "timeout", stopReason: "timeout",
+                    reason: typeof settled?.detail === "string" ? settled.detail : "wall-clock-timeout",
+                  });
+                } else {
+                  const detail = typeof settled?.detail === "string" ? settled.detail : "子代理未完成";
+                  await backgroundTasks.settleTask(bgTask.taskId, { state: "failed", outcome: "failed", stopReason: "failed", reason: detail });
+                }
+              } catch (error) {
+                ctx.logger?.warn?.("[cohub background-batch] 控制表终态结算失败（已忽略）：" + describeJobStartError(error));
+              }
               return settled;
             });
             return {
@@ -1262,6 +1359,8 @@ export function createDelegateBatchTool(
         // 能取消它 —— 这里主动中止，让运行体按 killed 结算并 dispose 子代理句柄。
         try { cancelAc.abort(); } catch { /* 已中止 */ }
         detachParentAbort();
+        // 批2：未提交（无 jobId）→ 丢弃控制表草稿，不发布 task-created / 不保留孤儿 entry。
+        backgroundTasks.discardTask(bgTask.taskId, "start-failed");
         const reason = "后台 job 启动失败：" + describeJobStartError(error);
         ctx.logger?.warn?.("[cohub background-batch] task \"" + taskId + "\"：" + reason);
         pushBatchEvent(taskEvents, { taskId, phase: "job-error", at: Date.now(), detail: reason });
@@ -1279,6 +1378,7 @@ export function createDelegateBatchTool(
         // start() 未抛错但没返回 jobId：同样是未提交 → 中止可能已启动的运行体（不留孤儿）并摘监听器
         try { cancelAc.abort(); } catch { /* 已中止 */ }
         detachParentAbort();
+        backgroundTasks.discardTask(bgTask.taskId, "missing-job-id");
         const reason = "jobs.start 未返回 jobId，本任务未提交";
         ctx.logger?.warn?.("[cohub background-batch] task \"" + taskId + "\"：" + reason);
         pushBatchEvent(taskEvents, { taskId, phase: "job-error", at: Date.now(), detail: reason });
@@ -1295,6 +1395,12 @@ export function createDelegateBatchTool(
       // ⑦ 提交成功：只记「已提交」，不冒充完成
       ctx.logger?.info?.("[cohub background-batch] task \"" + taskId + "\" 已注册为后台 job：" + jobId
         + "（skill=" + skill.name + "）");
+      // 批2：绑定 jobId → 控制表（task-created 等真实 dispatchId 绑定回调后发布；列表/取消已可用）。
+      try {
+        await backgroundTasks.bindJob(bgTask.taskId, jobId);
+      } catch (error) {
+        ctx.logger?.warn?.("[cohub background-batch] 控制表绑定 jobId 失败（已忽略）：" + describeJobStartError(error));
+      }
       pushBatchEvent(taskEvents, {
         taskId, phase: "submitted", at: Date.now(), detail: "job " + jobId + " · " + skill.name,
       });
@@ -1377,17 +1483,17 @@ export function createDelegateBatchTool(
     description: "并发执行多个子代理任务：一次调用并行派发 N 个无依赖任务，返回各自结果。"
       + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批默认 5（上限 20），不重试。"
       + "background:true 时改为「每项各自注册一个独立后台 job」并立即返回各自 jobId（默认等完成通知；缺正文再非阻塞读一次 job_output），不等结果；"
-      + "省略/false 保持前台等待结果。",
+      + "background:false 强制前台等待结果；省略时由 delegateBackground 配置决定（缺省关闭，即前台；开启后须全部角色命中 defaultFor 才后台）。",
 
     parameters: {
-      // 后台批量开关（**仅本批生效**，缺省/省略 = 既有前台语义，逐字不变）。
-      // 故意不接 config.delegateBackground.enabled/defaultFor：批量后台必须是调用方显式指令，
-      // 绝不因全局配置被悄悄改道；也不要求在每个 task 里重复声明（避免 20 项 20 份重复字段）。
+      // 后台批量开关（仅本批生效）。批2 起与 delegate 单发统一：显式 true/false 强制；
+      // 省略时看 delegateBackground 配置（enabled 缺省 false → 仍是前台；开启后须全部角色命中 defaultFor）。
       background: {
         type: "boolean",
         description: "可选，仅作用于本批。true = 每个合法 task 各自注册为一个独立后台 job 并尽快返回汇总"
           + "（含原 id/skill/提交状态/jobId；默认等完成通知，缺正文再非阻塞读一次 job_output，取消用 job_kill），"
-          + "本次调用不等待完成；任务不会因本轮正常结束而被中止。省略或 false = 前台等待结果（旧行为）。"
+          + "本次调用不等待完成；任务不会因本轮正常结束而被中止。false = 强制前台等待结果。"
+          + "省略 = 若配置 delegateBackground.enabled 且 defaultFor 命中本批全部角色则后台，否则前台（配置缺省关闭 → 前台）。"
           + "后台批量不会悄悄回退前台：单项提交失败直接在该项返回 error。",
       },
       tasks: {
@@ -1455,7 +1561,7 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables } = resolveRuntimeConfig();
+      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables, background } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
       // 角色表来自上面这一次 resolveRuntimeConfig（读 currentSettings() 的 volatile 快照），
@@ -1528,35 +1634,49 @@ export function createDelegateBatchTool(
         });
       }
 
-      // ★ 后台批量（顶层 background:true，仅本批生效）：每项各注册一个独立后台 job 并立即返回。
-      //   - 只认显式 true：false / 省略一律走下面的前台路径（既有时序逐字不变）；
-      //   - 不读 config.delegateBackground（不自动打开全局 enabled/defaultFor）；
-      //   - 分支点放在所有 task 规范化之后：无效 task 同样走「不启动、单独报错」的通道。
+      // ★ 批2：统一后台判定（与 delegate 单发同一 helper decideBackgroundMode）。
+      //   - 显式 true 强制后台；显式 false 强制前台；
+      //   - 缺省走 settings/config 的 delegateBackground：enabled 且 defaultFor 命中**全部成员**才后台
+      //     （enabled 缺省 false → 仍为前台，既有默认行为不变）；
+      //   - 只有确认尚未提交（未启动任何子代理/job）才允许回退前台：submitBackgroundBatch 对
+      //     提交失败的项直接返回 error，绝不回退；分支点仍在所有 task 规范化之后，无效 task 同样
+      //     走「不启动、单独报错」的通道。
+      const backgroundDecision = decideBackgroundMode({
+        explicit: args.background,
+        config: background,
+        skills: normalized.map(seed => seed.requestedSkill),
+      });
+      const submitResolvedBackground = () => submitBackgroundBatch({
+        tasks,
+        normalized,
+        batchEvents,
+        parent,
+        exec,
+        batchStartedAt,
+        contractText,
+        skillSnapshot,
+        roleTables,
+        teamFilter,
+        presetId,
+        teamScope,
+        wallClockBudgetMs,
+        budget,
+        toolFilterEnabled,
+        presetEnabled,
+        parentComposition,
+        // P6（办公室）：后台批量同样要出现在办公室里（每个 attempt 一条，语义与前台一致）。
+        ...(observer === undefined ? {} : { observer }),
+        officeDispatchPrefix: officeBatchId,
+        officeRootSessionId: resolveOfficeRootSessionId(parent),
+        officeTeamId: teamScope.team?.id,
+      });
+      // 显式 true 的独立入口（源码级断言要求该字面量位于唯一 maybeDeferTodoNudge 之前且分支内有 return）。
       if (args.background === true) {
-        return await submitBackgroundBatch({
-          tasks,
-          normalized,
-          batchEvents,
-          parent,
-          exec,
-          batchStartedAt,
-          contractText,
-          skillSnapshot,
-          roleTables,
-          teamFilter,
-          presetId,
-          teamScope,
-          wallClockBudgetMs,
-          budget,
-          toolFilterEnabled,
-          presetEnabled,
-          parentComposition,
-          // P6（办公室）：后台批量同样要出现在办公室里（每个 attempt 一条，语义与前台一致）。
-          ...(observer === undefined ? {} : { observer }),
-          officeDispatchPrefix: officeBatchId,
-          officeRootSessionId: resolveOfficeRootSessionId(parent),
-          officeTeamId: teamScope.team?.id,
-        });
+        return await submitResolvedBackground();
+      }
+      // 缺省且配置命中（全部成员 defaultFor）→ 走同一后台提交路径；显式 false 时 backgroundDecision.background=false。
+      if (backgroundDecision.background) {
+        return await submitResolvedBackground();
       }
 
       // 并行启动所有子代理

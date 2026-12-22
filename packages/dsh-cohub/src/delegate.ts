@@ -74,6 +74,13 @@ import type { OfficeRunModel } from "./run-model.ts";
 import { cleanModelToken } from "./run-model.ts";
 // 内核生命周期服务（T2）：dispatchId 生成器与事件服务同源；delegate 不再依赖办公室模块。
 import { nextDispatchId } from "./lifecycle.ts";
+// 批2：后台任务控制表 + 统一后台判定（delegate / delegate_batch 共用）。
+import {
+  createBackgroundTaskRegistry,
+  decideBackgroundMode,
+  type BackgroundTaskDraft,
+  type BackgroundTasksService,
+} from "./background-tasks.ts";
 import {
   resolveOutputContract,
   describeContractForPrompt,
@@ -340,6 +347,8 @@ export interface DelegateConfig {
     /** 这些 skill 在「未显式传 background」时默认走后台 */
     defaultFor?: string[];
   };
+  /** 批2：后台任务控制表（index.ts 注入；独立于 office/observer）。缺省时工具自建一个本地实例。 */
+  backgroundTasks?: BackgroundTasksService;
   /** 250K 委派上下文预算：index.ts 透传**原始 volatile 引用**（Config.delegationContextBudget），
    *  准入闸门每次 execute 经 budgetFromConfig 归一读取（.get() 引用 / 普通对象 / undefined 三形态），
    *  因此设置页热改 cap 后下一次准入即生效；enabled=false → 准入不拦（与 pre-step 同一真值源）。 */
@@ -2677,6 +2686,11 @@ export function buildDelegatePrompt(params: {
 export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config: DelegateConfig = {}, getSettings?: () => any) {
   // 生效的注入/重试配置（防御式默认，未配置或配置为 undefined 时回落保守默认）
   const envContract = createEnvContract(config);
+  // 批2：后台任务控制表（宿主 index.ts 注入；旧调用方/测试未注入时退回本地实例，行为不缺失）。
+  const backgroundTasks: BackgroundTasksService = config.backgroundTasks ?? createBackgroundTaskRegistry({
+    ctx,
+    ...(ctx?.logger === undefined ? {} : { logger: ctx.logger }),
+  });
   // P3-3（N3）：delegateRetry（含 N2 stall 子配置）与 schedule 的生效值 = 当前 cohub settings
   // 优先（settings 未配置时回落 config，行为与现状完全一致）。settings 可在运行期变化
   // （设置卡片），故在每次 execute 时解析，而非工具注册时固定。
@@ -2964,6 +2978,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       //      后台由 job 生产者调用——同一个实现，避免两条路径行为分叉。
       // outerSignal：前台 = exec.signal（父轮次中止转发）；后台 = job cancel 驱动的独立 signal
       //      （后台不能沿用 exec.signal：工具返回后父轮次结束，会把子代理误杀）。
+      // 批2：后台任务草稿（仅后台提交时设置）。reportAttemptBind 据此把 dispatchId / attempt /
+      // childSessionId / runId 写回控制表 —— 补上「jobId → childSessionId」记录。
+      let bgTaskRef: BackgroundTaskDraft | undefined;
       const runAttempts = async (outerSignal: AbortSignal | undefined): Promise<string> => {
         let lastReason = "unknown";
         // P5：SubagentResult.diagnostic 原样保留（官方 run-settlement.js 用它拼错误详情）。
@@ -3049,6 +3066,15 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             }
           };
           const reportAttemptBind = (childSessionId: string): void => {
+            if (bgTaskRef !== undefined) {
+              try {
+                void backgroundTasks.bindAttempt(bgTaskRef.taskId, {
+                  attempt: attemptNo,
+                  dispatchId,
+                  ...(childSessionId.length > 0 ? { childSessionId, runId: childSessionId } : {}),
+                }).catch(() => { /* 绑定失败不影响派发 */ });
+              } catch { /* 绑定失败不影响派发 */ }
+            }
             if (!observer?.onAttemptBind) return;
             try {
               observer.onAttemptBind({ skill: skill.name, attempt: attemptNo, childSessionId, dispatchId });
@@ -3482,9 +3508,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         return text.length > 200 ? text.slice(0, 200) : text;
       };
 
-      const bgWanted = args.background === true
-        || (args.background === undefined && background.enabled && background.defaultFor.includes(skill.name));
-      if (bgWanted) {
+      // 批2：统一后台判定（与 delegate_batch 同一 helper）：显式 true/false 强制；缺省走配置 enabled+defaultFor。
+      const bgDecision = decideBackgroundMode({
+        explicit: args.background,
+        config: background,
+        skills: [skill.name],
+      });
+      if (bgDecision.background) {
         // 优先从 owner（exec.agent）的 ctx 取：servesOwner 按 agent scope 判定 controller，
         // 只用插件 ctx（host 层）会取到不服务该 scope 的实例并抛错降级。
         // 注意：resolveJobOwner 返回的是**实例**，只用于解析 jobs 服务（要用 owner.ctx 判 scope），
@@ -3526,6 +3556,32 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             }
           }
           let jobId: string | undefined;
+          /** jobs.start 的 run() 是否已被执行：已执行即视为已提交，绝不回退前台（防重复派发）。 */
+          let runBodyStarted = false;
+          // 批2：提交前生成 taskId 并登记控制表；取消 = jobs.kill(jobId) + abort 本任务 cancelAc。
+          const bgTask = backgroundTasks.prepareTask({
+            origin: "delegate",
+            ownerSessionId: jobOwnerId,
+            parentSessionId: jobOwnerId,
+            skill: skill.name,
+            title: "delegate:" + skill.name,
+            requestCancel: (info) => {
+              try {
+                if (typeof jobs.kill === "function") {
+                  const killed = jobs.kill(info.jobId);
+                  if (killed !== null && killed !== undefined && typeof (killed as any).then === "function") {
+                    void Promise.resolve(killed).catch((error: unknown) => {
+                      ctx.logger?.warn?.("[cohub background] jobs.kill 异步失败：" + describeBgFallback(error));
+                    });
+                  }
+                }
+              } catch (error) {
+                ctx.logger?.warn?.("[cohub background] jobs.kill 失败（已改为 abort 本地运行体）：" + describeBgFallback(error));
+              }
+              try { cancelAc.abort(); } catch { /* 已中止 */ }
+            },
+          });
+          bgTaskRef = bgTask;
           try {
             const startJob = (ownerValue: any) => jobs.start({
               kind: "delegate",
@@ -3538,6 +3594,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               // 裁到 budget.maxChars，这里给足余量以保证头部契约段不被吃掉。
               outputLimitBytes: Math.max(65_536, budget.maxChars * 4),
               run: () => {
+                runBodyStarted = true;
                 const done = (async () => {
                   try {
                     // 结果先过 cohub 的 result-budget（含 spill locator）再写 job 终态结果，
@@ -3566,9 +3623,28 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                     detachParentAbort();
                   }
                 })();
+                // 批2：终态结算（first-wins）。经控制表取消时已先结算 cancelled，这里对 killed 的结算会被忽略。
+                const settledDone = done.then(async (settled: any) => {
+                  try {
+                    if (settled?.status === "completed") {
+                      await backgroundTasks.settleTask(bgTask.taskId, { state: "completed", outcome: "completed", stopReason: "completed" });
+                    } else if (settled?.status === "killed") {
+                      const parentAborted = parentSig?.aborted === true;
+                      await backgroundTasks.settleTask(bgTask.taskId, parentAborted
+                        ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
+                        : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                    } else {
+                      const detail = typeof settled?.detail === "string" ? settled.detail : "子代理未完成";
+                      await backgroundTasks.settleTask(bgTask.taskId, { state: "failed", outcome: "failed", stopReason: "failed", reason: detail });
+                    }
+                  } catch (error) {
+                    ctx.logger?.warn?.("[cohub background] 控制表终态结算失败（已忽略）：" + describeBgFallback(error));
+                  }
+                  return settled;
+                });
                 return {
                   cancel: () => { try { cancelAc.abort(); } catch { /* 已中止 */ } },
-                  done,
+                  done: settledDone,
                 };
               },
             });
@@ -3577,19 +3653,35 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               started = startJob(jobOwnerId);
             } catch (error) {
               // 0.1.x 兼容：只认实例、传字符串会被拒 → 用实例再试一次。
-              // 安全性：start() 的**第一句**就是 resolveOwner（asar lib/index.js:413），
-              // 而 spec.run(handle) 在最后（:439）。resolveOwner 抛错时 producer 从未启动，
-              // 因此同一个 run 闭包被第二次 start() 复用不会重复 spawn 子代理。
-              if (!/is not the registered agent instance/i.test(String((error as any)?.message ?? error))) throw error;
+              // 批2：run() 已执行过就绝不重试（否则同一任务启动两次 → 重复派发 + 孤儿）。
+              const compatRejection = /is not the registered agent instance/i.test(String((error as any)?.message ?? error));
+              if (!compatRejection || runBodyStarted) throw error;
               started = startJob(jobOwner);
             }
             if (typeof started === "string" && started.length > 0) jobId = started;
           } catch (error) {
             bgFallbackReason = describeBgFallback(error);
+            // 批2：只有确认尚未提交（run 从未启动）才允许回退前台；运行体已启动却拿不到 jobId 时
+            // 绝不重跑前台（会重复派发子代理）：abort 本地运行体 + 丢弃草稿 + 明确报错。
+            if (runBodyStarted) {
+              try { cancelAc.abort(); } catch { /* 已中止 */ }
+              detachParentAbort();
+              backgroundTasks.discardTask(bgTask.taskId, "start-failed-after-run");
+              bgTaskRef = undefined;
+              throw new Error("[cohub background] 后台 job 启动失败且运行体已启动，已中止，不再回退前台重复派发：" + bgFallbackReason);
+            }
+            backgroundTasks.discardTask(bgTask.taskId, "start-failed");
+            bgTaskRef = undefined;
             ctx.logger?.warn?.("[cohub background-fallback] background delegate 不可用，回退前台：" + bgFallbackReason);
           }
           if (jobId !== undefined) {
             ctx.logger?.info?.("[cohub background] delegate 已注册为后台 job：" + jobId + "（skill=" + skill.name + "）");
+            // 批2：绑定 jobId → 控制表（task-created 等真实 dispatchId 绑定回调后发布；列表/取消已可用）。
+            try {
+              await backgroundTasks.bindJob(bgTask.taskId, jobId);
+            } catch (error) {
+              ctx.logger?.warn?.("[cohub background] 控制表绑定 jobId 失败（已忽略）：" + describeBgFallback(error));
+            }
             // 路由回执（后台刚提交）：此刻 job 还没派发，子会话不存在 → 实际 epoch 无证据。
             // phase 固定为 selected 并标注「待 job 运行时解析」，不拿预选值冒充实际值。
             const pendingReceipt = buildRouteReceipt({
@@ -3600,11 +3692,17 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           }
           // 走到这里 = 没有 jobId（start 抛错 / 未返回 id）→ 回退前台，后台运行体不存在：
           // 父轮 abort 监听器必须在此摘除，否则会挂在父 signal 上直到会话释放（泄漏）。
+          try { cancelAc.abort(); } catch { /* 已中止 */ }
           detachParentAbort();
+          backgroundTasks.discardTask(bgTask.taskId, "missing-job-id");
+          bgTaskRef = undefined;
           // start() 未抛错但没给出 jobId：同样是降级，别让它静默
           if (bgFallbackReason === undefined) {
             bgFallbackReason = "jobs.start 未返回 jobId";
             ctx.logger?.warn?.("[cohub background-fallback] " + bgFallbackReason + "，回退前台");
+          }
+          if (runBodyStarted) {
+            throw new Error("[cohub background] jobs.start 未返回 jobId 且运行体已启动，已中止，不再回退前台重复派发");
           }
         } else {
           bgFallbackReason = "jobs 服务不可用（本组合未加载 dsh-jobs / dsh-tool-jobs）";

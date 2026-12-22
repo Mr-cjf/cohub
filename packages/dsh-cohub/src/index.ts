@@ -25,6 +25,8 @@ import { createDelegateBatchTool } from "./delegate_batch.ts";
 // 内核生命周期服务（T2）：版本化公开服务 cohubLifecycle —— 只发布委派生命周期事件与只读配置快照。
 // 内核不再内联办公室：办公室等可选功能由外部插件经 ctx.inject(["cohubLifecycle"], …) 订阅。
 import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
+// 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
+import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
@@ -787,6 +789,23 @@ export function apply(ctx: any, config: any) {
   }
   ctx.effect(() => () => lifecycle.dispose(), "cohub: lifecycle");
 
+  // ③c 后台任务控制表（批2）：独立于办公室 / observer 的 cohubBackgroundTasks 服务。
+  //     · delegate / delegate_batch 显式 background 或按 delegateBackground 配置后台提交时，提交前登记 taskId，
+  //       提交后绑定 jobId → childSessionId/runId/attempt/dispatchId；终态结算与取消竞态只结算一次。
+  //     · 控制面：list/get/steer/cancel/cancelBatch/releaseSession；pause/resume 经 native-capabilities 门控
+  //       返回 CAPABILITY_UNAVAILABLE（rc.4 不支持，绝不宣称已暂停）。
+  //     · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级为仅内部登记。
+  const backgroundTasks: BackgroundTasksService = createBackgroundTaskRegistry({
+    ctx,
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-tasks] 服务提供失败（已忽略，仅内部登记可用）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => backgroundTasks.dispose(), "cohub: background-tasks");
+
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的
   // plugin 对象，导致 cordis 仅以包装层的 inject 解析依赖；若包装层未声明 subagents，
@@ -818,6 +837,8 @@ export function apply(ctx: any, config: any) {
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：只搬运事件，绝不改变派发 / 取消语义（观察者由外部插件订阅）。
     observer: lifecycle.observer,
+    // 批2：后台任务控制表（提交前 taskId → jobId → childSessionId 绑定；取消/终态结算统一入口）。
+    backgroundTasks,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -839,6 +860,8 @@ export function apply(ctx: any, config: any) {
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
     observer: lifecycle.observer,
+    // 批2：后台任务控制表（同上；delegate_batch 缺省按 delegateBackground 配置，须全部角色命中 defaultFor 才后台）。
+    backgroundTasks,
   }, () => currentSettings()));
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）

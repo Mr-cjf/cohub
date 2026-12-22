@@ -1,0 +1,1417 @@
+// test/background-tasks.ts —— 批 2「delegate / delegate_batch 统一后台适配 + 后台任务控制表」回归测试。
+//
+// 覆盖：
+//   A. 统一后台判定矩阵 decideBackgroundMode（显式 true/false、配置 enabled/defaultFor、batch 全角色命中）；
+//   B. 控制表登记与绑定：提交前 taskId → jobId → attempt/dispatchId/childSessionId/runId，事件全部合契约；
+//   C. steer：原生 ctx.subagents.sendMessage 成功/失败/缺失/非 owner/终态/方向过时；
+//   D. cancel / cancelBatch / releaseSession：先结算后副作用、取消↔自然完成竞态只结算一次、成员隔离；
+//   E. pause/resume：rc.4 经 backgroundControlDenial 返回 CAPABILITY_UNAVAILABLE，绝不宣称支持；
+//   F. 清理：终态保留与上限淘汰、dispose、订阅者/发布者抛错隔离；
+//   G. 工具集成（createDelegateTool / createDelegateBatchTool）：默认仍前台、配置 defaultFor 命中才后台、
+//      显式 false 强制前台、已启动运行体后提交失败不回退前台（不重复派发）、jobId/childSessionId 绑定、
+//      自然完成结算、成员取消不误伤同批其他成员。
+// 用法：node test/background-tasks.ts（node >= 24 类型剥离；离线、不写盘）。
+import assert from "node:assert";
+import {
+  COHUB_BACKGROUND_TASKS_SERVICE,
+  COHUB_BACKGROUND_TASKS_VERSION,
+  createBackgroundTaskRegistry,
+  decideBackgroundMode,
+} from "../src/background-tasks.ts";
+import type { BackgroundTasksService } from "../src/background-tasks.ts";
+import { detectNativeCapabilities, validateBackgroundEvent } from "../src/native-capabilities.ts";
+import { createDelegateTool } from "../src/delegate.ts";
+import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+
+let passed = 0;
+const failures: string[] = [];
+
+async function check(label: string, fn: () => void | Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed += 1;
+    console.log("  " + label + ": PASS");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    failures.push(label + ": " + message);
+    console.log("  " + label + ": FAIL —— " + message);
+  }
+}
+function group(title: string): void {
+  console.log("\n── " + title);
+}
+const delay = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(predicate: () => boolean, timeoutMs = 800): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await delay(2);
+  }
+  return predicate();
+}
+function lastOf<T>(list: readonly T[]): T {
+  return list[list.length - 1]!;
+}
+
+// ── rc.4 模拟宿主（与 test/native-capabilities.ts 同形：无 park/resume 公开接口） ──
+function makeRc4Ctx(overrides: Record<string, unknown> = {}): { get(name: string): unknown; services: Record<string, any> } {
+  const tools = {
+    get(name: string): unknown { return name === "cordis_inspect" || name === "todo_write" ? { name } : undefined; },
+    getAll(): unknown[] { return [{ name: "cordis_inspect" }, { name: "todo_write" }]; },
+  };
+  const services: Record<string, any> = {
+    subagents: {
+      startActivation() {},
+      sendMessage() { return "inbox-default"; },
+      interrupt() {},
+      waitForTreeWork() {},
+      drainDescendants() {},
+      list() {},
+      get() {},
+      selectModel() {},
+    },
+    jobs: { start() {}, list() {}, get() {}, kill() { return { ok: true }; }, wait() {} },
+    agentPresets: { list() {} },
+    tools,
+    cordisInspect: {},
+    timeline: {},
+    settings: { describe() {} },
+    compaction: { compactIfNeeded() {} },
+    ...overrides,
+  };
+  return { get: (name: string) => services[name], services };
+}
+
+/** 全局收集所有发布出的事件，最后统一过冻结校验器。 */
+const publishedAll: any[] = [];
+function newRegistry(options: any = {}): { reg: BackgroundTasksService; events: any[] } {
+  const events: any[] = [];
+  const { publish: extraPublish, ...rest } = options;
+  const reg = createBackgroundTaskRegistry({
+    ...rest,
+    publish: (event: any) => {
+      events.push(event);
+      publishedAll.push(event);
+      if (typeof extraPublish === "function") extraPublish(event);
+    },
+  });
+  return { reg, events };
+}
+function assertValidEvents(events: readonly any[]): void {
+  for (const event of events) {
+    const result = validateBackgroundEvent(event);
+    assert.strictEqual(result.ok, true, "事件不符合 cohub.background/1：" + JSON.stringify((result as any).errors ?? result));
+  }
+}
+async function seedRunning(reg: BackgroundTasksService, opts: any = {}): Promise<string> {
+  const owner: string = opts.owner ?? "owner-1";
+  const draft = reg.prepareTask({
+    origin: opts.origin ?? "delegate_batch",
+    ownerSessionId: owner,
+    parentSessionId: owner,
+    skill: "co-fixer",
+    title: "task " + owner,
+    itemId: opts.itemId ?? "t1",
+    batchId: opts.batchId ?? "batch-1",
+    ...(opts.rootSessionId !== undefined ? { rootSessionId: opts.rootSessionId } : {}),
+    ...(opts.requestCancel !== undefined ? { requestCancel: opts.requestCancel } : {}),
+  });
+  await reg.bindJob(draft.taskId, opts.jobId ?? "job-1");
+  await reg.bindAttempt(draft.taskId, {
+    attempt: 1,
+    dispatchId: opts.dispatchId ?? "disp-1",
+    childSessionId: opts.childId ?? "child-1",
+    runId: opts.runId ?? (opts.childId ?? "child-1"),
+  });
+  return draft.taskId;
+}
+function assertRejected(events: any[], result: any, code: string): void {
+  assert.strictEqual(result.ok, false, "应被拒绝");
+  assert.strictEqual(result.code, code, "拒绝码应为 " + code + "，实际 " + result.code);
+  const last = lastOf(events);
+  assert.strictEqual(last.type, "background/control");
+  assert.strictEqual(last.stage, "rejected");
+  assert.strictEqual(last.controlId, result.controlId);
+  assert.strictEqual(last.code, code);
+  const accepted = events.filter((event) => event.type === "background/control" && event.controlId === result.controlId && event.stage === "accepted");
+  assert.strictEqual(accepted.length, 1, "同一 controlId 恰一条 accepted");
+  assert.strictEqual(accepted[0].action, result.action);
+}
+function terminalEventsOf(events: any[], taskId: string): any[] {
+  return events.filter((event) => event.taskId === taskId && event.type === "background/state" && ["completed", "failed", "cancelled", "timeout", "aborted"].includes(event.state));
+}
+
+// ── 工具集成桩：子代理 startActivation + jobs 服务 ─────────────────────────────
+const ROUTES = [
+  { name: "co-fixer", provider: "pa", model: "m1" },
+  { name: "co-explorer", provider: "pa", model: "m1" },
+];
+
+function makeDelegateHarness(options: any = {}): any {
+  const spawned: any[] = [];
+  const disposals: string[] = [];
+  const logs: string[] = [];
+  const records: any[] = [];
+  const jobsService = options.jobs ?? {
+    start(spec: any): string {
+      const id = "djob-" + (records.length + 1);
+      const rec: any = { id, spec, runCalls: 1, cancelCalls: 0 };
+      const handle = spec.run();
+      rec.handle = handle;
+      rec.done = handle?.done;
+      rec.cancel = () => { rec.cancelCalls += 1; return handle?.cancel?.(); };
+      records.push(rec);
+      return id;
+    },
+    kill(jobId: string): unknown {
+      const rec = records.find((item) => item.id === jobId);
+      return rec === undefined ? undefined : rec.cancel();
+    },
+  };
+  const ctx: any = {
+    logger: { info: (m: any) => logs.push(String(m)), warn: (m: any) => logs.push(String(m)) },
+    llm: {
+      listProviders: () => [{ id: "pa" }],
+      listModels: async () => [{ id: "m1", name: "m1" }],
+      resolveModelInfo: async (provider: string, model: string) => ({ provider, id: model, name: model }),
+    },
+    subagents: {
+      async startActivation(spec: any) {
+        spawned.push(spec);
+        const no = spawned.length;
+        const childId = "dchild-" + no;
+        const signal: AbortSignal | undefined = spec?.signal;
+        const ms: number = options.delayMs ?? 8;
+        const result = new Promise<any>((resolve) => {
+          let settled = false;
+          const finish = (outcome: any) => { if (settled) return; settled = true; resolve(outcome); };
+          const timer = setTimeout(() => finish({ output: [{ type: "text", text: "OK-DELEGATE-" + no }], stopReason: "completed" }), ms);
+          if (signal !== undefined) {
+            const onAbort = () => { clearTimeout(timer); finish({ output: [], stopReason: "aborted" }); };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+        return {
+          childId, messageId: "msg-" + childId, result,
+          async dispose() { disposals.push(childId); },
+        };
+      },
+    },
+    get(name: string) { return name === "jobs" ? jobsService : undefined; },
+  };
+  const exec: any = {
+    agent: { id: "p-del", ctx: { get: (name: string) => (name === "jobs" ? jobsService : undefined) }, session: { header: { delegationDepth: 0, id: "sess-del" } } },
+    signal: new AbortController().signal,
+  };
+  const tool: any = createDelegateTool(ctx, () => ROUTES, options.config ?? {}, options.settings === undefined ? undefined : () => options.settings);
+  return { tool, exec, ctx, jobsService, records, spawned, disposals, logs };
+}
+
+function makeBatchHarness(options: any = {}): any {
+  const spawned: any[] = [];
+  const disposals: string[] = [];
+  const envelopes: any[] = [];
+  const records: any[] = [];
+  let no = 0;
+  const jobs = options.jobs ?? {
+    start(spec: any): string {
+      const id = "bjob-" + (records.length + 1);
+      const rec: any = { id, spec, cancelCalls: 0 };
+      const handle = spec.run();
+      rec.done = handle?.done;
+      rec.cancel = () => { rec.cancelCalls += 1; return handle?.cancel?.(); };
+      records.push(rec);
+      return id;
+    },
+    kill(jobId: string): unknown {
+      const rec = records.find((item) => item.id === jobId);
+      return rec === undefined ? undefined : rec.cancel();
+    },
+  };
+  const ctx: any = {
+    logger: { info: () => {}, warn: () => {} },
+    llm: { listProviders: () => [{ id: "pa" }], models: () => [], listModels: async () => [{ id: "m1", name: "m1" }] },
+    get() { return undefined; },
+    subagents: {
+      async startActivation(spec: any) {
+        no += 1;
+        const seq = no;
+        spawned.push(spec);
+        const childId = "bchild-" + seq;
+        const signal: AbortSignal | undefined = spec?.signal;
+        const ms: number = options.delayMs ?? 12;
+        const result = new Promise<any>((resolve) => {
+          let settled = false;
+          const finish = (outcome: any) => { if (settled) return; settled = true; resolve(outcome); };
+          const timer = setTimeout(() => finish({ output: [{ type: "text", text: "STUB-OUT-" + seq }], stopReason: "completed" }), ms);
+          if (signal !== undefined) {
+            const onAbort = () => { clearTimeout(timer); finish({ output: [], stopReason: "aborted" }); };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+        return { childId, messageId: "msg-" + childId, result, async dispose() { disposals.push(childId); } };
+      },
+    },
+  };
+  const agent = { id: "p-batch", ctx: { get: (name: string) => (name === "jobs" ? jobs : undefined) }, session: { header: { delegationDepth: 0, id: "sess-batch" } } };
+  const controller = new AbortController();
+  const exec: any = { agent, signal: controller.signal, onBatchEvents: (envelope: any) => envelopes.push(envelope), deferContext: () => {} };
+  const tool: any = createDelegateBatchTool(ctx, () => ROUTES, options.config ?? {}, options.settings === undefined ? undefined : () => options.settings);
+  return { tool, exec, ctx, jobs, records, spawned, disposals, envelopes, controller };
+}
+
+async function main(): Promise<void> {
+  // ═════════════════════════════════════════════════════════════════════════
+  group("A. 统一后台判定矩阵 decideBackgroundMode");
+
+  await check("常量与服务名稳定", () => {
+    assert.strictEqual(COHUB_BACKGROUND_TASKS_VERSION, 1);
+    assert.strictEqual(COHUB_BACKGROUND_TASKS_SERVICE, "cohubBackgroundTasks");
+    assert.ok(Object.isFrozen(decideBackgroundMode({ explicit: undefined, skills: ["co-fixer"] })));
+  });
+  await check("显式 true 强制后台（即使配置缺省/关闭/defaultFor 不含）", () => {
+    assert.deepStrictEqual(
+      (({ background, source, reason }) => ({ background, source, reason }))(decideBackgroundMode({ explicit: true, skills: ["co-fixer"] })),
+      { background: true, source: "explicit", reason: "explicit-true" },
+    );
+    assert.strictEqual(decideBackgroundMode({ explicit: true, config: { enabled: false, defaultFor: [] }, skills: ["co-fixer"] }).background, true);
+    assert.strictEqual(decideBackgroundMode({ explicit: true, config: { enabled: true, defaultFor: ["co-other"] }, skills: ["co-fixer"] }).background, true);
+    assert.strictEqual(decideBackgroundMode({ explicit: true, skills: [] }).background, true);
+  });
+  await check("显式 false 强制前台（即使配置 enabled 且 defaultFor 命中）", () => {
+    const decision = decideBackgroundMode({ explicit: false, config: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] }, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, false);
+    assert.strictEqual(decision.source, "explicit");
+    assert.strictEqual(decision.reason, "explicit-false");
+  });
+  await check("缺省 + 无配置 → 前台（config-disabled，默认行为仍前台）", () => {
+    const decision = decideBackgroundMode({ explicit: undefined, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, false);
+    assert.strictEqual(decision.source, "config");
+    assert.strictEqual(decision.reason, "config-disabled");
+    assert.strictEqual(decision.enabled, false);
+  });
+  await check("缺省 + enabled:false（哪怕 defaultFor 命中）→ 前台", () => {
+    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: false, defaultFor: ["co-fixer"] }, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, false);
+    assert.strictEqual(decision.reason, "config-disabled");
+  });
+  await check("缺省 + enabled:true 但 defaultFor 为空 → 前台", () => {
+    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: [] }, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, false);
+    assert.strictEqual(decision.reason, "config-no-default-for");
+  });
+  await check("缺省 + enabled:true + defaultFor 命中 → 后台（config-default-for）", () => {
+    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] }, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, true);
+    assert.strictEqual(decision.source, "config");
+    assert.strictEqual(decision.reason, "config-default-for");
+  });
+  await check("batch：全部成员命中 defaultFor 才后台；部分命中 → 前台并列出未命中成员", () => {
+    const config = { enabled: true, defaultFor: ["co-fixer", "co-explorer"] };
+    assert.strictEqual(decideBackgroundMode({ explicit: undefined, config, skills: ["co-fixer", "co-explorer"] }).background, true);
+    const partial = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer"] }, skills: ["co-fixer", "co-explorer"] });
+    assert.strictEqual(partial.background, false);
+    assert.strictEqual(partial.reason, "config-not-in-default-for");
+    assert.deepStrictEqual(partial.unmatched, ["co-explorer"]);
+    assert.deepStrictEqual(partial.skills, ["co-fixer", "co-explorer"]);
+  });
+  await check("缺省 + enabled:true + skills 为空 → 前台（不凭空后台）", () => {
+    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer"] }, skills: [] });
+    assert.strictEqual(decision.background, false);
+    assert.strictEqual(decision.reason, "config-empty-skills");
+  });
+  await check("defaultFor 清洗：非字符串/空串被忽略；null 视为缺省", () => {
+    const decision = decideBackgroundMode({ explicit: null, config: { enabled: true, defaultFor: ["co-fixer", "", 42 as any, null as any] }, skills: ["co-fixer"] });
+    assert.strictEqual(decision.background, true);
+    assert.deepStrictEqual(decision.defaultFor, ["co-fixer"]);
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("B. 控制表登记与绑定：taskId → jobId → attempt/dispatchId/childSessionId/runId");
+
+  await check("提交前生成 taskId；bindJob 后尚无真实绑定不发事件；bindAttempt 后发 created→queued→running", async () => {
+    const { reg, events } = newRegistry({ now: () => 1000 });
+    const draft = reg.prepareTask({ origin: "delegate", ownerSessionId: "owner-1", parentSessionId: "parent-1", skill: "co-fixer", title: "delegate:co-fixer" });
+    assert.match(draft.taskId, /^bgt-/);
+    const fresh = reg.get(draft.taskId)!;
+    assert.strictEqual(fresh.state, "queued");
+    assert.strictEqual(fresh.terminal, false);
+    assert.strictEqual(fresh.jobId, undefined);
+    assert.strictEqual(fresh.attempt, 1);
+    assert.strictEqual(fresh.directionVersion, 1);
+    assert.strictEqual(events.length, 0, "提交前不得发 task-created");
+    const boundJob = await reg.bindJob(draft.taskId, "job-1");
+    assert.strictEqual(boundJob?.jobId, "job-1");
+    assert.strictEqual(boundJob?.childSessionId, undefined);
+    assert.strictEqual(events.length, 0, "无真实 dispatchId/子代理绑定前不发事件");
+    const ok = await reg.bindAttempt(draft.taskId, { attempt: 1, dispatchId: "disp-1", childSessionId: "child-1", runId: "child-1" });
+    assert.strictEqual(ok, true);
+    const snap = reg.get(draft.taskId)!;
+    assert.strictEqual(snap.jobId, "job-1");
+    assert.strictEqual(snap.attempt, 1);
+    assert.strictEqual(snap.dispatchId, "disp-1");
+    assert.strictEqual(snap.childSessionId, "child-1");
+    assert.strictEqual(snap.runId, "child-1");
+    assert.strictEqual(snap.state, "running");
+    assert.strictEqual(snap.terminal, false);
+    assert.deepStrictEqual(events.map((event) => event.type === "background/state" ? "state:" + event.state : event.type), ["background/task-created", "state:queued", "state:running"]);
+    assert.strictEqual(events[0].origin, "delegate");
+    assert.strictEqual(events[0].ownerSessionId, "owner-1");
+    assert.strictEqual(events[0].parentSessionId, "parent-1");
+    assert.strictEqual(events[0].jobId, "job-1");
+    assert.strictEqual(events[0].attempt, 1);
+    assert.strictEqual(events[0].dispatchId, "disp-1");
+    assert.strictEqual(events[0].directionVersion, 1);
+    assert.strictEqual(events[1].previous, undefined);
+    assert.strictEqual(events[2].previous, "queued");
+    assert.strictEqual(events[2].childSessionId, "child-1");
+    assert.strictEqual(events[2].runId, "child-1");
+    assert.strictEqual(new Set(events.map((event) => event.eventId)).size, events.length, "eventId 唯一");
+    assertValidEvents(events);
+    // 查询：按 jobId / owner / childSessionId / batchId 等
+    assert.strictEqual(reg.findByJobId("job-1")?.taskId, draft.taskId);
+    assert.strictEqual(reg.findByJobId("nope"), undefined);
+    assert.strictEqual(reg.findByJobId(""), undefined);
+    assert.strictEqual(reg.list({ jobId: "job-1" }).length, 1);
+    assert.strictEqual(reg.list({ ownerSessionId: "owner-1", childSessionId: "child-1" }).length, 1);
+    assert.strictEqual(reg.list({ ownerSessionId: "other" }).length, 0);
+    assert.strictEqual(reg.list({ terminal: false }).length, 1);
+    assert.strictEqual(reg.list({ terminal: true }).length, 0);
+    // 未知 task：查询为空、绑定/结算安全返回
+    assert.strictEqual(reg.get("bgt-missing"), undefined);
+    assert.strictEqual(await reg.bindJob("bgt-missing", "job-x"), undefined);
+    assert.strictEqual(await reg.bindAttempt("bgt-missing", { attempt: 1, dispatchId: "d" }), false);
+    assert.strictEqual(await reg.settleTask("bgt-missing", { state: "completed" }), false);
+    assert.strictEqual(reg.discardTask("bgt-missing"), false);
+    reg.dispose();
+  });
+
+  await check("新 attempt 绑定（strict 重写/重试）：更新 dispatchId/child 并发同态 running 补充事件（previous 省略）", async () => {
+    const { reg, events } = newRegistry();
+    const taskId = await seedRunning(reg, { jobId: "job-2", dispatchId: "d-1", childId: "c-1" });
+    assert.strictEqual(await reg.bindAttempt(taskId, { attempt: 2, dispatchId: "d-2", childSessionId: "c-2", runId: "c-2" }), true);
+    const snap = reg.get(taskId)!;
+    assert.strictEqual(snap.attempt, 2);
+    assert.strictEqual(snap.dispatchId, "d-2");
+    assert.strictEqual(snap.childSessionId, "c-2");
+    assert.strictEqual(snap.runId, "c-2");
+    assert.strictEqual(snap.state, "running");
+    const last = lastOf(events);
+    assert.strictEqual(last.type, "background/state");
+    assert.strictEqual(last.state, "running");
+    assert.strictEqual(last.previous, undefined);
+    assert.strictEqual(last.attempt, 2);
+    assert.strictEqual(last.dispatchId, "d-2");
+    assert.strictEqual(last.reason, "attempt-bound");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("discardTask：未提交流程丢弃草稿不留孤儿；已终态不可丢弃", async () => {
+    const { reg, events } = newRegistry();
+    const draft = reg.prepareTask({ origin: "delegate", ownerSessionId: "owner-1", parentSessionId: "owner-1", skill: "co-fixer", title: "t" });
+    await reg.bindJob(draft.taskId, "job-draft");
+    assert.strictEqual(reg.stats().active, 1);
+    assert.strictEqual(reg.discardTask(draft.taskId, "start-failed"), true);
+    assert.strictEqual(reg.get(draft.taskId), undefined);
+    assert.strictEqual(reg.findByJobId("job-draft"), undefined);
+    assert.strictEqual(reg.stats().active, 0);
+    assert.strictEqual(events.length, 0);
+    const taskId = await seedRunning(reg, { jobId: "job-keep" });
+    assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed" }), true);
+    assert.strictEqual(reg.discardTask(taskId), false, "终态记录由保留/淘汰策略管理");
+    assert.ok(reg.get(taskId) !== undefined);
+    reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("C. steer（原生 ctx.subagents.sendMessage）");
+
+  await check("owner 对 running 任务 steer 成功：真实 sender/target/message 调用 + accepted→applied + directionVersion 递增", async () => {
+    const ctx = makeRc4Ctx();
+    const calls: any[] = [];
+    const { reg, events } = newRegistry({ ctx });
+    ctx.services.subagents.sendMessage = function (this: any, sender: string, target: string, message: string, opts: any) {
+      calls.push({ self: this, sender, target, message, opts, eventsAtCall: events.length });
+      return "inbox-1";
+    };
+    const taskId = await seedRunning(reg, { owner: "owner-s", jobId: "job-s1", childId: "child-s1" });
+    assert.strictEqual(reg.controlGate().canSteer, true);
+    const before = events.length;
+    const result = await reg.steer({ taskId, actorSessionId: "owner-s", message: "请聚焦 A" });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.action, "steer");
+    assert.strictEqual(result.taskId, taskId);
+    assert.strictEqual(result.code, undefined);
+    assert.strictEqual(result.state, "running");
+    assert.strictEqual(result.directionVersion, 2);
+    assert.strictEqual(result.messageId, "inbox-1");
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].sender, "owner-s");
+    assert.strictEqual(calls[0].target, "child-s1");
+    assert.strictEqual(calls[0].message, "请聚焦 A");
+    assert.strictEqual(calls[0].self, ctx.services.subagents, "sendMessage 必须以 subagents 为 this");
+    assert.strictEqual(calls[0].eventsAtCall, before + 1, "accepted 必须先于 sendMessage 调用发布");
+    const added = events.slice(before);
+    assert.deepStrictEqual(added.map((event) => event.stage), ["accepted", "applied"]);
+    assert.strictEqual(added[0].controlId, result.controlId);
+    assert.strictEqual(added[1].controlId, result.controlId);
+    assert.strictEqual(added[0].action, "steer");
+    assert.strictEqual(added[0].directionVersion, 2);
+    assert.strictEqual(added[1].directionVersion, 2);
+    assert.strictEqual(added[1].actorSessionId, "owner-s");
+    assert.ok(!("code" in added[0]) && !("code" in added[1]));
+    assert.strictEqual(reg.get(taskId)!.directionVersion, 2);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("非 owner → UNAUTHORIZED（accepted→rejected）；空 actor → UNAUTHORIZED 无事件；NOT_FOUND 无事件", async () => {
+    const ctx = makeRc4Ctx();
+    let sends = 0;
+    ctx.services.subagents.sendMessage = () => { sends += 1; return "x"; };
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-a", jobId: "job-a" });
+    const intruder = await reg.steer({ taskId, actorSessionId: "owner-b", message: "越权" });
+    assertRejected(events, intruder, "UNAUTHORIZED");
+    assert.strictEqual(intruder.capability, undefined);
+    const count1 = events.length;
+    const emptyActor = await reg.steer({ taskId, actorSessionId: "", message: "x" });
+    assert.strictEqual(emptyActor.ok, false);
+    assert.strictEqual(emptyActor.code, "UNAUTHORIZED");
+    assert.strictEqual(events.length, count1, "空 actor 早退不发事件");
+    const missing = await reg.steer({ taskId: "bgt-none", actorSessionId: "owner-a", message: "x" });
+    assert.strictEqual(missing.ok, false);
+    assert.strictEqual(missing.code, "NOT_FOUND");
+    assert.strictEqual(events.length, count1);
+    assert.strictEqual(sends, 0);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("queued（尚未绑定子代理）/ 空 message → INVALID_STATE / CONFLICT", async () => {
+    const ctx = makeRc4Ctx();
+    let sends = 0;
+    ctx.services.subagents.sendMessage = () => { sends += 1; return "x"; };
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-q", jobId: "job-q" });
+    const tooLong = await reg.steer({ taskId, actorSessionId: "owner-q", message: "   " });
+    assertRejected(events, tooLong, "CONFLICT");
+    assert.strictEqual(sends, 0);
+    // 只提交 jobId、未绑定子代理 → state 仍 queued
+    const draft = reg.prepareTask({ origin: "delegate", ownerSessionId: "owner-q2", parentSessionId: "owner-q2", skill: "co-fixer", title: "t" });
+    await reg.bindJob(draft.taskId, "job-q2");
+    const early = await reg.steer({ taskId: draft.taskId, actorSessionId: "owner-q2", message: "太早" });
+    assertRejected(events, early, "INVALID_STATE");
+    assert.strictEqual(sends, 0);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("sendMessage 异步拒绝 / 同步抛错 → rejected CONFLICT，任务仍 running，不冒充生效", async () => {
+    for (const mode of ["reject", "throw"] as const) {
+      const ctx = makeRc4Ctx();
+      ctx.services.subagents.sendMessage = mode === "reject"
+        ? async () => { throw new Error("inbox full"); }
+        : () => { throw new Error("sync send boom"); };
+      const { reg, events } = newRegistry({ ctx });
+      const taskId = await seedRunning(reg, { owner: "owner-f", jobId: "job-f", childId: "child-f" });
+      const result = await reg.steer({ taskId, actorSessionId: "owner-f", message: "继续" });
+      assertRejected(events, result, "CONFLICT");
+      assert.ok(String(result.reason).includes(mode === "reject" ? "inbox full" : "sync send boom"));
+      assert.strictEqual(result.state, "running");
+      assert.strictEqual(reg.get(taskId)!.state, "running");
+      assert.strictEqual(reg.get(taskId)!.terminal, false);
+      const stages = events.filter((event) => event.type === "background/control" && event.controlId === result.controlId).map((event) => event.stage);
+      assert.deepStrictEqual(stages, ["accepted", "rejected"]);
+      assertValidEvents(events);
+      reg.dispose();
+    }
+  });
+
+  await check("方向过时：旧 steer 的迟到结果 → rejected STALE_DIRECTION；新方向正常 applied", async () => {
+    const ctx = makeRc4Ctx();
+    let releaseFirst: ((value: unknown) => void) | undefined;
+    const { reg, events } = newRegistry({ ctx });
+    ctx.services.subagents.sendMessage = (_sender: string, _target: string, message: string) => {
+      if (message === "first") return new Promise((resolve) => { releaseFirst = resolve; });
+      return Promise.resolve({ id: "inbox-2" });
+    };
+    const taskId = await seedRunning(reg, { owner: "owner-d", jobId: "job-d", childId: "child-d" });
+    const p1 = reg.steer({ taskId, actorSessionId: "owner-d", message: "first" });
+    assert.ok(await waitFor(() => releaseFirst !== undefined, 300), "第一次 steer 已进入原生发送");
+    const r2 = await reg.steer({ taskId, actorSessionId: "owner-d", message: "second" });
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.directionVersion, 3);
+    assert.strictEqual(r2.messageId, "inbox-2");
+    releaseFirst!("inbox-1-late");
+    const r1 = await p1;
+    assertRejected(events, r1, "STALE_DIRECTION");
+    assert.strictEqual(r1.directionVersion, 3, "拒绝事件带当前方向版本");
+    assert.strictEqual(events.filter((event) => event.type === "background/control" && event.stage === "applied" && event.action === "steer").length, 1);
+    assert.strictEqual(reg.get(taskId)!.directionVersion, 3);
+    assert.strictEqual(reg.get(taskId)!.state, "running");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("宿主缺少 subagents.sendMessage → rejected CAPABILITY_UNAVAILABLE（不调用不存在的接口）", async () => {
+    const ctx = makeRc4Ctx();
+    delete ctx.services.subagents.sendMessage;
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-c", jobId: "job-c" });
+    assert.strictEqual(reg.controlGate().canSteer, false);
+    const result = await reg.steer({ taskId, actorSessionId: "owner-c", message: "x" });
+    assertRejected(events, result, "CAPABILITY_UNAVAILABLE");
+    assert.strictEqual(result.capability, "subagents.sendMessage");
+    assert.ok(typeof result.fallback === "string" && result.fallback!.length > 0);
+    reg.dispose();
+  });
+
+  await check("终态任务 steer → rejected TERMINAL，不再调用 sendMessage", async () => {
+    const ctx = makeRc4Ctx();
+    let sends = 0;
+    ctx.services.sendMessage = undefined;
+    ctx.services.subagents.sendMessage = () => { sends += 1; return "x"; };
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-t", jobId: "job-t" });
+    assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }), true);
+    const before = events.length;
+    const result = await reg.steer({ taskId, actorSessionId: "owner-t", message: "迟到指令" });
+    assertRejected(events, result, "TERMINAL");
+    assert.strictEqual(sends, 0);
+    assert.strictEqual(result.state, "completed");
+    assert.strictEqual(events.length, before + 2);
+    reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("D. cancel / 竞态单次结算 / 成员隔离 / 整批取消 / releaseSession");
+
+  await check("cancel running：accepted→state interrupting→state cancelled→applied；handler 收到 taskId/jobId/reason/actor", async () => {
+    const ctx = makeRc4Ctx();
+    const cancels: any[] = [];
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, {
+      owner: "owner-k", jobId: "job-k", itemId: "tk", batchId: "batch-k",
+      requestCancel: (info: any) => { cancels.push(info); },
+    });
+    const result = await reg.cancel({ taskId, actorSessionId: "owner-k", reason: "用户取消" });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.action, "cancel");
+    assert.strictEqual(result.state, "cancelled");
+    assert.strictEqual(result.directionVersion, 1);
+    assert.deepStrictEqual(cancels, [{ taskId, jobId: "job-k", reason: "用户取消", actorSessionId: "owner-k" }]);
+    const snap = reg.get(taskId)!;
+    assert.strictEqual(snap.terminal, true);
+    assert.strictEqual(snap.state, "cancelled");
+    assert.strictEqual(snap.terminalState, "cancelled");
+    assert.strictEqual(snap.outcome, undefined, "cancelled 不对应 outcome");
+    assert.strictEqual(snap.reason, "用户取消");
+    assert.strictEqual(snap.stopReason, "control-cancel");
+    assert.ok(typeof snap.terminalAt === "number");
+    const added = events.slice(3);
+    assert.deepStrictEqual(added.map((event) => event.type === "background/control" ? "control:" + event.stage : "state:" + event.state), ["control:accepted", "state:interrupting", "state:cancelled", "control:applied"]);
+    assert.strictEqual(added[0].controlId, result.controlId);
+    assert.strictEqual(added[3].controlId, result.controlId);
+    assert.strictEqual(added[1].previous, "running");
+    assert.strictEqual(added[1].reason, "cancel-requested");
+    assert.strictEqual(added[2].previous, "interrupting");
+    assert.strictEqual(added[2].state, "cancelled");
+    assert.strictEqual(added[2].outcome, undefined);
+    assert.strictEqual(added[2].reason, "用户取消");
+    assert.strictEqual(added[2].stopReason, "control-cancel");
+    assertValidEvents(events);
+    // 终态后再次 cancel → TERMINAL rejected；handler 不再被调用（闭包已释放）
+    const again = await reg.cancel({ taskId, actorSessionId: "owner-k" });
+    assertRejected(events, again, "TERMINAL");
+    assert.strictEqual(cancels.length, 1);
+    // dispose 不重复取消已终态任务
+    reg.dispose();
+    assert.strictEqual(cancels.length, 1);
+  });
+
+  await check("无 requestCancel 时走宿主 jobs.kill(jobId) 兜底；无 kill 且无 handler → CAPABILITY_UNAVAILABLE", async () => {
+    const ctx = makeRc4Ctx();
+    const killed: string[] = [];
+    ctx.services.jobs.kill = (jobId: string) => { killed.push(jobId); return { jobId, status: "killed" }; };
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-fb", jobId: "job-fb" });
+    const result = await reg.cancel({ taskId, actorSessionId: "owner-fb" });
+    assert.strictEqual(result.ok, true);
+    assert.deepStrictEqual(killed, ["job-fb"]);
+    assertValidEvents(events);
+    reg.dispose();
+
+    const ctx2 = makeRc4Ctx();
+    delete ctx2.services.jobs.kill;
+    const second = newRegistry({ ctx: ctx2 });
+    const t2 = await seedRunning(second.reg, { owner: "owner-fb2", jobId: "job-fb2" });
+    const denied = await second.reg.cancel({ taskId: t2, actorSessionId: "owner-fb2" });
+    assertRejected(second.events, denied, "CAPABILITY_UNAVAILABLE");
+    assert.strictEqual(second.reg.get(t2)!.state, "running", "拒绝不改状态");
+    second.reg.dispose();
+  });
+
+  await check("非 owner cancel → UNAUTHORIZED 不调 handler；空 actor → UNAUTHORIZED 无事件；缺 jobId → INVALID_STATE", async () => {
+    let calls = 0;
+    const { reg, events } = newRegistry();
+    const taskId = await seedRunning(reg, { owner: "owner-o", jobId: "job-o", requestCancel: () => { calls += 1; } });
+    const bad = await reg.cancel({ taskId, actorSessionId: "someone-else" });
+    assertRejected(events, bad, "UNAUTHORIZED");
+    const before = events.length;
+    const empty = await reg.cancel({ taskId, actorSessionId: "" });
+    assert.strictEqual(empty.ok, false);
+    assert.strictEqual(empty.code, "UNAUTHORIZED");
+    assert.strictEqual(events.length, before);
+    assert.strictEqual(calls, 0);
+    assert.strictEqual(reg.get(taskId)!.state, "running");
+    const draft = reg.prepareTask({ origin: "delegate", ownerSessionId: "owner-o", parentSessionId: "owner-o", skill: "co-fixer", title: "t" });
+    const unsubmitted = await reg.cancel({ taskId: draft.taskId, actorSessionId: "owner-o" });
+    assert.strictEqual(unsubmitted.ok, false);
+    assert.strictEqual(unsubmitted.code, "INVALID_STATE");
+    assert.strictEqual(calls, 0);
+    reg.dispose();
+  });
+
+  await check("竞态：自然完成先到 → 随后 cancel 得 TERMINAL，終态事件只一次，handler 不执行", async () => {
+    let calls = 0;
+    const { reg, events } = newRegistry();
+    const taskId = await seedRunning(reg, { owner: "owner-r", jobId: "job-r", requestCancel: () => { calls += 1; } });
+    assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }), true);
+    const afterSettle = events.length;
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assert.strictEqual(lastOf(events).state, "completed");
+    assert.strictEqual(lastOf(events).outcome, "completed");
+    assert.strictEqual(lastOf(events).previous, "running");
+    const cancelResult = await reg.cancel({ taskId, actorSessionId: "owner-r" });
+    assertRejected(events, cancelResult, "TERMINAL");
+    assert.strictEqual(cancelResult.state, "completed");
+    assert.strictEqual(calls, 0);
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assert.strictEqual(events.slice(afterSettle).filter((event) => event.type === "background/state").length, 0, "TERMINAL 拒绝不得发布状态事件");
+    assert.strictEqual(reg.get(taskId)!.state, "completed");
+    assert.strictEqual(await reg.settleTask(taskId, { state: "failed", outcome: "failed" }), false);
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("竞态：cancel 先结算 → 随后到达的自然完成被 first-wins 忽略，状态保持 cancelled 且只发一次终态", async () => {
+    const { reg, events } = newRegistry();
+    const taskId = await seedRunning(reg, { owner: "owner-r2", jobId: "job-r2", requestCancel: () => {} });
+    const cancelResult = await reg.cancel({ taskId, actorSessionId: "owner-r2" });
+    assert.strictEqual(cancelResult.ok, true);
+    assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }), false);
+    assert.strictEqual(reg.get(taskId)!.state, "cancelled");
+    assert.strictEqual(reg.get(taskId)!.terminalState, "cancelled");
+    assert.strictEqual(reg.get(taskId)!.stopReason, "control-cancel");
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assert.strictEqual(lastOf(terminalEventsOf(events, taskId)).state, "cancelled");
+    assert.strictEqual(events.filter((event) => event.type === "background/state" && event.state === "completed").length, 0);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("竞态：同一 tick 并发 cancel 与 settleTask → 恰好一方胜出，只结算一次", async () => {
+    for (let round = 0; round < 6; round += 1) {
+      let calls = 0;
+      const { reg, events } = newRegistry();
+      const taskId = await seedRunning(reg, { owner: "owner-race", jobId: "job-race-" + round, requestCancel: () => { calls += 1; } });
+      const [cancelResult, settled] = await Promise.all([
+        reg.cancel({ taskId, actorSessionId: "owner-race" }),
+        reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }),
+      ]);
+      const snap = reg.get(taskId)!;
+      assert.strictEqual(snap.terminal, true);
+      assert.strictEqual(terminalEventsOf(events, taskId).length, 1, "第 " + round + " 轮只能有一个终态事件");
+      if (cancelResult.ok) {
+        assert.strictEqual(settled, false);
+        assert.strictEqual(snap.state, "cancelled");
+        assert.strictEqual(calls, 1);
+      } else {
+        assert.strictEqual(cancelResult.code, "TERMINAL");
+        assert.strictEqual(settled, true);
+        assert.strictEqual(snap.state, "completed");
+        assert.strictEqual(calls, 0);
+      }
+      assertValidEvents(events);
+      reg.dispose();
+    }
+  });
+
+  await check("成员隔离：同批 A/B 各用各的 requestCancel/jobId；cancel A 不触碰 B；cancelBatch 可按 itemId 只取消一项或整批", async () => {
+    const handlers: Record<string, any[]> = { A: [], B: [], C: [] };
+    const { reg, events } = newRegistry();
+    const taskA = await seedRunning(reg, { owner: "owner-m", jobId: "job-A", itemId: "item-A", batchId: "batch-m", childId: "child-A", requestCancel: (info: any) => handlers.A.push(info) });
+    const taskB = await seedRunning(reg, { owner: "owner-m", jobId: "job-B", itemId: "item-B", batchId: "batch-m", childId: "child-B", requestCancel: (info: any) => handlers.B.push(info) });
+    const taskC = await seedRunning(reg, { owner: "owner-m", jobId: "job-C", itemId: "item-C", batchId: "batch-other", childId: "child-C", requestCancel: (info: any) => handlers.C.push(info) });
+    // 只取消 A
+    const resA = await reg.cancel({ taskId: taskA, actorSessionId: "owner-m", reason: "只取消 A" });
+    assert.strictEqual(resA.ok, true);
+    assert.deepStrictEqual(handlers.A.map((info) => info.jobId), ["job-A"]);
+    assert.strictEqual(handlers.B.length, 0);
+    assert.strictEqual(handlers.C.length, 0);
+    assert.strictEqual(reg.get(taskA)!.state, "cancelled");
+    assert.strictEqual(reg.get(taskB)!.state, "running");
+    assert.strictEqual(reg.get(taskB)!.terminal, false);
+    assert.strictEqual(reg.get(taskC)!.state, "running");
+    assert.strictEqual(reg.get(taskB)!.directionVersion, 1);
+    // 按 itemId 只取消同批的 B（已终态的 A 不在目标集）
+    const scoped = await reg.cancelBatch({ batchId: "batch-m", itemId: "item-B", actorSessionId: "owner-m", reason: "按成员取消" });
+    assert.strictEqual(scoped.length, 1);
+    assert.strictEqual(scoped[0].ok, true);
+    assert.strictEqual(scoped[0].taskId, taskB);
+    assert.deepStrictEqual(handlers.B.map((info) => info.jobId), ["job-B"]);
+    assert.strictEqual(handlers.C.length, 0, "别的批次不受影响");
+    assert.strictEqual(reg.get(taskC)!.state, "running");
+    // 整批取消另一个批次（C 单独）用无 itemId 的 cancelBatch
+    const whole = await reg.cancelBatch({ batchId: "batch-other", actorSessionId: "owner-m", reason: "整批取消" });
+    assert.strictEqual(whole.length, 1);
+    assert.strictEqual(whole[0].taskId, taskC);
+    assert.deepStrictEqual(handlers.C.map((info) => info.jobId), ["job-C"]);
+    // 已全部终态后再整批取消 → 空目标集
+    const none = await reg.cancelBatch({ batchId: "batch-m", actorSessionId: "owner-m" });
+    assert.strictEqual(none.length, 0);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("releaseSession：只取消该 owner 的在途任务、丢弃未提交草稿；其它 owner 不受影响；purgeTerminal 清终态记录", async () => {
+    const calls: string[] = [];
+    const { reg, events } = newRegistry();
+    const liveOurs = await seedRunning(reg, { owner: "owner-us", jobId: "job-us1", childId: "child-us1", requestCancel: (info: any) => calls.push("us1:" + info.jobId + ":" + info.reason + ":" + info.actorSessionId) });
+    const doneOurs = await seedRunning(reg, { owner: "owner-us", jobId: "job-us2", childId: "child-us2", itemId: "t2" });
+    assert.strictEqual(await reg.settleTask(doneOurs, { state: "completed", outcome: "completed" }), true);
+    const draftOurs = reg.prepareTask({ origin: "delegate", ownerSessionId: "owner-us", parentSessionId: "owner-us", skill: "co-fixer", title: "draft" });
+    const liveTheirs = await seedRunning(reg, { owner: "owner-them", jobId: "job-them", childId: "child-them", requestCancel: (info: any) => calls.push("them:" + info.jobId) });
+    const released = await reg.releaseSession("owner-us", { reason: "session-closed" });
+    assert.strictEqual(released.length, 1);
+    assert.strictEqual(released[0].ok, true);
+    assert.strictEqual(released[0].taskId, liveOurs);
+    assert.deepStrictEqual(calls, ["us1:job-us1:session-closed:owner-us"]);
+    assert.strictEqual(reg.get(liveOurs)!.state, "cancelled");
+    assert.strictEqual(reg.get(draftOurs.taskId), undefined, "未提交草稿被清理");
+    assert.ok(reg.get(doneOurs) !== undefined, "默认保留终态查询记录");
+    assert.strictEqual(reg.get(doneOurs)!.state, "completed");
+    assert.strictEqual(reg.get(liveTheirs)!.state, "running");
+    assert.strictEqual(reg.stats().active, 1);
+    assert.strictEqual(reg.stats().terminal, 2);
+    const purged = await reg.releaseSession("owner-us", { purgeTerminal: true });
+    assert.strictEqual(purged.length, 0);
+    assert.strictEqual(reg.get(liveOurs), undefined);
+    assert.strictEqual(reg.get(doneOurs), undefined);
+    assert.strictEqual(reg.stats().terminal, 0);
+    assert.strictEqual(reg.get(liveTheirs)!.state, "running");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("E. pause / resume：rc.4 能力门控拒绝（CAPABILITY_UNAVAILABLE），不宣称支持");
+
+  await check("rc.4：controlGate 明确 canPause/canResume/pauseResumeSupported=false；pause/resume 均被拒且状态不变", async () => {
+    const ctx = makeRc4Ctx();
+    const { reg, events } = newRegistry({ ctx });
+    const gate = reg.controlGate();
+    assert.strictEqual(gate.canSubmitBackground, true);
+    assert.strictEqual(gate.canSteer, true);
+    assert.strictEqual(gate.canCancel, true);
+    assert.strictEqual(gate.canPause, false);
+    assert.strictEqual(gate.canResume, false);
+    assert.strictEqual(gate.pauseResumeSupported, false);
+    assert.strictEqual(reg.nativeReport().background.canPause, false);
+    const taskId = await seedRunning(reg, { owner: "owner-p", jobId: "job-p", childId: "child-p" });
+    const before = events.length;
+    const paused = await reg.pause({ taskId, actorSessionId: "owner-p" });
+    assertRejected(events, paused, "CAPABILITY_UNAVAILABLE");
+    assert.strictEqual(paused.action, "pause");
+    assert.strictEqual(paused.ok, false);
+    assert.strictEqual(paused.capability, "subagents.pauseResume");
+    assert.ok(typeof paused.fallback === "string" && paused.fallback!.length > 0);
+    assert.strictEqual(reg.get(taskId)!.state, "running");
+    assert.strictEqual(reg.get(taskId)!.terminal, false);
+    assert.strictEqual(reg.get(taskId)!.directionVersion, 1);
+    const resumed = await reg.resume({ taskId, actorSessionId: "owner-p" });
+    assertRejected(events, resumed, "CAPABILITY_UNAVAILABLE");
+    assert.strictEqual(resumed.action, "resume");
+    assert.ok(typeof resumed.capability === "string" && resumed.capability!.includes("pause"));
+    assert.strictEqual(reg.get(taskId)!.state, "running");
+    const states = events.slice(before).filter((event) => event.type === "background/state").map((event) => event.state);
+    assert.ok(!states.includes("paused") && !states.includes("interrupting"), "拒绝不得发布 paused/interrupting 状态");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("门控放行但未接真实执行器 → 仍 CAPABILITY_UNAVAILABLE；注入执行器后才真正 paused/running", async () => {
+    const ctx = makeRc4Ctx();
+    const base = detectNativeCapabilities(ctx);
+    const baseGate = base.background;
+    const fakeReport: any = {
+      ...base,
+      background: {
+        ...baseGate,
+        canPause: true, canResume: true, pauseResumeSupported: true,
+        actions: {
+          ...baseGate.actions,
+          pause: { ...baseGate.actions.pause, available: true },
+          resume: { ...baseGate.actions.resume, available: true },
+        },
+      },
+    };
+    const withoutAdapters = newRegistry({ ctx, report: () => fakeReport });
+    const taskId = await seedRunning(withoutAdapters.reg, { owner: "owner-g", jobId: "job-g", childId: "child-g" });
+    const denied = await withoutAdapters.reg.pause({ taskId, actorSessionId: "owner-g" });
+    assertRejected(withoutAdapters.events, denied, "CAPABILITY_UNAVAILABLE");
+    assert.strictEqual(denied.capability, "subagents.pauseResume");
+    assert.strictEqual(withoutAdapters.reg.get(taskId)!.state, "running");
+    withoutAdapters.reg.dispose();
+
+    const seen: string[] = [];
+    const withAdapters = newRegistry({ ctx, report: () => fakeReport, hostAdapters: { pause: (info: any) => { seen.push("pause:" + info.taskId + ":" + info.childSessionId); }, resume: (info: any) => { seen.push("resume:" + info.taskId); } } });
+    const id = await seedRunning(withAdapters.reg, { owner: "owner-g", jobId: "job-g2", childId: "child-g2" });
+    const paused = await withAdapters.reg.pause({ taskId: id, actorSessionId: "owner-g" });
+    assert.strictEqual(paused.ok, true, JSON.stringify(paused));
+    assert.strictEqual(paused.state, "paused");
+    assert.strictEqual(withAdapters.reg.get(id)!.state, "paused");
+    assert.deepStrictEqual(seen, ["pause:" + id + ":child-g2"]);
+    const resumeResult = await withAdapters.reg.resume({ taskId: id, actorSessionId: "owner-g" });
+    assert.strictEqual(resumeResult.ok, true, JSON.stringify(resumeResult));
+    assert.strictEqual(resumeResult.state, "running");
+    assert.strictEqual(withAdapters.reg.get(id)!.state, "running");
+    assert.deepStrictEqual(seen, ["pause:" + id + ":child-g2", "resume:" + id]);
+    const stateEvents = withAdapters.events.filter((event) => event.taskId === id && event.type === "background/state").map((event) => event.state);
+    assert.deepStrictEqual(stateEvents, ["queued", "running", "interrupting", "paused", "running"]);
+    assertValidEvents(withAdapters.events);
+    withAdapters.reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("F. 清理：终态上限淘汰 / dispose / 订阅与发布抛错隔离 / 事件全量校验");
+
+  await check("终态记录按每 owner 上限淘汰最旧，只保留轻量终态快照可查询", async () => {
+    const { reg, events } = newRegistry({ maxTerminalPerOwner: 2, maxTerminalTotal: 10 });
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const taskId = await seedRunning(reg, { owner: "owner-cap", jobId: "job-cap-" + i, childId: "child-cap-" + i, itemId: "t" + i });
+      ids.push(taskId);
+      assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }), true);
+    }
+    assert.strictEqual(reg.get(ids[0]), undefined, "最旧终态被淘汰");
+    assert.ok(reg.get(ids[1]) !== undefined && reg.get(ids[2]) !== undefined);
+    assert.strictEqual(reg.list({ ownerSessionId: "owner-cap" }).length, 2);
+    assert.strictEqual(reg.stats().active, 0);
+    assert.strictEqual(reg.stats().terminal, 2);
+    assert.strictEqual(reg.list({ terminal: true }).length, 2);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("dispose：对在途任务调用 requestCancel 后清空全部记录/监听/批次队列，且幂等", async () => {
+    const cancels: any[] = [];
+    const { reg, events } = newRegistry();
+    const live = await seedRunning(reg, { owner: "owner-x", jobId: "job-x", requestCancel: (info: any) => cancels.push(info) });
+    const terminal = await seedRunning(reg, { owner: "owner-x", jobId: "job-x2", childId: "child-x2" });
+    await reg.settleTask(terminal, { state: "failed", outcome: "failed", reason: "boom" });
+    assert.strictEqual(reg.stats().active, 1);
+    const off = reg.on(() => {});
+    assert.strictEqual(reg.stats().listeners, 1);
+    reg.dispose();
+    assert.strictEqual(cancels.length, 1);
+    assert.strictEqual(cancels[0].jobId, "job-x");
+    assert.strictEqual(cancels[0].reason, "registry-disposed");
+    assert.deepStrictEqual(reg.stats(), { active: 0, terminal: 0, listeners: 0 });
+    assert.strictEqual(reg.get(live), undefined);
+    assert.strictEqual(reg.get(terminal), undefined);
+    const publishedBefore = events.length;
+    assert.strictEqual(await reg.settleTask(live, { state: "completed" }), false);
+    off();
+    assert.strictEqual(events.length, publishedBefore, "dispose 后不再发布");
+    reg.dispose();
+    assert.strictEqual(cancels.length, 1, "dispose 幂等");
+  });
+
+  await check("订阅者/发布回调抛错被隔离：不影响状态落定、其它监听者照常收到；on() 可退订", async () => {
+    const seen: any[] = [];
+    const events: any[] = [];
+    const reg = createBackgroundTaskRegistry({
+      publish: (event: any) => { events.push(event); throw new Error("publish boom"); },
+    });
+    const offBad = reg.on(() => { throw new Error("bad listener"); });
+    const offGood = reg.on((event: any) => { seen.push(event); });
+    const taskId = await seedRunning(reg, { owner: "owner-iso", jobId: "job-iso" });
+    assert.strictEqual(reg.get(taskId)!.state, "running");
+    assert.ok(events.length >= 3 && seen.length === events.length, "坏监听者不阻断好监听者与后续发布");
+    offBad();
+    offGood();
+    const before = seen.length;
+    await reg.bindAttempt(taskId, { attempt: 2, dispatchId: "d-2", childSessionId: "c-2" });
+    assert.strictEqual(seen.length, before, "退订后不再收到");
+    assert.strictEqual(reg.stats().listeners, 0);
+    reg.dispose();
+  });
+
+  await check("所有已发布事件通过 cohub.background/1 冻结校验器，eventId 全局唯一，终态后不再发事件", async () => {
+    assert.ok(publishedAll.length > 30, "应有足够事件样本（实际 " + publishedAll.length + "）");
+    assertValidEvents(publishedAll);
+    assert.strictEqual(new Set(publishedAll.map((event) => event.eventId)).size, publishedAll.length);
+    for (const event of publishedAll) {
+      assert.strictEqual(event.protocol, "cohub.background/1");
+      assert.strictEqual(event.version, 1);
+      assert.ok(["background/task-created", "background/control", "background/state"].includes(event.type));
+    }
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("G. delegate 工具集成：默认前台；显式/配置统一判定；绑定与结算；已启动不回退");
+
+  await check("delegate 默认（无 background / 无配置）→ 前台结果，不触 jobs，无控制表记录", async () => {
+    const { reg } = newRegistry();
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg } });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "做点事" }, h.exec);
+    assert.ok(text.includes("OK-DELEGATE-1"), "应返回前台子代理正文：" + text.slice(0, 120));
+    assert.ok(!text.includes("后台"));
+    assert.strictEqual(h.records.length, 0);
+    assert.strictEqual(h.spawned.length, 1);
+    assert.strictEqual(reg.list().length, 0);
+    assert.strictEqual(reg.stats().active, 0);
+    reg.dispose();
+  });
+
+  await check("delegate 配置 enabled:true + defaultFor 命中 co-fixer → 省略参数也后台；立即返回 jobId，绑定 jobId→childSessionId，完成结算 completed", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "后台干活" }, h.exec);
+    assert.ok(text.includes("后台") && text.includes("djob-1"), "应立即返回后台回执与 jobId：" + text.slice(0, 200));
+    assert.ok(!text.includes("OK-DELEGATE-1"), "提交回执不得冒充完成");
+    assert.strictEqual(h.records.length, 1);
+    assert.strictEqual(h.spawned.length, 1);
+    const task = reg.list({ ownerSessionId: "p-del" })[0]!;
+    assert.ok(task !== undefined, "owner 应为调用方 p-del");
+    assert.strictEqual(task.origin, "delegate");
+    assert.strictEqual(task.skill, "co-fixer");
+    assert.strictEqual(task.jobId, "djob-1");
+    assert.strictEqual(reg.findByJobId("djob-1")?.taskId, task.taskId);
+    assert.ok(task.childSessionId === undefined || task.childSessionId.length > 0);
+    assert.ok(await waitFor(() => reg.get(task.taskId)?.childSessionId !== undefined, 500), "绑定回调应写入 childSessionId");
+    const running = reg.get(task.taskId)!;
+    assert.strictEqual(running.state, "running");
+    assert.strictEqual(running.childSessionId, "dchild-1");
+    assert.strictEqual(running.runId, "dchild-1");
+    assert.strictEqual(running.attempt, 1);
+    assert.ok(typeof running.dispatchId === "string" && running.dispatchId.length > 0);
+    assert.strictEqual(running.terminal, false);
+    const done = await h.records[0].done;
+    assert.strictEqual(done.status, "completed");
+    assert.ok(String(done.result).includes("OK-DELEGATE-1"));
+    const finished = reg.get(task.taskId)!;
+    assert.strictEqual(finished.state, "completed");
+    assert.strictEqual(finished.terminal, true);
+    assert.strictEqual(finished.outcome, "completed");
+    assert.strictEqual(finished.stopReason, "completed");
+    assert.strictEqual(h.records[0].cancelCalls, 0, "自然完成不得被取消");
+    assert.strictEqual(events.filter((event) => event.type === "background/state" && event.state === "completed" && event.taskId === task.taskId).length, 1);
+    assert.ok(events.some((event) => event.type === "background/task-created" && event.taskId === task.taskId && event.jobId === "djob-1" && event.dispatchId === running.dispatchId));
+    const stateEvents = events.filter((event) => event.type === "background/state" && event.taskId === task.taskId).map((event) => event.state);
+    assert.deepStrictEqual(stateEvents, ["queued", "running", "completed"]);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("delegate 矩阵：显式 false 压过命中配置；defaultFor 未命中/仅通配符 * → 前台；显式 true 压过关闭配置；settings 覆盖 config", async () => {
+    // 显式 false
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: false }, h.exec);
+      assert.ok(text.includes("OK-DELEGATE-1") && !text.includes("后台提交"));
+      assert.strictEqual(h.records.length, 0);
+      assert.strictEqual(reg.list().length, 0);
+      reg.dispose();
+    }
+    // defaultFor 未命中
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-explorer"] } } });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
+      assert.ok(text.includes("OK-DELEGATE-1") && !text.includes("后台提交"));
+      assert.strictEqual(h.records.length, 0);
+      reg.dispose();
+    }
+    // enabled:false 且 defaultFor 为 "*"（不是通配符，且总开关关闭）→ 前台
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: ["*"] } } });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
+      assert.ok(text.includes("OK-DELEGATE-1"));
+      assert.strictEqual(h.records.length, 0);
+      reg.dispose();
+    }
+    // enabled:true 但 defaultFor 只有 "*" → 不命中（不展开通配符）→ 前台
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["*"] } } });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
+      assert.ok(text.includes("OK-DELEGATE-1"));
+      assert.strictEqual(h.records.length, 0);
+      reg.dispose();
+    }
+    // 显式 true 压过关配置
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+      assert.ok(text.includes("后台") && text.includes("djob-1"));
+      assert.strictEqual(h.records.length, 1);
+      await h.records[0].done;
+      reg.dispose();
+    }
+    // settings 热配置覆盖静态 config
+    {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({
+        config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } },
+        settings: { delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } },
+      });
+      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
+      assert.ok(text.includes("后台") && text.includes("djob-1"));
+      assert.strictEqual(h.records.length, 1);
+      await h.records[0].done;
+      reg.dispose();
+    }
+  });
+
+  await check("delegate 提交失败且 run 尚未启动 → 确认未提交才回退前台（附原因），草稿被清理", async () => {
+    const { reg } = newRegistry();
+    const jobs = { start() { throw new Error("jobs capacity full"); }, kill() {} };
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    assert.ok(text.includes("后台不可用，已回退前台同步执行"), "应回退前台并注明原因：" + text.slice(0, 200));
+    assert.ok(text.includes("jobs capacity full"));
+    assert.ok(text.includes("OK-DELEGATE-1"));
+    assert.strictEqual(h.records.length, 0);
+    assert.strictEqual(h.spawned.length, 1, "回退只派发一次");
+    assert.strictEqual(reg.list().length, 0, "未提交草稿不残留");
+    assert.deepStrictEqual(reg.stats(), { active: 0, terminal: 0, listeners: 0 });
+    reg.dispose();
+  });
+
+  await check("delegate start() 未返回 jobId 且未启动 run → 未提交才回退前台，草稿清理", async () => {
+    const { reg } = newRegistry();
+    const jobs = { start() { return undefined; }, kill() {} };
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    assert.ok(text.includes("后台不可用，已回退前台同步执行"));
+    assert.ok(text.includes("未返回 jobId"));
+    assert.ok(text.includes("OK-DELEGATE-1"));
+    assert.strictEqual(h.spawned.length, 1);
+    assert.strictEqual(reg.list().length, 0);
+    reg.dispose();
+  });
+
+  await check("delegate start() 已执行 run 后抛错（含兼容性错误字样）→ 中止并抛错，不重试、不回退前台、不重复派发", async () => {
+    const { reg } = newRegistry();
+    let startCalls = 0;
+    const jobs = {
+      start(spec: any) {
+        startCalls += 1;
+        spec.run();
+        throw new Error("is not the registered agent instance");
+      },
+      kill() {},
+    };
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
+    let error: any;
+    let text: any;
+    try {
+      text = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    } catch (thrown) {
+      error = thrown;
+    }
+    assert.strictEqual(text, undefined, "不得返回前台正文");
+    assert.ok(error instanceof Error, "应抛错");
+    assert.ok(error.message.includes("不再回退前台重复派发"), "错误应说明已中止不回退：" + error.message);
+    assert.strictEqual(startCalls, 1, "不得二次调用 jobs.start 重试");
+    assert.ok(await waitFor(() => h.spawned.length === 1, 300));
+    await delay(10);
+    assert.strictEqual(h.spawned.length, 1, "已启动的子代理不得被前台重复派发");
+    assert.strictEqual(reg.list().length, 0, "启动失败的草稿被丢弃");
+    assert.deepStrictEqual(reg.stats(), { active: 0, terminal: 0, listeners: 0 });
+    reg.dispose();
+  });
+
+  await check("delegate start() 执行 run 后返回 undefined（无 jobId）→ 中止并抛错，不回退前台", async () => {
+    const { reg } = newRegistry();
+    let startCalls = 0;
+    const jobs = {
+      start(spec: any) { startCalls += 1; spec.run(); return undefined; },
+      kill() {},
+    };
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
+    let error: any;
+    try {
+      await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    } catch (thrown) {
+      error = thrown;
+    }
+    assert.ok(error instanceof Error, "应抛错");
+    assert.ok(error.message.includes("未返回 jobId") && error.message.includes("不再回退前台重复派发"), error.message);
+    assert.strictEqual(startCalls, 1);
+    assert.ok(await waitFor(() => h.spawned.length === 1, 300));
+    await delay(10);
+    assert.strictEqual(h.spawned.length, 1);
+    assert.strictEqual(reg.list().length, 0);
+    reg.dispose();
+  });
+
+  await check("delegate 后台任务经控制表 cancel：jobs.kill/abort 被调用，取消先结算 cancelled，job done 为 killed 且不覆盖终态", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } }, delayMs: 50 });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "长任务" }, h.exec);
+    assert.ok(text.includes("djob-1"));
+    const taskId = reg.list({ ownerSessionId: "p-del" })[0]!.taskId;
+    assert.ok(await waitFor(() => reg.get(taskId)?.state === "running" && reg.get(taskId)?.childSessionId !== undefined, 500));
+    const rec = h.records[0];
+    const cancelled = await reg.cancel({ taskId, actorSessionId: "p-del", reason: "别做了" });
+    assert.strictEqual(cancelled.ok, true);
+    assert.strictEqual(cancelled.state, "cancelled");
+    assert.strictEqual(rec.cancelCalls, 1, "requestCancel 应调用宿主 jobs.kill → cancel");
+    const settled = await rec.done;
+    assert.strictEqual(settled.status, "killed");
+    assert.strictEqual(reg.get(taskId)!.state, "cancelled", "killed 到达不得覆盖 cancel 已结算的终态");
+    assert.strictEqual(reg.get(taskId)!.reason, "别做了");
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assert.strictEqual(terminalEventsOf(events, taskId)[0].state, "cancelled");
+    assert.strictEqual(events.filter((event) => event.type === "background/control" && event.action === "cancel" && event.taskId === taskId).map((event) => event.stage).join(","), "accepted,applied");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  group("H. delegate_batch 工具集成：统一判定（defaultFor 全角色命中）/ 绑定 / 结算 / 成员隔离");
+
+  await check("delegate_batch 缺省无配置 → 仍前台等待两任务结果（既有默认不变）", async () => {
+    const { reg } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg } });
+    const text: string = await h.tool.execute({ tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }, { id: "b", skill: "co-explorer", prompt: "看看" }] }, h.exec);
+    assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
+    assert.strictEqual(h.records.length, 0);
+    assert.strictEqual(h.spawned.length, 2);
+    assert.strictEqual(reg.list().length, 0);
+    reg.dispose();
+  });
+
+  await check("delegate_batch 配置 enabled:true 且 defaultFor 命中全部成员 → 省略参数也走后台（逐项 job，立即返回）并完整绑定/结算", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
+    const text: string = await h.tool.execute({ tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务一" }, { id: "t2", skill: "co-explorer", prompt: "任务二" }] }, h.exec);
+    assert.ok(text.includes("后台提交结果") && text.includes("不等待结果"), text.slice(0, 160));
+    assert.ok(!text.includes("STUB-OUT"), "提交回执不得含正文");
+    assert.strictEqual(h.records.length, 2);
+    assert.strictEqual(h.records[0].spec.owner, "p-batch");
+    assert.strictEqual(h.records[0].spec.kind, "delegate_batch");
+    assert.ok(text.includes("bjob-1") && text.includes("bjob-2"));
+    const envelope = h.envelopes[0];
+    assert.ok(envelope !== undefined);
+    assert.deepStrictEqual(envelope.results.map((r: any) => r.status), ["submitted", "submitted"]);
+    assert.strictEqual(envelope.results[0].jobId, "bjob-1");
+    assert.strictEqual(envelope.results[1].jobId, "bjob-2");
+    const tasks = reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" });
+    assert.strictEqual(tasks.length, 2);
+    assert.strictEqual(reg.stats().active, 2);
+    const byItem: Record<string, any> = {};
+    for (const task of tasks) byItem[task.itemId!] = task;
+    assert.strictEqual(byItem.t1.jobId, "bjob-1");
+    assert.strictEqual(byItem.t2.jobId, "bjob-2");
+    assert.ok(typeof byItem.t1.batchId === "string" && byItem.t1.batchId.length > 0 && byItem.t1.batchId === byItem.t2.batchId, "同一批共享 batchId");
+    assert.strictEqual(reg.findByJobId("bjob-2")?.taskId, byItem.t2.taskId);
+    assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch" }).every((task) => task.state === "running" && task.childSessionId !== undefined), 600), "两项都应绑定到 running");
+    const t1 = reg.get(byItem.t1.taskId)!;
+    const t2 = reg.get(byItem.t2.taskId)!;
+    assert.strictEqual(t1.childSessionId, "bchild-1");
+    assert.strictEqual(t1.runId, "bchild-1");
+    assert.strictEqual(t2.childSessionId, "bchild-2");
+    assert.strictEqual(t2.runId, "bchild-2");
+    assert.strictEqual(t1.skill, "co-fixer");
+    assert.strictEqual(t2.skill, "co-explorer");
+    assert.strictEqual(t1.attempt, 1);
+    assert.ok(typeof t1.dispatchId === "string" && t1.dispatchId.length > 0 && t1.dispatchId !== t2.dispatchId, "各成员 dispatchId 独立");
+    // 自然完成 → 各自结算 completed
+    const done1 = await h.records[0].done;
+    const done2 = await h.records[1].done;
+    assert.strictEqual(done1.status, "completed");
+    assert.strictEqual(done2.status, "completed");
+    assert.ok(String(done1.result).includes("STUB-OUT-1") && String(done2.result).includes("STUB-OUT-2"));
+    assert.strictEqual(reg.get(t1.taskId)!.state, "completed");
+    assert.strictEqual(reg.get(t2.taskId)!.state, "completed");
+    assert.strictEqual(reg.get(t1.taskId)!.outcome, "completed");
+    assert.strictEqual(reg.stats().active, 0);
+    assert.strictEqual(reg.stats().terminal, 2);
+    for (const task of [t1, t2]) {
+      const states = events.filter((event) => event.taskId === task.taskId && event.type === "background/state").map((event) => event.state);
+      assert.deepStrictEqual(states, ["queued", "running", "completed"]);
+      assert.strictEqual(events.filter((event) => event.taskId === task.taskId && event.type === "background/task-created").length, 1);
+      assert.strictEqual(events.filter((event) => event.taskId === task.taskId && event.type === "background/task-created")[0].origin, "delegate_batch");
+    }
+    assert.ok(h.records[0].cancelCalls === 0 && h.records[1].cancelCalls === 0);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("delegate_batch 矩阵：部分角色命中 defaultFor → 前台；显式 false 压过全命中配置；显式 true 压过关闭配置；settings 覆盖 config", async () => {
+    const twoTasks = [{ id: "a", skill: "co-fixer", prompt: "改一处" }, { id: "b", skill: "co-explorer", prompt: "看看" }];
+    // enabled:true 但只命中 co-fixer（batch 要求全部命中）→ 前台
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
+      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
+      assert.strictEqual(h.records.length, 0, "部分命中不得后台");
+      assert.strictEqual(h.spawned.length, 2);
+      assert.strictEqual(reg.list().length, 0);
+      reg.dispose();
+    }
+    // 显式 false 压过全命中配置
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
+      const text: string = await h.tool.execute({ tasks: twoTasks, background: false }, h.exec);
+      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1"));
+      assert.strictEqual(h.records.length, 0);
+      assert.strictEqual(reg.list().length, 0);
+      reg.dispose();
+    }
+    // 显式 true 压过关闭配置
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
+      const text: string = await h.tool.execute({ tasks: twoTasks, background: true }, h.exec);
+      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"));
+      assert.strictEqual(h.records.length, 2);
+      await h.records[0].done;
+      await h.records[1].done;
+      reg.dispose();
+    }
+    // enabled:true 但 defaultFor 为空 → 前台
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: [] } } });
+      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
+      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1"));
+      assert.strictEqual(h.records.length, 0);
+      reg.dispose();
+    }
+    // settings 热配置覆盖静态 config
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({
+        config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } },
+        settings: { delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } },
+      });
+      // settings 仅命中 co-fixer；改用单项 co-fixer 才能后台
+      const bgText: string = await h.tool.execute({ tasks: [{ id: "solo", skill: "co-fixer", prompt: "x" }] }, h.exec);
+      assert.ok(bgText.includes("后台提交结果") && bgText.includes("bjob-1"));
+      await h.records[0].done;
+      // 再加 co-explorer → 部分命中 → 前台
+      const fgText: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
+      assert.ok(fgText.includes("## 已完成任务") && fgText.includes("STUB-OUT-2") && fgText.includes("STUB-OUT-3"));
+      assert.strictEqual(h.records.length, 1);
+      reg.dispose();
+    }
+  });
+
+  await check("delegate_batch 提交阶段失败（无效角色/start 抛错/无 jobId）→ 该项 error 不回退前台，其余成员不受影响，预检失败不登记", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
+    // 注：显式 true 强制后台（配置 defaultFor 模式下，不在 defaultFor 内的角色会让整批判定为前台）。
+    const text: string = await h.tool.execute({ background: true, tasks: [{ id: "ok", skill: "co-fixer", prompt: "合法" }, { id: "bad", skill: "co-not-a-role", prompt: "非法" }] }, h.exec);
+    assert.ok(text.includes("后台提交结果") && text.includes("## 未提交"));
+    assert.ok(text.includes("bjob-1"));
+    assert.strictEqual(h.records.length, 1, "只提交合法项");
+    assert.strictEqual(h.spawned.length, 1, "无效项不 spawn、不回退前台");
+    const tasks = reg.list({ ownerSessionId: "p-batch" });
+    assert.strictEqual(tasks.length, 1, "预检失败项不留在控制表");
+    assert.strictEqual(tasks[0].itemId, "ok");
+    assert.strictEqual(tasks[0].jobId, "bjob-1");
+    await h.records[0].done;
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("delegate_batch 成员隔离（真实工具）：cancel 一项只取消该成员 job，另一项继续运行并自然完成", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } }, delayMs: 40 });
+    await h.tool.execute({ tasks: [{ id: "one", skill: "co-fixer", prompt: "一" }, { id: "two", skill: "co-explorer", prompt: "二" }] }, h.exec);
+    assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch" }).length === 2 && reg.list({ ownerSessionId: "p-batch" }).every((task) => task.state === "running" && task.childSessionId !== undefined), 600));
+    const list = reg.list({ ownerSessionId: "p-batch" });
+    const one = list.find((task) => task.itemId === "one")!;
+    const two = list.find((task) => task.itemId === "two")!;
+    const recOne = h.records.find((rec: any) => rec.id === one.jobId)!;
+    const recTwo = h.records.find((rec: any) => rec.id === two.jobId)!;
+    const result = await reg.cancel({ taskId: one.taskId, actorSessionId: "p-batch", reason: "只取消 one" });
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.state, "cancelled");
+    assert.strictEqual(recOne.cancelCalls, 1, "只 kill one 的 job");
+    assert.strictEqual(recTwo.cancelCalls, 0, "two 的 job 不得被取消");
+    assert.strictEqual(reg.get(two.taskId)!.state, "running");
+    assert.strictEqual(reg.get(two.taskId)!.terminal, false);
+    const doneOne = await recOne.done;
+    assert.strictEqual(doneOne.status, "killed");
+    assert.strictEqual(reg.get(one.taskId)!.state, "cancelled");
+    const doneTwo = await recTwo.done;
+    assert.strictEqual(doneTwo.status, "completed");
+    assert.strictEqual(reg.get(two.taskId)!.state, "completed");
+    assert.strictEqual(reg.get(two.taskId)!.outcome, "completed");
+    assert.strictEqual(recOne.cancelCalls, 1);
+    assert.strictEqual(recTwo.cancelCalls, 0);
+    assert.strictEqual(terminalEventsOf(events, one.taskId).map((event) => event.state).join(","), "cancelled");
+    assert.strictEqual(terminalEventsOf(events, two.taskId).map((event) => event.state).join(","), "completed");
+    assert.strictEqual(h.spawned.length, 2, "取消不触发重派");
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  await check("delegate_batch cancelBatch（整批）经控制表取消同批所有在途成员，各自 done 为 killed，终态只结算一次", async () => {
+    const { reg, events } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } }, delayMs: 60 });
+    await h.tool.execute({ tasks: [{ id: "x1", skill: "co-fixer", prompt: "一" }, { id: "x2", skill: "co-explorer", prompt: "二" }] }, h.exec);
+    assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch" }).length === 2 && reg.list({ ownerSessionId: "p-batch" }).every((task) => task.childSessionId !== undefined), 600));
+    const list = reg.list({ ownerSessionId: "p-batch" });
+    const batchId = list[0]!.batchId!;
+    assert.ok(list.every((task) => task.batchId === batchId));
+    const results = await reg.cancelBatch({ batchId, actorSessionId: "p-batch", reason: "整批停" });
+    assert.strictEqual(results.length, 2);
+    assert.ok(results.every((result) => result.ok && result.state === "cancelled"));
+    for (const rec of h.records) {
+      const done = await rec.done;
+      assert.strictEqual(done.status, "killed");
+      assert.strictEqual(rec.cancelCalls, 1);
+    }
+    for (const task of list) {
+      const snap = reg.get(task.taskId)!;
+      assert.strictEqual(snap.state, "cancelled");
+      assert.strictEqual(snap.reason, "整批停");
+      assert.strictEqual(terminalEventsOf(events, task.taskId).length, 1);
+    }
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  assertValidEvents(publishedAll);
+  const failed = failures.length;
+  console.log("\n结果: " + passed + " PASS / " + failed + " FAIL（发布并校验事件 " + publishedAll.length + " 条）");
+  if (failed > 0) {
+    for (const line of failures) console.log("  ✗ " + line);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+main().catch((error) => {
+  console.error("测试主流程异常：", error);
+  process.exit(1);
+});
