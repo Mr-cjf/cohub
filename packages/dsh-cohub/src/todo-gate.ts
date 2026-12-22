@@ -14,6 +14,8 @@
 //   ④ 文案必须给出三个出口（完成/保留继续/等外部条件降级 pending），否则模型只会干瞪眼。
 //   ⑤ steer 纪律：先扣额度再调用；全程 try/catch 吞错；**不 await 网络/LLM**；不看返回值。
 //   ⑥ kill switch：`COHUB_TODO_GATE=0` 时整体禁用（默认开启）。
+//      批4 入口瘦身：插件接线（index.ts）额外传入 `enabled: () => nativeTakeover.todoReminder`，
+//      默认 false → 本闸门停用，由原生提醒接管（避免双提醒）；旧调用方 / 单测不传 options 仍按旧行为启用。
 //   ⑦ 类型不 declare module：投影只读一次、单点 `any`，用局部 Todo 类型 + 守卫收口。
 //   ⑧ 卸载可撤销：注册必须包在 `ctx.effect(() => { const off = ...; return off })` 内。
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -120,13 +122,34 @@ function readTodos(snap: any): unknown {
 }
 
 /**
+ * 批4：cohub 入口的恢复开关。`enabled` 缺省（undefined）时保持旧行为（启用）；
+ * 传入后每次 turn-stopping 现读一次，false → 静默（原生提醒接管，不产生双提醒）。
+ */
+export interface TodoGateOptions {
+  enabled?: () => boolean;
+}
+
+/** 读取入口开关：未提供 / 抛错一律按「停用」处理（安全侧 = 不打扰原生）。 */
+function entryEnabled(options: TodoGateOptions | undefined): boolean {
+  if (options?.enabled === undefined) return true;
+  try {
+    return options.enabled() === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 构造 turn-stopping 监听器（导出便于单测直接驱动，不必造完整 cordis 宿主）。
  * 注意：同步函数，不返回 Promise —— 闸门只投递控制数据，绝不 await 网络/LLM（⑤）。
  */
-export function createTodoGateHandler(ctx: any) {
+export function createTodoGateHandler(ctx: any, options?: TodoGateOptions) {
   return (payload: any): void => {
     try {
       if (!gateEnabled()) return; // ⑥ kill switch
+      // 批4 入口瘦身：cohub 闸门默认由 index.ts 传入 enabled=nativeTakeover.todoReminder（默认 false）；
+      // 停用时不读投影、不 steer —— 原生提醒独自工作，不存在双提醒。
+      if (!entryEnabled(options)) return;
       const agent: any = payload?.agent;
       const session: any = agent?.session;
       if (session === null || typeof session !== "object") return;
@@ -158,8 +181,8 @@ export function createTodoGateHandler(ctx: any) {
  * 注册监听并返回撤销函数（⑧：调用方必须把它放进 `ctx.effect(() => {...; return off})`）。
  * 返回的 off 自身也吞错，重复调用 / 宿主已终结都不会抛。
  */
-export function registerTodoGate(ctx: any): () => void {
-  const off = ctx.on("agent/turn-stopping" as any, createTodoGateHandler(ctx));
+export function registerTodoGate(ctx: any, options?: TodoGateOptions): () => void {
+  const off = ctx.on("agent/turn-stopping" as any, createTodoGateHandler(ctx, options));
   return () => {
     try {
       if (typeof off === "function") off();

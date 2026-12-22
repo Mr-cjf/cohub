@@ -22,11 +22,12 @@
 </平面规则>
 
 <已知陷阱（本项目实际事故）>
-1. **`@deepseek-ai/dsh-tool-cordis` 全进程只能挂一次**：它把一组 Host 级 inspect provider（`Service` / `Event` / `Builtin` / `Tool`）注册进**进程单例**注册表，重复注册直接抛 `Host Cordis inspect provider "Service" is already registered`，使**整个 preset 树挂载失败**（agent 创建被回滚，表现为每次对话报 `client api: session/prompt failed`）。官方「创造模式」preset 自带这一行，所以 **host 组合与其他 preset 都不要再挂它**。
-2. **一个 preset 的 standing mount 是共享且常驻的**：同一 preset 的每个会话都 join 同一份组合；挂载失败会被反复重试，日志量实测可到 10MB/分钟 —— 修复时要确认风暴真的停了，而不只是"没报错"。
-3. **persona 行的字段名必须是 `prefix`**（旧 `text:` 会让整行挂载失败，`invalid config: $.prefix missing required value`）。
-4. **区分"文档/提示词问题"与"运行时问题"**：提示词里引用一段已不存在的注入内容（例如已移除的「调度参数」段）会让模型行为漂移，但日志里什么都看不到 —— 先读代码确认那段是否真的还注入。
-5. **改源码 ≠ 改生效代码**：用户常以 `link:` 方式安装本地仓库，此时 `lib/` 是构建产物、必须重建；而 `src/skills.ts` 这类生成文件要改它的**源**（`skills/*.md` + `scripts/generate-skills.ts`）再跑生成脚本。
+1. **`@deepseek-ai/dsh-tool-cordis` 全进程只能挂一次**：它把一组 Host 级 inspect provider（`Service` / `Event` / `Builtin` / `Tool`）注册进**进程单例**注册表（DSH rc.4 起这些 provider 由宿主 `dsh-cordis-host-runner` 进程级单挂），重复注册直接抛 `Host Cordis inspect provider "Service" is already registered`，使**整个 preset 树挂载失败**（agent 创建被回滚，表现为每次对话报 `client api: session/prompt failed`）。官方「创造模式」preset 自带这一行，所以 **host 组合与其他 preset 都不要再挂它**。
+2. **inspect 入口：原生 `cordis_inspect` 优先，旧名只做薄转发**：宿主已挂原生 `cordis_inspect` 工具时（cohub 插件用 `native-capabilities` 的 `cordisInspect.tool` 检测）直接用它——不传 `query` 返回 `{ providers }`，传 `query: { platform, provider, method, input }` 返回 `{ platform, provider, method, data }`；旧宿主没有原生工具时，cohub 的旧名 `co_inspect_list` / `co_inspect_query`（仅保留一版兼容）自动回退到直接消费 `ctx.cordisInspect` 服务。无论哪条路，**都不要自行调用 `ctx.cordisInspect.register()` 或再挂一份 tool-cordis**。
+3. **一个 preset 的 standing mount 是共享且常驻的**：同一 preset 的每个会话都 join 同一份组合；挂载失败会被反复重试，日志量实测可到 10MB/分钟 —— 修复时要确认风暴真的停了，而不只是"没报错"。
+4. **persona 行的字段名必须是 `prefix`**（旧 `text:` 会让整行挂载失败，`invalid config: $.prefix missing required value`）。
+5. **区分"文档/提示词问题"与"运行时问题"**：提示词里引用一段已不存在的注入内容（例如已移除的「调度参数」段）会让模型行为漂移，但日志里什么都看不到 —— 先读代码确认那段是否真的还注入。
+6. **改源码 ≠ 改生效代码**：用户常以 `link:` 方式安装本地仓库，此时 `lib/` 是构建产物、必须重建；而 `src/skills.ts` 这类生成文件要改它的**源**（`skills/*.md` + `scripts/generate-skills.ts`）再跑生成脚本。
 </已知陷阱>
 
 <工作流>

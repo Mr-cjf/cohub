@@ -5430,17 +5430,35 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /* ── 批4 入口瘦身：客户端恢复开关读取 ─────────────────────────────── */
+    // 与 src/native-takeover.ts 同口径：读 configForms scope 快照的 value.nativeTakeover 三键
+    // （默认全 false = 原生能力接管）；只有严格 === true 才恢复注册 cohub 自有入口。
+    // scope 缺失 / 快照读取失败 / 字段残缺一律返回 {}（按停用处理，绝不抛错）。
+    function readNativeTakeover(scope) {
+      try {
+        var snapshot = scope && typeof scope.getSnapshot === "function" ? scope.getSnapshot() : null;
+        var value = snapshot && typeof snapshot === "object" && snapshot.value !== undefined ? snapshot.value : snapshot;
+        var takeover = value && typeof value === "object" && value.nativeTakeover !== null && typeof value.nativeTakeover === "object"
+          ? value.nativeTakeover
+          : null;
+        return takeover || {};
+      } catch (error) {
+        return {};
+      }
+    }
+    function nativeTakeoverEntryEnabled(scope, key) {
+      return readNativeTakeover(scope)[key] === true;
+    }
+
     /* ── 插件体 ───────────────────────────────────────────────────── */
 
     function apply(ctx, integrations) {
-      installCompactConfirmation(ctx, require);
-      registerJobOutputView(ctx);
-      ctx.effect(function () {
-        return ctx.locale.register(NS, { zh: zh, en: en });
-      }, "cohub: settings dictionaries");
-
-      installCss();
-
+      // 批4 入口瘦身：先读 cohub 配置作用域（与设置页模型路由同一份 configForms scope），再决定是否注册
+      // 两个 cohub 自有入口（均默认停用，交给原生能力接管）：
+      //   · compactConfirm → 上下文整理确认按钮 / 压力建议 / 交接草稿（原生 /compact 与自动压缩接管；
+      //                      服务端 Remote 服务同样默认不挂，见 src/index.ts）；
+      //   · jobOutputView  → job_output 自定义结果卡（原生 jobs 展示与完成通知接管，不遮蔽原生 job_output 视图）。
+      // 恢复方式：在 cohub 配置里显式置 nativeTakeover.compactConfirm / .jobOutputView = true 后重载客户端。
       var scope = null;
       if (ctx.configForms && typeof ctx.configForms.get === "function") {
         try {
@@ -5449,6 +5467,13 @@ window.__ModuleLoader__.load({
           scope = null;
         }
       }
+      if (nativeTakeoverEntryEnabled(scope, "compactConfirm")) installCompactConfirmation(ctx, require);
+      if (nativeTakeoverEntryEnabled(scope, "jobOutputView")) registerJobOutputView(ctx);
+      ctx.effect(function () {
+        return ctx.locale.register(NS, { zh: zh, en: en });
+      }, "cohub: settings dictionaries");
+
+      installCss();
 
       var controller = buildSkillsController(ctx, scope);
       // T2：内核客户端不再内联办公室——不再创建办公室作用域（global / per-session）、不再接线
@@ -5608,6 +5633,9 @@ window.__ModuleLoader__.load({
       jobResultModel: jobResultModel,
       JobOutputView: JobOutputView,
       registerJobOutputView: registerJobOutputView,
+      // 批4：客户端恢复开关读取（默认停用；test/client-runtime-0.2.ts 与 test/native-takeover.ts 断言用）。
+      readNativeTakeover: readNativeTakeover,
+      nativeTakeoverEntryEnabled: nativeTakeoverEntryEnabled,
       JOB_OUTPUT_PRIORITY: JOB_OUTPUT_PRIORITY,
       JOB_OUTPUT_CSS: JOB_OUTPUT_CSS,
       normalizeTab: normalizeTab,

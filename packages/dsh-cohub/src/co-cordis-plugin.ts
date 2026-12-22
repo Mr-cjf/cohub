@@ -1,16 +1,58 @@
 // dsh-port/src/co-cordis-plugin.ts —— Cordis 运行时工具插件（零冲突：只消费，不注册）
 //
-// 提供 7 个 co_* 工具，与 @deepseek-ai/dsh-tool-cordis 的 cordis_* 功能等价，
-// 但**不调用 ctx.cordisInspect.register()**（那行才是进程单例冲突的根源）。
+// 提供 7 个 co_* 工具。自批4「入口瘦身」起，inspect 的两个旧名只做**薄转发一版**：
+//   · co_inspect_list / co_inspect_query → 宿主已提供原生 `cordis_inspect` 工具
+//     （native-capabilities 的 `cordisInspect.tool` 可用，且工具条目带可调用 execute）时直接转发给它：
+//     list = `cordis_inspect({})`（query 缺省），query = `cordis_inspect({ query: {platform,provider,method,input} })`；
+//   · 旧宿主（原生工具缺失 / 不可调用）→ 回退 cohub legacy 实现（直接调 ctx.cordisInspect.list()/query(...)）。
+//   新代码一律直接用原生 `cordis_inspect`；旧名只保留这一版兼容，避免同一能力出现两套入口。
+// 其余 5 个 co_inspect_self / co_define / co_run / co_stop / co_remove 是 cohub 自有动态插件工具，保持不变。
+//
+// 两条路都**不调用 ctx.cordisInspect.register()**：DSH rc.4 起 Host 级 inspect provider 由宿主
+// dsh-cordis-host-runner 在进程级单挂（`Host Cordis inspect provider "Service" is already registered`
+// 即重复注册的报错，会让整棵 preset 树挂载失败）。本插件只消费 cordisInspect 服务，provider 全局单挂。
 //
 // 只挂在 cohub-cordis preset 里；co-orchestrator preset 不挂。
 // co-cordis 子代理（delegate 委派）继承父 preset 的工具面，因此在 cohub-cordis
 // 会话里的子代理也能看到并调用这些工具；在 co-orchestrator 会话里的子代理则不能。
 
 import { defineTool, type ToolRunContext } from "@deepseek-ai/dsh-tools";
+import { hasNativeCapability } from "./native-capabilities.ts";
 
 export const name = "co-cordis-plugin";
 export const inject = ["tools", "cordisInspect", "dynamicCordisRunner"];
+
+/** 批4：inspect 旧名的后端 —— "native" = 薄转发原生 cordis_inspect；"legacy" = 旧宿主回退。 */
+export type CordisInspectBackend = "native" | "legacy";
+
+/** 原生 cordis_inspect 工具条目（只依赖 execute 这一形状；rc.4 defineTool 的返回即含 execute）。 */
+type InspectToolEntry = { execute?: (args: any, exec: ToolRunContext) => unknown };
+
+/** 取宿主已注册的原生 cordis_inspect 工具条目；缺失 / 不可查询 / 无 execute 一律返回 undefined。 */
+function nativeInspectTool(ctx: any): InspectToolEntry | undefined {
+  try {
+    const get = ctx?.tools?.get;
+    if (typeof get !== "function") return undefined;
+    const entry = get.call(ctx.tools, "cordis_inspect");
+    if (entry === null || typeof entry !== "object") return undefined;
+    return typeof (entry as InspectToolEntry).execute === "function" ? (entry as InspectToolEntry) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 能力检测：用 native-capabilities 的 `cordisInspect.tool` 判断原生 cordis_inspect 是否可用。
+ * 可用且条目带 execute → "native"（薄转发）；否则（旧宿主 / 工具缺失 / 探测失败）→ "legacy" 回退。
+ */
+export function resolveCordisInspectBackend(ctx: any): CordisInspectBackend {
+  try {
+    if (hasNativeCapability(ctx, "cordisInspect.tool") && nativeInspectTool(ctx) !== undefined) return "native";
+  } catch {
+    // 探测失败一律按旧宿主处理（fail-safe 回退 legacy，不让 inspect 整体不可用）
+  }
+  return "legacy";
+}
 
 function requireAgent(exec: ToolRunContext) {
   if (exec.agent === void 0) throw new Error("co-cordis 工具需要 Agent 支持的会话");
@@ -25,29 +67,47 @@ function requireAgent(exec: ToolRunContext) {
  * 若将来这两个服务有了 .d.ts，应改为 `Context` 强类型。
  */
 export function apply(ctx: any) {
-  // ── co_inspect_list ──────────────────────────────────────────────────
+  // ── co_inspect_list（旧名·薄转发一版：原生 cordis_inspect 优先，旧宿主回退 legacy）─────
   ctx.tools.register(defineTool({
     name: "co_inspect_list",
-    description: "列出 Host 端所有已知的 Cordis Inspect Provider，包含它们的平台、目的、方法名与输入/输出 schema。调用此工具后再用 co_inspect_query 查具体定义。",
+    description: "【旧名·兼容一版，新代码请直接用原生 cordis_inspect】列出 Host 端所有已知的 Cordis Inspect Provider，包含它们的平台、目的、方法名与输入/输出 schema。原生 cordis_inspect 可用时本工具直接转发它（等价于 cordis_inspect 不传 query）；旧宿主回退 cohub legacy 实现。",
     parameters: {},
     output: { schema: { type: "json" }, render: (_a, v) => [{ type: "text", text: JSON.stringify(v, null, 2) }] },
-    execute() {
+    execute(_args, exec) {
+      const native = resolveCordisInspectBackend(ctx) === "native" ? nativeInspectTool(ctx) : undefined;
+      if (native?.execute !== undefined) {
+        // 转发形态与原生 rc.4 cordis_inspect 一致：query 缺省 → { providers }
+        return Promise.resolve(native.execute({ query: void 0 }, exec)).then((result: any) => {
+          if (result !== null && typeof result === "object" && result.providers !== undefined) return result;
+          // 原生返回形状不符 → 不重试原生，回退 legacy（兼容旧版工具面）
+          return { providers: ctx.cordisInspect.list() };
+        });
+      }
       return Promise.resolve({ providers: ctx.cordisInspect.list() });
     },
   }));
 
-  // ── co_inspect_query ─────────────────────────────────────────────────
+  // ── co_inspect_query（旧名·薄转发一版：原生 cordis_inspect 优先，旧宿主回退 legacy）───
   ctx.tools.register(defineTool({
     name: "co_inspect_query",
-    description: "按 platform + provider + method 查一个 Inspect Provider 的具体结构化定义。platform 和 provider 必须来自 co_inspect_list 的返回结果。输入格式必须满足该 method 的 inputSchema。Host 查询在本地执行。此工具只读，不能调用业务 Service 方法或修改运行时。",
+    description: "【旧名·兼容一版，新代码请直接用原生 cordis_inspect】按 platform + provider + method 查一个 Inspect Provider 的具体结构化定义。原生 cordis_inspect 可用时本工具把参数包成它的 query 形态（query:{platform,provider,method,input}）转发；旧宿主回退 cohub legacy 实现。platform 和 provider 必须来自 providers 列表（原生 cordis_inspect 或本插件的旧名列表）。输入格式必须满足该 method 的 inputSchema。只读，不能调用业务 Service 方法或修改运行时。",
     parameters: {
       platform: { type: "string", required: true, enum: ["host", "client"], description: "Provider 所属运行时平台" },
-      provider: { type: "string", required: true, description: "Provider ID（来自 co_inspect_list）" },
-      method: { type: "string", required: true, description: "方法名（来自 co_inspect_list）" },
+      provider: { type: "string", required: true, description: "Provider ID（来自 providers 列表）" },
+      method: { type: "string", required: true, description: "方法名（来自 providers 列表）" },
       input: { type: "json", description: "查询输入（可选）；必须满足该方法的 inputSchema" },
     },
     output: { schema: { type: "json" }, render: (_a, v) => [{ type: "text", text: JSON.stringify(v, null, 2) }] },
     async execute(args, exec) {
+      const native = resolveCordisInspectBackend(ctx) === "native" ? nativeInspectTool(ctx) : undefined;
+      if (native?.execute !== undefined) {
+        const result: any = await native.execute({
+          query: { platform: args.platform, provider: args.provider, method: args.method, input: args.input },
+        }, exec);
+        if (result !== null && typeof result === "object" && "data" in result) return result;
+        // 原生返回形状不符 → 回退 legacy（兼容旧版工具面）
+      }
+      // legacy 回退：旧宿主无原生 cordis_inspect 工具，直接调 cohub 一直消费的 cordisInspect 服务。
       const agent = requireAgent(exec);
       const data = await ctx.cordisInspect.query(args.platform, args.provider, args.method, args.input, agent, exec.signal);
       return { platform: args.platform, provider: args.provider, method: args.method, data };

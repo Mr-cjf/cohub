@@ -68,6 +68,8 @@ import {
   type ResultBudgetConfig,
 } from "./result-budget.ts";
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
+// 批4 入口瘦身：待办提醒默认停用（原生提醒接管），由 nativeTakeover.todoReminder 开关恢复。
+import { resolveNativeTakeover } from "./native-takeover.ts";
 import { assertDualActivationSpec, describeActivationContractError } from "./contract-probe.ts";
 import { resolveRootSessionId } from "./review-collector.ts";
 import type { OfficeRunModel } from "./run-model.ts";
@@ -353,6 +355,9 @@ export interface DelegateConfig {
    *  准入闸门每次 execute 经 budgetFromConfig 归一读取（.get() 引用 / 普通对象 / undefined 三形态），
    *  因此设置页热改 cap 后下一次准入即生效；enabled=false → 准入不拦（与 pre-step 同一真值源）。 */
   delegationContextBudget?: unknown;
+  /** 批4 入口瘦身恢复开关（index.ts 透传 nativeTakeover 归一值；settings 现读优先、config 兜底）。
+   *  缺省 → 三键全 false = 原生能力接管：cohub 的 todo-nudge 等自有入口默认停用，避免双提醒。 */
+  nativeTakeover?: unknown;
 }
 
 /**
@@ -2751,7 +2756,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       roleOverrides,
       disabledSkills: config.disabledSkills,
     };
-    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables };
+    // 批4 入口瘦身：cohub 待办提醒（委派结果回来后催回写任务面板）默认停用，由原生提醒接管；
+    // settings 优先、config 兜底；缺省（含旧调用方不带该字段）→ false = 不注入 deferContext。
+    const todoReminder = resolveNativeTakeover(settingsNow.nativeTakeover ?? config.nativeTakeover).todoReminder;
+    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder };
   }
 
   // P3-2（N1）：环境契约持久化配置归一（默认 auto；无缓存时行为不变；读写失败静默降级）
@@ -2811,7 +2819,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
-      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables } = resolveRuntimeConfig();
+      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
         + " wallMs=" + (schedule?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS));
@@ -3722,7 +3730,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       }
       // 委派已拿到结果，提醒主代理更新当前可用的任务面板。
       // 上面 jobId 分支不加：那里任务只是排队/启动未完成，提醒语义不成立。
-      maybeDeferTodoNudge(exec);
+      // 批4 入口瘦身：cohub 提醒默认停用（todoReminder=false → 不调 deferContext），由原生提醒接管；
+      // nativeTakeover.todoReminder=true 时恢复旧行为。
+      if (todoReminder) maybeDeferTodoNudge(exec);
       // 显式请求后台却降级 → 把原因附在**前台结果之后**回传（不能提前 return：
       // 前台结果本身才是有用产出）。走配置默认的那一档不追加，避免给常规调用添噪音。
       if (args.background === true && bgFallbackReason !== undefined) {
