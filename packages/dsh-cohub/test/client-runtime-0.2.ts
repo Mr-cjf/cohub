@@ -243,18 +243,78 @@ let zhDict: Record<string, string> = {};
     { get(target, prop) { accessed.push(String(prop)); return (target as any)[prop]; } },
   );
 
-  // apply 保持同步：宿主不会 await 它。设置页仍应在同一 tick 内恰好注册一次；
-  // 新增工具结果视图使用独立 slot，不能用所有 slot 的总数代替设置页注册数。
+  // apply 保持同步：宿主不会 await 它。设置页仍应在同一 tick 内恰好注册一次。
+  // 批4「入口瘦身」：默认 nativeTakeover 全 false —— 原生 jobs 展示与 /compact 接管，
+  // cohub 不再注册 job_output 自定义结果视图（不遮蔽原生 toolview），也不挂上下文整理确认入口。
   const applyReturn: unknown = mod.apply(ctx);
   check("apply 同步返回 undefined，且当场完成 settings.section 注入与注册",
     applyReturn === undefined
     && slotInjected.filter((name) => name === "settings.section").length === 1
     && registrations.filter((entry) => entry.name === "settings.section").length === 1);
   const jobViews = registrations.filter((entry) => entry.name === "tool.call.toolview");
-  check("job_output 结果视图同步注册一次并优先于宿主默认视图",
-    slotInjected.filter((name) => name === "tool.call.toolview").length === 1
-    && jobViews.length === 1 && jobViews[0].key === "job_output"
-    && typeof jobViews[0].priority === "number" && jobViews[0].priority < 0);
+  check("默认停用 job_output 自定义视图：不注册、不占用 tool.call.toolview（不遮蔽原生 jobs 展示）",
+    slotInjected.filter((name) => name === "tool.call.toolview").length === 0 && jobViews.length === 0);
+  check("默认停用上下文整理确认入口：不注入 conversation.session.header.actions、不注册 cohub-compact-confirm",
+    !slotInjected.includes("conversation.session.header.actions")
+    && registrations.every((entry) => entry.id !== "cohub-compact-confirm"));
+  check("设置页只注册 cohub 专属区块（settings.section 仅 1 个，configForms 只读 cohub 命名空间）",
+    registrations.filter((entry) => entry.name === "settings.section").length === 1
+    && registrations.every((entry) => entry.name === "settings.section")
+    && configFormsStub.asked === "cohub");
+
+  // 批4 配置开关恢复：scope 快照里显式置 nativeTakeover.{compactConfirm,jobOutputView}=true → 恢复旧入口；
+  // 只开其中一个时另一个仍停用（逐项门控，不互相牵连）。
+  {
+    const restoreRequire = (id: string): unknown => {
+      if (id === "react") return renderShim;
+      if (id === "@deepseek-ai/dsh-client-ui-primitives") return { Modal: function Modal() { return null; } };
+      throw new Error("恢复开关测试不应 require 其他外部模块，却请求: " + id);
+    };
+    const mkRestore = (takeover: Record<string, unknown>) => {
+      const modRestore = spec.factory(restoreRequire);
+      const injectedNames: string[] = [];
+      const registeredOpts: any[] = [];
+      const restoreScope = {
+        getSnapshot: () => ({ status: "ready", writable: true, revision: 1, value: { skills: [], nativeTakeover: takeover }, base: {}, user: {} }),
+        subscribe: () => () => {},
+        mutate: () => Promise.resolve(true),
+      };
+      const ctxR: any = {
+        locale: { register: () => () => {}, bind: (ns: string) => (key: string) => key },
+        effect: (fn: () => unknown) => { const off = fn(); return typeof off === "function" ? off : () => {}; },
+        slots: {
+          inject: (name: string, cb: () => unknown) => { injectedNames.push(name); return cb(); },
+          register: (options: any) => { registeredOpts.push(options); return () => {}; },
+        },
+        configForms: { get: () => restoreScope },
+        remote: { call: async () => ({ ok: false }), session: { modelCatalog: async () => ({ ok: false }) }, $on: () => () => {} },
+        sessions: {
+          binding: () => undefined,
+          retainInfo: () => ({ getSnapshot: () => ({ retainedBy: { mainView: 1 } }), subscribe: () => () => {} }),
+        },
+        get: () => undefined,
+      };
+      const ret = modRestore.apply(ctxR);
+      return { ret, injectedNames, registeredOpts };
+    };
+    const both = mkRestore({ compactConfirm: true, jobOutputView: true });
+    check("配置开关恢复：nativeTakeover.compactConfirm=true 恢复上下文整理确认入口",
+      both.ret === undefined && both.injectedNames.includes("conversation.session.header.actions")
+      && both.registeredOpts.some((o) => o.name === "conversation.session.header.actions" && o.id === "cohub-compact-confirm" && o.order === 100));
+    const restoredJob = both.registeredOpts.filter((o) => o.name === "tool.call.toolview");
+    check("配置开关恢复：nativeTakeover.jobOutputView=true 恢复 job_output 自定义结果视图",
+      both.injectedNames.includes("tool.call.toolview") && restoredJob.length === 1 && restoredJob[0].key === "job_output"
+      && typeof restoredJob[0].priority === "number" && restoredJob[0].priority < 0);
+    const onlyJob = mkRestore({ jobOutputView: true });
+    check("配置开关逐项生效：只开 jobOutputView 时不恢复上下文整理入口",
+      onlyJob.registeredOpts.some((o) => o.name === "tool.call.toolview") && !onlyJob.injectedNames.includes("conversation.session.header.actions"));
+    const onlyCompact = mkRestore({ compactConfirm: true });
+    check("配置开关逐项生效：只开 compactConfirm 时不恢复 job_output 视图",
+      onlyCompact.injectedNames.includes("conversation.session.header.actions") && !onlyCompact.injectedNames.includes("tool.call.toolview"));
+    const badValue = mkRestore({ compactConfirm: "true", jobOutputView: 1 });
+    check("配置开关只认严格布尔 true：字符串/数字不恢复旧入口",
+      !badValue.injectedNames.includes("conversation.session.header.actions") && !badValue.injectedNames.includes("tool.call.toolview"));
+  }
   check("locale.register 注册 cohub 字典（zh/en）",
     registerCalls.length === 1 && registerCalls[0].ns === "cohub" && !!registerCalls[0].dict?.zh && !!registerCalls[0].dict?.en);
   {

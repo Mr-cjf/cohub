@@ -31,6 +31,9 @@ import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from ".
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
+// 批4 入口瘦身：cohub 自有入口（待办提醒 / 压缩确认 / job_output 自定义视图）的恢复开关真值源；
+// 三个键默认全 false = 由 DSH 原生能力接管，显式置 true 才恢复 cohub 旧入口（见 native-takeover.ts）。
+import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
@@ -431,6 +434,17 @@ const DelegationContextBudgetConfig = z.object({
   maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
 });
 
+/** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管）。
+ *  - todoReminder：恢复 cohub 的待办提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒），默认停用避免与原生提醒双提醒；
+ *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认停用由原生 /compact 与自动压缩接管；
+ *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
+ *  volatile：原生设置页（按活动 profile entry 投影 Config 的 .volatile() 字段）可改，服务端每次现读、改后下一次事件即生效。 */
+const NativeTakeoverConfig = z.object({
+  todoReminder: z.boolean().default(false),
+  compactConfirm: z.boolean().default(false),
+  jobOutputView: z.boolean().default(false),
+}).default({});
+
 export const Config = z.object({
   /** 多模型共识 councillors（M4：非空时注册 council_session 工具） */
   councillors: z.array(Councillor).default([]),
@@ -501,11 +515,13 @@ export const Config = z.object({
    *  委派前统一准入（delegate / delegate_batch 单发、批发、前台、后台共用一个 assert）。
    *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
   delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
+  /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
+  nativeTakeover: volatileSchema(NativeTakeoverConfig),
 });
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema };
+export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverConfig };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -763,6 +779,9 @@ export function apply(ctx: any, config: any) {
     // 普通执行父而错误允许隐式继承。两者都是 volatile，故每次现取（与上面 teams 同一条通道）。
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
+    // 批4：入口瘦身恢复开关（默认全 false = 原生接管）。每次现取，delegate / delegate_batch 的
+    // resolveRuntimeConfig 经它判定是否恢复 cohub 的 todo-nudge（停用时零 deferContext 注入）。
+    nativeTakeover: resolveNativeTakeover(config.nativeTakeover),
   });
   const currentSkills = () => config.skills.get();
 
@@ -966,7 +985,12 @@ export function apply(ctx: any, config: any) {
   //    再走一步逼模型回写状态。官方语义见 todo-gate.ts 头部注释（@mode serial + 被 await）。
   //    注册包在 effect 内并返回 off → 插件卸载时自动摘监听（todo-gate.ts 的 ⑧）。
   //    纯副作用增强：内部全程 try/catch 吞错，任何失败都不得影响 turn 关闭。
-  ctx.effect(() => registerTodoGate(ctx), "cohub.todoGate()");
+  //    批4 入口瘦身：cohub 待办提醒默认停用（nativeTakeover.todoReminder 缺省 false）——原生提醒接管，
+  //    本闸门每次 turn-stopping 现读开关，false 时静默（不读投影、不 steer），避免双提醒；
+  //    显式置 nativeTakeover.todoReminder=true 即恢复 cohub 旧闸门（volatile，改后下一次 turn-stopping 生效）。
+  ctx.effect(() => registerTodoGate(ctx, {
+    enabled: () => resolveNativeTakeover(config.nativeTakeover).todoReminder,
+  }), "cohub.todoGate()");
   // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
   //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
   //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
@@ -1028,8 +1052,14 @@ export function apply(ctx: any, config: any) {
   //    （CompactConfirmRemoteService：服务键/命名空间 cohub.compactConfirm，wire 端点
   //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
   //    effect 的 dispose 收尾，服务随插件卸载一同释放。
-  ctx.effect(() => {
-    const installed = installCompactConfirmation(ctx);
-    return () => installed.dispose();
-  }, "cohub.compactConfirm()");
+  //    批4 入口瘦身：cohub 的确认按钮 / 压力建议 / 交接草稿默认停用（原生 /compact 与自动压缩接管，
+  //    不注册 Remote 服务、不挂客户端 header 入口）；只有显式 nativeTakeover.compactConfirm=true 才恢复
+  //    （挂载时读取，恢复后需重载插件生效）。上下文预算守卫（⑫ cohub.contextBudget()）与 token 告警（⑥）
+  //    与原生自动压缩均不受影响、始终保留。
+  if (resolveNativeTakeover(config.nativeTakeover).compactConfirm) {
+    ctx.effect(() => {
+      const installed = installCompactConfirmation(ctx);
+      return () => installed.dispose();
+    }, "cohub.compactConfirm()");
+  }
 }

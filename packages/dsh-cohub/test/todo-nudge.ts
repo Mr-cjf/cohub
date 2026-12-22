@@ -6,6 +6,7 @@
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { NUDGE_TEXT, maybeDeferTodoNudge } from "../src/todo-nudge.ts";
+import { resolveNativeTakeover } from "../src/native-takeover.ts";
 
 let pass = 0;
 let fail = 0;
@@ -210,6 +211,32 @@ check("子代理、不可查询或查询失败的工具表均不催回写", () =
   maybeDeferTodoNudge(exec);
   assert.equal(calls.length, 0);
 });
+
+// ---- 用例 7：批4 入口瘦身 —— 调用点默认停用（原生提醒接管），nativeTakeover.todoReminder 开关恢复 ----
+{
+  console.log("===== 用例 7：批4 调用点开关（nativeTakeover.todoReminder） =====");
+  for (const [file, branchNeedle] of [
+    ["../src/delegate.ts", "if (jobId !== undefined) {"],
+    ["../src/delegate_batch.ts", "if (args.background === true) {"],
+  ] as const) {
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    check(`${file}：调用点受 todoReminder 开关门控（默认 false → 不注入 deferContext）`, () => {
+      assert.equal(src.split("if (todoReminder) maybeDeferTodoNudge(exec);").length - 1, 1, "调用点必须恰好 1 处且带开关门控");
+      assert.equal(src.split("maybeDeferTodoNudge(exec)").length - 1, 1, "文件内 maybeDeferTodoNudge(exec) 字面量仍只有 1 处");
+      assert.ok(src.includes("resolveNativeTakeover(settingsNow.nativeTakeover ?? config.nativeTakeover).todoReminder"), "开关必须来自 native-takeover 的 settings 优先 / config 兜底读取");
+      assert.ok(src.includes("resolveNativeTakeover"), "必须复用 native-takeover 的真值源（缺失/非 true 一律停用）");
+      // 门控调用点仍位于后台提前 return 分支之后（既有后台保护不被开关破坏）。
+      const branchAt = src.indexOf(branchNeedle);
+      const gatedAt = src.indexOf("if (todoReminder) maybeDeferTodoNudge(exec);");
+      assert.ok(branchAt > -1 && branchAt < gatedAt, "后台提前 return 分支必须仍在唯一调用点之前");
+    });
+  }
+  check("native-takeover：缺省 / 旧调用方不带 nativeTakeover → todoReminder 默认 false", () => {
+    assert.equal(resolveNativeTakeover(undefined).todoReminder, false);
+    assert.equal(resolveNativeTakeover({}).todoReminder, false);
+    assert.equal(resolveNativeTakeover({ todoReminder: true }).todoReminder, true);
+  });
+}
 
 console.log("\n总计：" + (pass + fail) + " 条断言，PASS " + pass + "，FAIL " + fail);
 process.exit(fail ? 1 : 0);

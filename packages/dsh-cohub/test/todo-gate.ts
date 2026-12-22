@@ -284,5 +284,59 @@ check("Timeline 开启或无写工具时忽略残留 Todo 投影，恢复 Todo �
   });
 }
 
+// ---- 用例 8：批4 入口瘦身 —— 默认停用（原生提醒接管）+ 配置开关恢复 ----
+{
+  console.log("===== 用例 8：批4 开关（nativeTakeover.todoReminder） =====");
+  const before = process.env.COHUB_TODO_GATE;
+  process.env.COHUB_TODO_GATE = "1";
+  try {
+    const ctx = makeCtx([todo("开关恢复测试")]);
+    const { agent, steers } = makeAgent(sessionOf("sess-gate-8"));
+    let restored = false;
+    registerTodoGate(ctx, { enabled: () => restored });
+    check("enabled=false（默认停用）时仍挂监听但不 steer、不耗额度", () => {
+      ctx.emit(agent);
+      assert.equal(ctx.listenerCount(), 1);
+      assert.equal(steers.length, 0);
+    });
+    check("配置开关置 true 后立即恢复催办（无需重挂）", () => {
+      restored = true;
+      ctx.emit(agent);
+      assert.equal(steers.length, 1);
+      assert.equal(steers[0]?.source?.kind, "cohub-todo-gate");
+      assert.equal(textOf(steers[0]), GATE_TEXT);
+    });
+    check("恢复后再置 false 回到停用", () => {
+      ctx.setTodos([todo("另一个内容")]);
+      restored = false;
+      ctx.emit(agent);
+      assert.equal(steers.length, 1);
+    });
+    check("enabled 回调抛错 → fail-safe 不 steer、不抛", () => {
+      const ctxE = makeCtx([todo("抛错测试")]);
+      const solo = makeAgent(sessionOf("sess-gate-8e"));
+      registerTodoGate(ctxE, { enabled: () => { throw new Error("开关读取失败"); } });
+      assert.doesNotThrow(() => ctxE.emit(solo.agent));
+      assert.equal(solo.steers.length, 0);
+    });
+    check("createTodoGateHandler(ctx, { enabled: () => false }) 直驱也不 steer", () => {
+      const handler = createTodoGateHandler(ctx, { enabled: () => false });
+      const solo = makeAgent(sessionOf("sess-gate-8h"));
+      handler({ agent: solo.agent, turn: 1, signal: new AbortController().signal });
+      assert.equal(solo.steers.length, 0);
+    });
+    check("不传 options 时保持旧语义 enabled（单测/嵌入方兼容）", () => {
+      const ctxL = makeCtx([todo("旧语义")]);
+      const solo = makeAgent(sessionOf("sess-gate-8l"));
+      registerTodoGate(ctxL);
+      ctxL.emit(solo.agent);
+      assert.equal(solo.steers.length, 1);
+    });
+  } finally {
+    if (before === undefined) delete process.env.COHUB_TODO_GATE;
+    else process.env.COHUB_TODO_GATE = before;
+  }
+}
+
 console.log("\n总计：" + (pass + fail) + " 条断言，PASS " + pass + "，FAIL " + fail);
 process.exit(fail ? 1 : 0);

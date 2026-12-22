@@ -92,6 +92,8 @@ import { contentText } from "./text-utils.ts";
 import { evaluateInheritanceGate } from "./delegate-preset-gate.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
+// 批4 入口瘦身：待办提醒默认停用（原生提醒接管），由 nativeTakeover.todoReminder 开关恢复。
+import { resolveNativeTakeover } from "./native-takeover.ts";
 import { validateTaskScope } from "./granularity.ts";
 import { describeActivationContractError } from "./contract-probe.ts";
 import { nextOfficeDispatchId, resolveActivationModel, resolveOfficeRootSessionId } from "./delegate.ts";
@@ -435,6 +437,9 @@ export function createDelegateBatchTool(
         ? bgCfg.defaultFor.filter((name: unknown): name is string => typeof name === "string" && name.length > 0)
         : ([] as string[]),
     };
+    // 批4 入口瘦身：cohub 待办提醒（批量结果回来后催回写任务面板）默认停用，由原生提醒接管；
+    // settings 优先、config 兜底；缺省（含旧调用方不带该字段）→ false = 不注入 deferContext。
+    const todoReminder = resolveNativeTakeover(settingsNow.nativeTakeover ?? config.nativeTakeover).todoReminder;
     return {
       wallClockBudgetMs: Math.max(0, scheduleCfg?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS),
       maxParallelBatch: Math.min(rawMaxParallel, MAX_BATCH_SIZE),
@@ -444,6 +449,7 @@ export function createDelegateBatchTool(
       teamFilter,
       roleTables,
       background,
+      todoReminder,
     };
   }
 
@@ -1560,7 +1566,7 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables, background } = resolveRuntimeConfig();
+      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables, background, todoReminder } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
       // 角色表来自上面这一次 resolveRuntimeConfig（读 currentSettings() 的 volatile 快照），
@@ -2587,7 +2593,9 @@ export function createDelegateBatchTool(
       const output = budgeted + failedBlock;
 
       // 批量结果已成型，提醒主代理更新当前可用的任务面板。
-      maybeDeferTodoNudge(exec);
+      // 批4 入口瘦身：cohub 提醒默认停用（todoReminder=false → 不调 deferContext），由原生提醒接管；
+      // nativeTakeover.todoReminder=true 时恢复旧行为。
+      if (todoReminder) maybeDeferTodoNudge(exec);
 
       // task 时间线：与 degradeNotes 同策略——**在 applyResultBudget 之后**拼接
       //（timelineText 不进入 output，预算裁剪永远切不到它）；无耗时数据时返回空串，
