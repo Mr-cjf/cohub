@@ -95,9 +95,9 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 - 查看附件、查证或改动文件时，队长用 `delegate` 派给一名队员，多项独立任务用 `delegate_batch` 并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
 - 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
-- 启用 Timeline 时，主代理用 `timeline_read` 读取已有计划，用 `timeline_tree` 创建或切换任务树，用 `timeline_tasks` 更新进度，用 `timeline_reply` 回复讨论，最后用 `timeline_pull` 核对剩余任务。恢复会话时可继续原任务树。
-- 未启用 Timeline 时，主代理用 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 优先提醒更新 Timeline，同一任务只记录一次。
-- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。
+- 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
+- 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 的委派返回提醒与收尾闸门优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
+- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/todo-nudge.ts` 委派返回后提醒回写；`src/todo-gate.ts` turn-stopping 收尾门禁（仅 Todo 面板且残留 `in_progress` 时）；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化。
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
