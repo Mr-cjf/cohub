@@ -31,7 +31,3 @@ graphify-out/
 /packages/dsh-cohub/validation/
 # 图分析与调试临时产物（graphify-out/ 与 .graphify-verify/ 已由上方通用目录规则覆盖）
 /.tmp-cdp/
-
-# 本机安装产物（agent 源文件见 packages/kimi-cohub/agents/，可入库）
-.kimi-code/
-
