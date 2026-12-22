@@ -1,6 +1,6 @@
 # npm 发布配置文档
 
-> 发布流水线：`.github/workflows/publish.yml`，用 Git tag 触发（`opencode-v*` / `dsh-v*`）或手动 `workflow_dispatch`；认证靠 npm Trusted Publisher（OIDC），无需 NPM_TOKEN 或个人 access token。
+> 发布流水线：`.github/workflows/publish.yml`，用 Git tag 触发（`opencode-v*` / `dsh-v*` / `office-v*`）或手动 `workflow_dispatch`；认证靠 npm Trusted Publisher（OIDC），无需 NPM_TOKEN 或个人 access token。
 
 ## 架构说明
 
@@ -8,12 +8,15 @@
 
 GitHub Actions **只加载仓库根目录** `.github/workflows/` 下的 workflow 文件。因此 `packages/oh-my-opencode-cohub/.github/workflows/publish.yml` 与 `packages/dsh-cohub/.github/workflows/publish.yml` 这两个子包工作流**不会被执行**——它们已在提交 `62e12b2` 中改写为说明性注释，提醒后来者去根级 workflow 找发布配置。
 
-根级 `publish.yml` 包含 2 个 job，按 tag 前缀分流：
+根级 `publish.yml` 包含 3 个 job，按 tag 前缀分流：
 
 | Job | Tag 前缀 | 包名 | 构建工具 |
 |-----|----------|------|----------|
 | `publish-opencode` | `opencode-v*` | `packages/oh-my-opencode-cohub` | bun |
 | `publish-dsh` | `dsh-v*` | `packages/dsh-cohub` | bun |
+| `publish-office` | `office-v*` | `packages/dsh-cohub-office` | bun |
+
+`publish-office` 在装包前会先 `npm ci && npm run build` 内核 `packages/dsh-cohub`（office 的测试导入内核源码）。
 
 ### workflow 关键细节
 
@@ -31,6 +34,7 @@ GitHub Actions **只加载仓库根目录** `.github/workflows/` 下的 workflow
 |------|----------|------|
 | `oh-my-opencode-cohub` | `5145ea91-4860-4ccb-9a9f-58d0a3d79a76` | ✅ 已配置 |
 | `dsh-cohub` | `62f22721-8593-490f-b111-462c2b420083` | ✅ 已配置 |
+| `dsh-cohub-office` | 待配置 | ⚠️ 需首发前预配（见下节「未发布的包无法预配 TP」） |
 
 
 ### 每个包必须单独配一条 TP
@@ -47,7 +51,7 @@ npm 侧 Trusted Publisher 配置中的 workflow filename 参数只填 `publish.y
 
 ## 日常发版流程
 
-权威流程见 `packages/oh-my-opencode-cohub/.opencode/rules/发版规范.md`（`AGENTS.md` 引为权威）；本节是面向本仓库两个 npm 包的落地摘要，**冲突时以发版规范为准**。
+权威流程见 `packages/oh-my-opencode-cohub/.opencode/rules/发版规范.md`（`AGENTS.md` 引为权威）；本节是面向本仓库三个 npm 包的落地摘要，**冲突时以发版规范为准**。
 
 1. **更新 `CHANGELOG.md`（发版前置，不可跳过）** — 在对应包目录下按 Keep a Changelog 格式新增版本条目，区分「新增 / 修复 / 变更 / 移除」，用独立 `docs:` commit 提交。`packages/oh-my-opencode-cohub/CHANGELOG.md` 一直存在；`packages/dsh-cohub/CHANGELOG.md` 是 **0.6.0 才建立的**，此前发版没写过，后续必须先在它上面补条目再动版本号。
 2. **更新 `README.md`（同为前置）** — 包内 README 首屏「本文对应 vX.Y.Z」改为目标版本；受本次变更影响的说明同步修正。npm 页面 README 只在发布新版本时更新，漏改后只能靠下一个版本补发。
@@ -61,8 +65,9 @@ npm 侧 Trusted Publisher 配置中的 workflow filename 参数只填 `publish.y
 6. **合并到 main 并核实 SHA** — `git fetch origin` + `git rev-parse origin/main`，确认 main 与 origin/main 一致。
 7. **打 annotated tag 并推送** — 对已核实的 main SHA 打标：
    ```bash
-   git tag -a "dsh-vX.Y.Z" -m "release X.Y.Z" <main-SHA>      # dsh-cohub
-   git tag -a "opencode-vX.Y.Z" -m "release X.Y.Z" <main-SHA> # oh-my-opencode-cohub
+    git tag -a "dsh-vX.Y.Z" -m "release X.Y.Z" <main-SHA>      # dsh-cohub
+    git tag -a "office-vX.Y.Z" -m "release X.Y.Z" <main-SHA>   # dsh-cohub-office
+    git tag -a "opencode-vX.Y.Z" -m "release X.Y.Z" <main-SHA> # oh-my-opencode-cohub
    # 精确推送单个 tag：--follow-tags 会连带推送其他本地 tag，破坏三套前缀独立发版
    git push origin "refs/tags/dsh-vX.Y.Z"      # 或 "refs/tags/opencode-vX.Y.Z"
    # codex 同理：git push origin "refs/tags/codex-vX.Y.Z"
