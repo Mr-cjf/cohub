@@ -1,0 +1,782 @@
+// src/delegate-control.ts —— 批 5：`delegate_control` 工具面（后台任务发现 / 查询 / 控制）与 M2 开关。
+//
+// 定位：
+//   · 只做「工具面 + 授权 + 结果成形」；真正的状态机 / 能力门控 / 取消结算全部在
+//     background-tasks.ts（cohubBackgroundTasks 服务）与 native-capabilities.ts 中，本文件不重复实现，
+//     也不改动服务的权限模型（服务层只认 actorSessionId === ownerSessionId）。
+//   · 工具名 `delegate_control`（下划线，DSH 工具命名惯例）；单工具多 action：
+//     list / status / steer / pause / resume / cancel（cancel 含整批 batchId 与成员 batchId+itemId）。
+//   · 不暴露 releaseSession（会话释放是插件/宿主生命周期职责，不给模型调用）。
+//   · 开关 `delegateControl.enabled`（Config 字段，volatile，默认 false）：
+//       - 关闭：工具仍**全局常驻注册**（保证 lead-guard 的 tools.restrict 白名单名校验通过、
+//         不会因未知名字被静默收窄），但 `when` 恒为 false → 不进工具目录 / 不进模型 schema /
+//         不可执行；现有默认工具面与行为逐字不变。
+//       - 开启：仅对**非子代理会话**（主代理 / 纯调度 lead）可见；子代理会话一律不可见
+//         （roles.ts 的 READ_ONLY_DENY / WRITE_DENY 也同时 deny 了该名字，双保险）。
+//       - 本开关不参与 delegate / delegate_batch 的委派与后台提交判定（仍由既有 delegateBackground
+//         配置与显式 background 参数决定），因此关闭时既有后台提交语义不变、开启后立即可控。
+//
+// 授权（工具层；服务层只认 owner）：
+//   · 调用方身份只来自当前执行上下文 `resolveJobOwnerId(exec.agent)`（= 真实宿主里的 agent.id = SessionId），
+//     绝不接受模型参数里自报的 actorSessionId / ownerSessionId。
+//   · 任务 owner：caller.id === snapshot.ownerSessionId → 直接放行，以 ownerSessionId 作为 actorSessionId
+//     调用服务方法（不是伪造：这正是服务层要求的任务 owner 身份）。
+//   · 存活祖先：caller 不是 owner 时，必须同时满足
+//       ① `agents.get(caller.id) === exec.agent`（调用方是当前存活的那个确切 agent 实例）；
+//       ② 从任务 owner 的存活 agent（`agents.get(ownerSessionId)`）沿 `session.header.parentSession`
+//          逐级 `agents.get(parentSession)` 向上走，能走到与 exec.agent **同一个对象**（exact identity）。
+//     链路断开 / 出现环 / 超深 / agents 服务缺失 → 不认为存在存活祖先关系 → UNAUTHORIZED（fail-closed）。
+//     通过后以任务 ownerSessionId 调用服务（服务层只认 owner，工具层已完成「受理人可为存活祖先」的授权）。
+//   · 整批 / 成员取消（cancelBatch）只允许任务 owner 会话发起（祖先不代取消整批），与 co-oracle 审查结论一致。
+//   · 不存在 → NOT_FOUND；已终态 → TERMINAL（由服务给出，或取消一个全终态批次时由工具给出）。
+//
+// 新用户轮发现（不依赖任何未验证的宿主钩子、不与批 3 background-notice 重复）：
+//   · 工具 description 明确要求：每收到一条新的用户消息，先调 `delegate_control({action:"list"})`
+//     查看本会话仍活跃的后台任务（默认只列未终态；includeTerminal: true 含终态）。
+//   · list 以服务为唯一数据源，按「owner 或存活祖先」过滤可见任务；不常驻注入任何上下文文本，
+//     不抢批 3 通知职责。
+//
+// 能力门控：
+//   · pause / resume 不预检、不自行判断，统一交给 background-tasks 服务内的 native-capabilities 门控：
+//     rc.4 恒返 `CAPABILITY_UNAVAILABLE`（canPause/canResume=false），工具如实透传并附 notice，
+//     绝不宣称已暂停 / 已恢复；steer / cancel 同理透传服务的降级结果。
+//   · 结果保留服务返回的全部字段（含未来服务层可能增加的 cancelFailed / retryable 等），并把
+//     cancelFailed / 无法确认成功的取消折算为 ok:false、cancelled:false，不谎报已取消。
+import { defineTool } from "@deepseek-ai/dsh-tools";
+import z from "@deepseek-ai/schemastery";
+import { isSubagentSession } from "./agent-scope.ts";
+import { resolveJobOwnerId, resolveOwnerSessionId } from "./delegate.ts";
+import type { BackgroundTaskSnapshot, BackgroundTasksService } from "./background-tasks.ts";
+import type { BackgroundControlGate, BackgroundControlRejectCode } from "./native-capabilities.ts";
+
+/** 工具名（下划线；lead-tool-names.ts / roles.ts / native-capabilities.ts 注释同名）。 */
+export const DELEGATE_CONTROL_TOOL = "delegate_control";
+
+/** 工具支持的全部 action（单工具多 action）。 */
+export const DELEGATE_CONTROL_ACTIONS = ["list", "status", "steer", "pause", "resume", "cancel"] as const;
+export type DelegateControlAction = (typeof DELEGATE_CONTROL_ACTIONS)[number];
+
+/**
+ * M2「开关试用」配置：`delegateControl.enabled` 默认 false。
+ * 只控制 delegate_control 工具面对非子代理会话的可见性；不改变 delegate / delegate_batch 的既有行为。
+ */
+export const DelegateControlConfig = z.object({
+  /** 总开关；默认 false（关闭时 delegate_control 对模型不可见，默认行为逐字不变） */
+  enabled: z.boolean().default(false),
+}).default({});
+
+/** 读取开关值（兼容 schemastery volatile 的 .get() 与普通对象 / undefined）。 */
+export function isDelegateControlEnabled(value: unknown): boolean {
+  const holder = value as { get?: () => unknown } | undefined;
+  const current = typeof holder?.get === "function" ? holder.get() : value;
+  return (current as { enabled?: unknown } | undefined)?.enabled === true;
+}
+
+// ── 小工具 ────────────────────────────────────────────────────────────────────
+
+function textOf(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+/** 非空字符串 id（trim 后仍非空才视为提供）。 */
+function idOf(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** 可选文本参数（原样保留内容，只判断是否为非空字符串）。 */
+function optionalText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+/** 从上下文安全取服务：ctx.get → reflect.get → 直接属性（哨兵隔离，不触发 cordis inject 强校验）。 */
+function serviceOf(context: any, name: string): any {
+  if (context === undefined || context === null) return undefined;
+  try {
+    if (typeof context.get === "function") {
+      const direct = context.get(name);
+      if (direct !== undefined && direct !== null) return direct;
+    }
+  } catch { /* ignore */ }
+  try {
+    const reflected = context.reflect?.get?.(name, false);
+    if (reflected !== undefined && reflected !== null) return reflected;
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+function resolveAgentsService(agent: any, ctx: any): any {
+  return serviceOf(agent?.ctx, "agents") ?? serviceOf(ctx, "agents");
+}
+
+type AgentsRegistry = { get?(id: string): any; list?(): any };
+
+/**
+ * 按 id 取「当前存活」的 agent 实例（与宿主 dsh-subagent 的 `ctx.agents.get(sessionId)` 同一套键：
+ * 真实宿主里 agent.id === SessionId；ownerSessionId 即 resolveJobOwnerId(exec.agent) === agent.id）。
+ * 仅在 agents.get 不可用或未命中时回退 list() 线性匹配（测试桩 / 兼容实现）。
+ */
+function liveAgentById(agents: AgentsRegistry | undefined, id: string | undefined): any {
+  if (agents === undefined || agents === null || id === undefined) return undefined;
+  try {
+    if (typeof agents.get === "function") {
+      const direct = agents.get(id);
+      if (direct !== undefined && direct !== null) return direct;
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof agents.list === "function") {
+      const raw = agents.list();
+      const all: any[] = raw === undefined || raw === null ? [] : Array.isArray(raw) ? raw : Array.from(raw as Iterable<any>);
+      return all.find((item) => item?.id === id || item?.session?.id === id || item?.session?.header?.id === id);
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+interface CallerIdentity {
+  readonly agent: any;
+  readonly id: string | undefined;
+  readonly sessionId: string | undefined;
+}
+
+function callerIdentity(exec: any): CallerIdentity {
+  const agent = exec?.agent;
+  let id: string | undefined;
+  try {
+    id = resolveJobOwnerId(agent);
+  } catch {
+    id = typeof agent?.id === "string" && agent.id.length > 0 ? agent.id : undefined;
+  }
+  let sessionId: string | undefined;
+  try {
+    sessionId = resolveOwnerSessionId(exec);
+  } catch {
+    sessionId = undefined;
+  }
+  if (sessionId === undefined) {
+    const header = agent?.session?.header?.id;
+    const sid = agent?.session?.id;
+    sessionId = typeof header === "string" && header.length > 0 ? header : typeof sid === "string" && sid.length > 0 ? sid : undefined;
+  }
+  return { agent, id, sessionId };
+}
+
+type Access =
+  | { readonly ok: true; readonly as: "owner" | "ancestor"; readonly ownerSessionId: string }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * 授权：任务 owner 或「真实存活祖先」会话。
+ * batchOwnerOnly=true 时只允许 owner（整批 / 成员取消）。
+ */
+function authorize(ctx: any, caller: CallerIdentity, snapshot: BackgroundTaskSnapshot, batchOwnerOnly: boolean): Access {
+  const owner = snapshot.ownerSessionId;
+  if (caller.id !== undefined && caller.id === owner) return { ok: true, as: "owner", ownerSessionId: owner };
+  if (batchOwnerOnly) {
+    return { ok: false, reason: "整批 / 成员取消只允许任务 owner 会话发起（不支持祖先会话代取消整批）。" };
+  }
+  if (caller.id === undefined || caller.agent === undefined || caller.agent === null) {
+    return { ok: false, reason: "无法从当前会话上下文确定调用方身份，无法以存活祖先身份授权。" };
+  }
+  const agents = resolveAgentsService(caller.agent, ctx);
+  if (agents === undefined || agents === null) {
+    return { ok: false, reason: "无法验证存活祖先关系：当前上下文没有 agents 注册表（fail-closed）。只有任务 owner 会话可以直接控制该任务。" };
+  }
+  // ① 调用方必须是当前存活的、确切的 agent 实例（与宿主 interrupt 的 exact live ancestor 校验同构）。
+  const liveCaller = liveAgentById(agents, caller.id);
+  if (liveCaller !== caller.agent) {
+    return { ok: false, reason: "调用方不是当前存活的 Agent 实例，无法以祖先身份控制该任务（只有任务 owner 会话或真实存活的祖先会话可以控制）。" };
+  }
+  // ② 从任务 owner 的存活 agent 沿 parentSession 链向上，必须能走到与调用方相同的对象。
+  const ownerLive = liveAgentById(agents, owner);
+  if (ownerLive === undefined) {
+    return { ok: false, reason: "任务 owner 会话当前不在存活 Agent 注册表中，无法验证存活祖先关系（只有任务 owner 会话或真实存活的祖先会话可以控制）。" };
+  }
+  const seen = new Set<string>();
+  if (typeof ownerLive?.id === "string") seen.add(ownerLive.id);
+  let cursor = ownerLive;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const parentSession = cursor?.session?.header?.parentSession;
+    if (typeof parentSession !== "string" || parentSession.length === 0) break;
+    if (seen.has(parentSession)) break;
+    seen.add(parentSession);
+    const parent = liveAgentById(agents, parentSession);
+    if (parent === undefined) break;
+    if (parent === caller.agent) return { ok: true, as: "ancestor", ownerSessionId: owner };
+    cursor = parent;
+  }
+  return { ok: false, reason: "只有任务 owner 会话或当前真实存活的祖先会话可以控制该后台任务；当前会话不是该任务的存活祖先。" };
+}
+
+// ── 结果成形 ──────────────────────────────────────────────────────────────────
+
+/** 任务标识与状态字段（taskId / jobId / childSessionId / attempt / dispatchId / state 等）。 */
+function idsOf(snapshot: BackgroundTaskSnapshot): Record<string, any> {
+  const out: Record<string, any> = {
+    taskId: snapshot.taskId,
+    origin: snapshot.origin,
+    ownerSessionId: snapshot.ownerSessionId,
+    parentSessionId: snapshot.parentSessionId,
+    skill: snapshot.skill,
+    title: snapshot.title,
+    attempt: snapshot.attempt,
+    state: snapshot.state,
+    directionVersion: snapshot.directionVersion,
+    terminal: snapshot.terminal,
+    createdAt: snapshot.createdAt,
+    updatedAt: snapshot.updatedAt,
+  };
+  const optional: readonly (keyof BackgroundTaskSnapshot)[] = [
+    "jobId", "dispatchId", "childSessionId", "runId", "rootSessionId", "itemId", "batchId",
+    "submittedAt", "terminalAt", "terminalState", "outcome", "stopReason", "reason",
+  ];
+  for (const key of optional) {
+    const value = snapshot[key];
+    if (value !== undefined) out[key] = value;
+  }
+  // 服务层未来字段（attempts[] / cancelFailed）原样透传：不丢诊断信息，也不伪造（旧快照没有就不填）。
+  for (const key of ["attempts", "cancelFailed"] as const) {
+    const extra = (snapshot as any)[key];
+    if (extra !== undefined) out[key] = extra;
+  }
+  return out;
+}
+
+function reject(action: string, code: BackgroundControlRejectCode, reason: string, snapshot?: BackgroundTaskSnapshot, extra: Record<string, any> = {}): Record<string, any> {
+  return {
+    ok: false,
+    action,
+    code,
+    reason,
+    ...(snapshot === undefined ? {} : idsOf(snapshot)),
+    ...extra,
+  };
+}
+
+function safeGate(service: BackgroundTasksService): BackgroundControlGate | undefined {
+  try {
+    return (service as any).controlGate?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function latestSnapshot(service: BackgroundTasksService, taskId: string): BackgroundTaskSnapshot | undefined {
+  try {
+    return service.get(taskId);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 单任务 steer / pause / resume 的结果：保留服务返回的全部字段，并补标识、调用方与如实提示。 */
+function finalizeControl(
+  action: DelegateControlAction,
+  before: BackgroundTaskSnapshot,
+  result: any,
+  caller: CallerIdentity,
+  access: { as: "owner" | "ancestor"; ownerSessionId: string },
+  after: BackgroundTaskSnapshot | undefined,
+): Record<string, any> {
+  const snapshot = after ?? before;
+  const out: Record<string, any> = {
+    ...idsOf(snapshot),
+    ...(result !== null && typeof result === "object" ? result : { ok: false, reason: "服务未返回控制结果：" + textOf(result) }),
+    action,
+    callerSessionId: caller.id,
+    authorizedAs: access.as,
+  };
+  const code = out.code;
+  if (action === "steer") {
+    if (code === "STALE_DIRECTION") {
+      out.notice = "已有更新的 steer 方向被受理：本次消息可能已送达子代理（进入其 inbox），仅结果作废（本方向的结果已作废），请以最新方向为准。";
+    } else if (code === "TERMINAL") {
+      out.notice = "任务已终态，steer 未生效：若任务是在消息投递期间进入终态，本次消息可能已送达子代理（进入其 inbox），仅结果作废；已终态不回滚。";
+    } else if (code === "CAPABILITY_UNAVAILABLE") {
+      out.notice = "宿主能力门控拒绝 steer：未向子代理投递任何新方向。";
+    }
+  }
+  if ((action === "pause" || action === "resume") && code === "CAPABILITY_UNAVAILABLE") {
+    out.notice = "宿主能力门控拒绝 " + action + "：任务状态未发生变化，未被" + (action === "pause" ? "暂停" : "恢复") + "（绝不宣称已" + (action === "pause" ? "暂停" : "恢复") + "）。";
+  }
+  if ((action === "pause" || action === "resume") && out.ok === true) {
+    // 防御：rc.4 门控下不应走到这里；若未来宿主支持，仍需如实说明。
+    out.notice = action === "pause" ? "任务已暂停。" : "任务已恢复运行。";
+  }
+  return out;
+}
+
+interface CancelAssessment {
+  readonly accepted: boolean;
+  readonly cancelled: boolean;
+  readonly stillActive?: boolean;
+  readonly retryable?: boolean;
+  readonly notice?: string;
+}
+
+/**
+ * 取消结果归类（单任务与整批成员共用）：
+ *   · 服务受理且已结算为 cancelled → accepted + cancelled；
+ *   · 受理但尚未确认 cancelled → accepted、cancelled:false，如实提示；
+ *   · 服务报失败（ok:false 且任务仍活跃 / stillActive:true / 旧版 ok:true+cancelFailed）→ 折算失败、cancelled:false、
+ *     retryable、stillActive，并如实提示任务可能仍在运行；
+ *   · 服务报 CONFLICT 且任务快照已终态（cf0cf53 的 already-finished）→ 提示已按实际终态结算、未取消、不回滚。
+ */
+function assessCancel(raw: any, snapshot: BackgroundTaskSnapshot | undefined): CancelAssessment {
+  const rawOk = raw?.ok === true;
+  const detail = raw?.cancelFailed;
+  const failedFlag = detail === true || raw?.state === "cancelFailed" || (detail !== null && typeof detail === "object");
+  const accepted = rawOk && !failedFlag;
+  const cancelled = accepted && (raw?.state === "cancelled" || snapshot?.state === "cancelled" || (snapshot as any)?.terminalState === "cancelled");
+  if (accepted) {
+    if (cancelled) return { accepted: true, cancelled: true };
+    return {
+      accepted: true,
+      cancelled: false,
+      ...(snapshot === undefined ? {} : { stillActive: snapshot.terminal !== true }),
+      notice: "取消请求已受理，但任务尚未确认结算为 cancelled；请用 delegate_control({action:\"status\"}) 核实。",
+    };
+  }
+  const activeNow = snapshot !== undefined && snapshot.terminal !== true;
+  if (rawOk || failedFlag || raw?.stillActive === true || (raw?.code === "CONFLICT" && activeNow)) {
+    const stillActive = raw?.stillActive === true || activeNow;
+    return {
+      accepted: false,
+      cancelled: false,
+      ...(stillActive ? { stillActive: true } : {}),
+      retryable: raw?.retryable === true || raw?.retryable === undefined ? true : raw.retryable,
+      notice: "取消未能确认生效（宿主取消失败或任务可能仍在运行）：cancelled:false" + (stillActive ? "、stillActive:true" : "") + "，请用 delegate_control({action:\"status\"}) 核实后重试，或等待任务自然结束。",
+    };
+  }
+  if (raw?.code === "CONFLICT" && snapshot !== undefined && snapshot.terminal === true) {
+    const actual = (snapshot as any).terminalState ?? snapshot.state;
+    return {
+      accepted: false,
+      cancelled: false,
+      notice: "取消失败：任务在取消请求生效前已结束，已按实际终态 " + String(actual) + " 结算，未取消（cancelled:false）；不回滚已结算结果。",
+    };
+  }
+  return { accepted: false, cancelled: false };
+}
+
+/** cancel 单任务结果：保留服务字段；cancelFailed / stillActive / 无法确认成功 → ok:false 且 cancelled:false（不谎报）。 */
+function finalizeCancel(
+  before: BackgroundTaskSnapshot,
+  result: any,
+  caller: CallerIdentity,
+  access: { as: "owner" | "ancestor"; ownerSessionId: string },
+  after: BackgroundTaskSnapshot | undefined,
+): Record<string, any> {
+  const snapshot = after ?? before;
+  const raw = result !== null && typeof result === "object" ? result : { ok: false, code: "CONFLICT", reason: "服务未返回取消结果：" + textOf(result) };
+  const out: Record<string, any> = {
+    ...idsOf(snapshot),
+    ...raw,
+    action: "cancel",
+    callerSessionId: caller.id,
+    authorizedAs: access.as,
+  };
+  // 归类只看「服务原始结果 + 最新任务快照」；snapshot.terminal 是 boolean（见 background-tasks.ts）。
+  const assessment = assessCancel(raw, snapshot);
+  out.ok = assessment.accepted;
+  out.cancelled = assessment.cancelled;
+  if (assessment.stillActive === true) out.stillActive = true;
+  // 取消未能确认生效且任务仍活跃：服务原始结果可能仍写着 state:"cancelled"（旧版 ok:true + cancelFailed），
+  // 不能让 raw 的 state 覆盖成「看起来已取消」；以最新任务快照的实际状态为准，并保证有拒绝码。
+  if (assessment.stillActive === true && snapshot !== undefined) out.state = snapshot.state;
+  if (assessment.accepted === false && assessment.stillActive === true && out.code === undefined) out.code = "CONFLICT";
+  if (assessment.stillActive === false) delete out.stillActive;
+  if (assessment.retryable !== undefined) out.retryable = assessment.retryable;
+  if (assessment.notice !== undefined) out.notice = assessment.notice;
+  return out;
+}
+
+function resolveTarget(service: BackgroundTasksService, args: any): { snapshot?: BackgroundTaskSnapshot; reject?: { code: BackgroundControlRejectCode; reason: string } } {
+  const taskId = idOf(args?.taskId);
+  const jobId = idOf(args?.jobId);
+  try {
+    if (taskId !== undefined) {
+      const snapshot = service.get(taskId);
+      if (snapshot === undefined) return { reject: { code: "NOT_FOUND", reason: "未找到后台任务：" + taskId } };
+      return { snapshot };
+    }
+    if (jobId !== undefined) {
+      const snapshot = service.findByJobId(jobId);
+      if (snapshot === undefined) return { reject: { code: "NOT_FOUND", reason: "未找到 jobId 对应的后台任务：" + jobId } };
+      return { snapshot };
+    }
+  } catch (error) {
+    return { reject: { code: "INVALID_STATE", reason: "读取后台任务失败：" + textOf(error) } };
+  }
+  return { reject: { code: "CONFLICT", reason: "需要提供 taskId（或 jobId）定位后台任务；可先调用 delegate_control({action:\"list\"}) 查看本会话的后台任务。" } };
+}
+
+function unseenCaller(action: string, code: BackgroundControlRejectCode): Record<string, any> {
+  return {
+    ok: false,
+    action,
+    code,
+    reason: "无法从当前会话上下文确定调用方身份（exec.agent 缺失或不可识别）；delegate_control 不接受模型自报的 actorSessionId。",
+  };
+}
+
+// ── 主执行体 ──────────────────────────────────────────────────────────────────
+
+/** 工具执行核心（导出供测试直接驱动；也由 defineTool 的 execute 调用）。 */
+export async function executeDelegateControl(
+  service: BackgroundTasksService,
+  ctx: any,
+  args: any,
+  exec: any,
+): Promise<Record<string, any>> {
+  const rawAction = typeof args?.action === "string" ? args.action.trim() : "";
+  const action = (DELEGATE_CONTROL_ACTIONS as readonly string[]).includes(rawAction) ? (rawAction as DelegateControlAction) : undefined;
+  if (action === undefined) {
+    return {
+      ok: false,
+      action: rawAction.length > 0 ? rawAction : "unknown",
+      code: "CONFLICT",
+      reason: "未知 action「" + rawAction + "」；可用动作：list / status / steer / pause / resume / cancel。",
+    };
+  }
+  const caller = callerIdentity(exec);
+  if (caller.id === undefined) return unseenCaller(action, "UNAUTHORIZED");
+  const gate = safeGate(service);
+
+  // ── list：发现本会话仍活跃的后台任务（owner 或存活祖先可见） ──────────────
+  if (action === "list") {
+    const filter: Record<string, any> = {};
+    const batchId = idOf(args?.batchId);
+    const itemId = idOf(args?.itemId);
+    if (batchId !== undefined) filter.batchId = batchId;
+    if (itemId !== undefined) filter.itemId = itemId;
+    if (args?.includeTerminal !== true) filter.terminal = false;
+    let snapshots: BackgroundTaskSnapshot[];
+    try {
+      snapshots = service.list(filter);
+    } catch (error) {
+      return { ok: false, action, code: "INVALID_STATE", reason: "读取后台任务列表失败：" + textOf(error), ...(gate === undefined ? {} : { gate }) };
+    }
+    const tasks: Record<string, any>[] = [];
+    for (const snapshot of snapshots) {
+      const access = authorize(ctx, caller, snapshot, false);
+      if (!access.ok) continue;
+      tasks.push({ ...idsOf(snapshot), authorizedAs: access.as });
+    }
+    return {
+      ok: true,
+      action,
+      callerSessionId: caller.id,
+      count: tasks.length,
+      tasks,
+      ...(gate === undefined ? {} : { gate }),
+    };
+  }
+
+  // ── status：查看单个任务（taskId 或 jobId） ─────────────────────────────────
+  if (action === "status") {
+    if (idOf(args?.batchId) !== undefined) {
+      return reject(action, "CONFLICT", "status 只查询单个任务：请用 taskId（或 jobId）；查看整个批次请用 delegate_control({action:\"list\", batchId})。");
+    }
+    const target = resolveTarget(service, args);
+    if (target.reject !== undefined) return reject(action, target.reject.code, target.reject.reason);
+    const snapshot = target.snapshot!;
+    const access = authorize(ctx, caller, snapshot, false);
+    if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
+    return {
+      ok: true,
+      action,
+      ...idsOf(snapshot),
+      callerSessionId: caller.id,
+      authorizedAs: access.as,
+      ...(gate === undefined ? {} : { gate }),
+    };
+  }
+
+  // ── steer / pause / resume：单任务控制 ─────────────────────────────────────
+  if (action === "steer" || action === "pause" || action === "resume") {
+    if (idOf(args?.batchId) !== undefined) {
+      return reject(action, "CONFLICT", action + " 只作用于单个后台任务：请提供 taskId（或 jobId），不支持 batchId。");
+    }
+    const target = resolveTarget(service, args);
+    if (target.reject !== undefined) return reject(action, target.reject.code, target.reject.reason);
+    const snapshot = target.snapshot!;
+    const access = authorize(ctx, caller, snapshot, false);
+    if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
+    const reason = optionalText(args?.reason);
+    let result: any;
+    try {
+      if (action === "steer") {
+        result = await service.steer({
+          taskId: snapshot.taskId,
+          actorSessionId: access.ownerSessionId,
+          message: typeof args?.message === "string" ? args.message : "",
+          ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+        });
+      } else {
+        const input = {
+          taskId: snapshot.taskId,
+          actorSessionId: access.ownerSessionId,
+          ...(reason === undefined ? {} : { reason }),
+        };
+        result = action === "pause" ? await service.pause(input) : await service.resume(input);
+      }
+    } catch (error) {
+      return reject(action, "INVALID_STATE", "控制指令执行异常：" + textOf(error), snapshot, { callerSessionId: caller.id, authorizedAs: access.as });
+    }
+    const after = latestSnapshot(service, snapshot.taskId);
+    const out = finalizeControl(action, snapshot, result, caller, access, after);
+    if ((action === "pause" || action === "resume") && gate !== undefined) out.gate = gate;
+    return out;
+  }
+
+  // ── cancel：单任务（taskId | jobId）或 整批 / 成员（batchId [+ itemId]） ────
+  const taskId = idOf(args?.taskId);
+  const jobId = idOf(args?.jobId);
+  const batchId = idOf(args?.batchId);
+  const itemId = idOf(args?.itemId);
+  const reason = optionalText(args?.reason);
+
+  if ((taskId !== undefined || jobId !== undefined) && batchId !== undefined) {
+    return reject(action, "CONFLICT", "cancel 的 taskId / jobId（单任务）与 batchId（整批/成员）只能二选一。");
+  }
+  if (taskId === undefined && jobId === undefined && batchId === undefined) {
+    return reject(action, "CONFLICT", "cancel 需要 taskId（单任务）、jobId（单任务）或 batchId（整批；可加 itemId 只取消命中成员）。");
+  }
+  if (batchId === undefined) {
+    if (itemId !== undefined) return reject(action, "CONFLICT", "itemId 只能与 batchId 一起使用（成员取消：batchId + itemId）。");
+    const target = resolveTarget(service, args);
+    if (target.reject !== undefined) return reject(action, target.reject.code, target.reject.reason);
+    const snapshot = target.snapshot!;
+    const access = authorize(ctx, caller, snapshot, false);
+    if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
+    let result: any;
+    try {
+      result = await service.cancel({
+        taskId: snapshot.taskId,
+        actorSessionId: access.ownerSessionId,
+        ...(reason === undefined ? {} : { reason }),
+      });
+    } catch (error) {
+      return reject(action, "INVALID_STATE", "取消指令执行异常：" + textOf(error), snapshot, { callerSessionId: caller.id, authorizedAs: access.as });
+    }
+    const after = latestSnapshot(service, snapshot.taskId);
+    return finalizeCancel(snapshot, result, caller, access, after);
+  }
+
+  // 整批 / 成员取消：owner-only（oracle 审查结论：cancelBatch 仅 owner 可操作）。
+  let all: BackgroundTaskSnapshot[];
+  try {
+    all = service.list({ batchId });
+  } catch (error) {
+    return reject(action, "INVALID_STATE", "读取批次成员失败：" + textOf(error), undefined, { batchId, ...(itemId === undefined ? {} : { itemId }) });
+  }
+  const matched = itemId === undefined ? all : all.filter((snapshot) => snapshot.itemId === itemId);
+  if (matched.length === 0) {
+    return reject(
+      action,
+      "NOT_FOUND",
+      itemId === undefined ? "未找到后台任务批次：" + batchId : "未找到批次 " + batchId + " 中的成员 itemId=" + itemId,
+      undefined,
+      { batchId, ...(itemId === undefined ? {} : { itemId }) },
+    );
+  }
+  const foreign = matched.filter((snapshot) => snapshot.ownerSessionId !== caller.id);
+  if (foreign.length > 0) {
+    return reject(action, "UNAUTHORIZED", "整批 / 成员取消只允许任务 owner 会话发起（不支持祖先或其他会话代取消）。", undefined, { batchId, ...(itemId === undefined ? {} : { itemId }) });
+  }
+  // snapshot.terminal 是 boolean：未终态即 terminal !== true。
+  const active = matched.filter((snapshot) => snapshot.terminal !== true);
+  const skippedTerminal = matched.length - active.length;
+  const base = { batchId, ...(itemId === undefined ? {} : { itemId }), callerSessionId: caller.id, authorizedAs: "owner" as const };
+  if (active.length === 0) {
+    return reject(action, "TERMINAL", "命中成员均已终态，没有可取消的后台任务。", undefined, { ...base, total: matched.length, skippedTerminal, results: [], cancelled: 0, rejected: 0 });
+  }
+  let results: any[];
+  try {
+    results = await service.cancelBatch({
+      batchId,
+      actorSessionId: caller.id,
+      ...(itemId === undefined ? {} : { itemId }),
+      ...(reason === undefined ? {} : { reason }),
+    });
+  } catch (error) {
+    return reject(action, "INVALID_STATE", "批量取消执行异常：" + textOf(error), undefined, base);
+  }
+  const snapshotOf = new Map(active.map((snapshot) => [snapshot.taskId, snapshot]));
+  const mapped: Record<string, any>[] = (Array.isArray(results) ? results : []).map((raw) => {
+    const snapshot = snapshotOf.get(raw?.taskId);
+    // 用取消后的最新快照成形（terminal:true / state:"cancelled" 与 idsOf 一致），服务未留快照时退回取消前快照。
+    const latest = snapshot === undefined ? undefined : latestSnapshot(service, raw?.taskId) ?? snapshot;
+    const baseItem = latest === undefined ? {} : idsOf(latest);
+    const assessment = assessCancel(raw, latest);
+    const out: Record<string, any> = {
+      ...baseItem,
+      ...raw,
+      ok: assessment.accepted,
+      cancelled: assessment.cancelled,
+    };
+    if (assessment.stillActive === true) out.stillActive = true;
+    // 仍活跃的成员以最新快照 state 为准（防旧版失败结果里的 state:"cancelled" 造成误读）。
+    if (assessment.stillActive === true && latest !== undefined) out.state = latest.state;
+    if (assessment.accepted === false && assessment.stillActive === true && out.code === undefined) out.code = "CONFLICT";
+    if (assessment.stillActive === false) delete out.stillActive;
+    if (assessment.retryable !== undefined) out.retryable = assessment.retryable;
+    if (assessment.notice !== undefined) out.notice = assessment.notice;
+    return out;
+  });
+  const rejected = mapped.filter((item) => item.ok !== true);
+  const cancelled = mapped.filter((item) => item.ok === true && item.cancelled === true);
+  const out: Record<string, any> = {
+    ok: rejected.length === 0,
+    action: "cancel",
+    ...base,
+    total: matched.length,
+    targeted: active.length,
+    cancelled: cancelled.length,
+    rejected: rejected.length,
+    ...(skippedTerminal > 0 ? { skippedTerminal } : {}),
+    results: mapped,
+    notice: rejected.length === 0
+      ? "成员隔离：只取消了命中成员，同批其他成员不受影响。"
+      : "有 " + rejected.length + " 个命中成员未能确认取消（可能仍在运行，见 results 的 notice）；成员隔离：其余命中成员按各自结果独立处理，同批未命中成员不受影响。",
+  };
+  if (rejected.length > 0) {
+    out.code = rejected[0].code ?? "CONFLICT";
+    out.reason = "部分命中成员取消未成功（cancelled=" + cancelled.length + "/" + mapped.length + "）。";
+  }
+  return out;
+}
+
+// ── 工具定义 + 可见性安装 ────────────────────────────────────────────────────
+
+const DESCRIPTION = [
+  "后台任务控制面（delegate_control）：查看并控制本会话经 delegate / delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
+  "【每个新用户轮先发现】每收到一条新的用户消息（新的一轮）时，先调用 delegate_control({action:\"list\"}) 查看本会话仍活跃的后台任务（默认只列未终态；includeTerminal:true 含终态），再决定是否 status / steer / cancel；不要沿用上一轮记忆里的 jobId。",
+  "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
+  "【动作】",
+  "· list：列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}], gate}。",
+  "· status：查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…, gate}。",
+  "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。",
+  "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：当前 rc.4 宿主一律返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"}，任务状态不变，绝不表示已暂停 / 已恢复。",
+  "· cancel：单任务用 taskId（或 jobId）+ 可选 reason；整批用 batchId；只取消批次中的某个成员用 batchId + itemId。成员隔离：只取消命中成员，不影响同批其他成员。若返回 ok:false 或 cancelled:false，表示取消未能确认生效（任务可能仍在运行；stillActive:true 时尤其如此），请用 status 核实，不要当作已取消；若任务在取消请求生效前已结束，notice 会说明已按实际终态结算、未取消且不回滚。整批结果含 total / targeted / cancelled / rejected / skippedTerminal 与逐成员 results（每个成员独立成形，互不牵连）。",
+  "【返回】结构化 JSON：成功 ok:true；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice / gate；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
+].join("\n");
+
+/** 构造 delegate_control 工具定义（不含可见性开关；测试可直接驱动 execute）。 */
+export function createDelegateControlTool(ctx: any, options: { backgroundTasks: BackgroundTasksService; canExecute?: (agent: any) => boolean }): any {
+  const service = options.backgroundTasks;
+  return defineTool({
+    name: DELEGATE_CONTROL_TOOL,
+    description: DESCRIPTION,
+    parameters: {
+      action: {
+        type: "string",
+        required: true,
+        description: "操作：list（列出后台任务，含新用户轮发现）| status（单任务状态）| steer（给运行中子代理追加方向）| pause | resume（受能力门控，当前宿主恒拒 CAPABILITY_UNAVAILABLE）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
+      },
+      taskId: { type: "string", description: "后台任务 id（status / steer / pause / resume / cancel 单任务时用；来自 list 或 status 结果）" },
+      jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / steer / pause / resume / cancel 单任务；来自 delegate / delegate_batch 的后台回执）" },
+      batchId: { type: "string", description: "批次 id：cancel 整批或成员取消时必填；list 时可按批次过滤；不能与 taskId 同时用于 cancel" },
+      itemId: { type: "string", description: "批次成员 id：与 batchId 同用，cancel 只取消该成员；list 时可按成员过滤" },
+      message: { type: "string", description: "steer 的新方向消息（非空；只对 running 且已绑定子代理的后台任务生效）" },
+      reason: { type: "string", description: "cancel / pause / resume 的可选原因（写入控制结果与任务记录）" },
+      includeTerminal: { type: "boolean", description: "list 时是否包含已终态任务（默认 false，只列仍活跃的任务）" },
+    },
+    output: {
+      schema: { type: "json" as const },
+      render: (_args: any, value: any) => [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+    },
+    isConcurrencySafe: (args: any) => args?.action === "list" || args?.action === "status",
+    async execute(args: any, exec: any): Promise<any> {
+      // 运行期兜底授权：0.3 的 tools.include 为满足白名单校验会在 scope 为空时列出工具，
+      // 若宿主直接执行而不看 when/include，也必须在这里拒绝（关闭 / 子代理 / 非真实会话一律不可执行）。
+      if (typeof options.canExecute === "function") {
+        let allowed = false;
+        try {
+          allowed = options.canExecute(exec?.agent) === true;
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) {
+          const requested = typeof args?.action === "string" && args.action.trim().length > 0 ? args.action.trim() : "unknown";
+          return {
+            ok: false,
+            action: requested,
+            code: "CAPABILITY_UNAVAILABLE",
+            reason: "delegate_control 当前不可用：开关 delegateControl.enabled 未开启，或当前会话是子代理 / 无法确认的会话；只有开启后的非子代理会话可以调用。",
+          };
+        }
+      }
+      return executeDelegateControl(service, ctx, args ?? {}, exec);
+    },
+  });
+}
+
+export interface InstallDelegateControlOptions {
+  readonly backgroundTasks: BackgroundTasksService;
+  /** 读取开关（index.ts 传 `() => isDelegateControlEnabled(readVolatile(config.delegateControl))`）。 */
+  readonly readEnabled: () => boolean;
+}
+
+export interface DelegateControlHandle {
+  dispose(): void;
+}
+
+/**
+ * 安装 delegate_control（始终注册定义，可见性由 when / include 动态判定 → 开关热改即生效）。
+ * 工具名始终存在于全局注册表（保证 lead-guard 的 tools.restrict 白名单校验收敛），
+ * 但开关关闭时对所有 agent 均不可见 / 不可执行 —— 默认工具面与行为逐字不变。
+ */
+export function installDelegateControlTool(ctx: any, options: InstallDelegateControlOptions): DelegateControlHandle {
+  const service = options?.backgroundTasks;
+  const readEnabled = options?.readEnabled;
+  if (service === undefined || service === null) return { dispose() { /* noop */ } };
+  const visibleFor = (agent: any): boolean => {
+    try {
+      if (typeof readEnabled !== "function" || readEnabled() !== true) return false;
+      if (agent === undefined || agent === null) return false;
+      if (typeof agent.id !== "string" || agent.id.length === 0) return false;
+      return !isSubagentSession(agent);
+    } catch {
+      return false;
+    }
+  };
+  const tool = createDelegateControlTool(ctx, { backgroundTasks: service, canExecute: visibleFor });
+  const tools = ctx?.tools;
+  if (tools === undefined || tools === null) return { dispose() { /* noop */ } };
+
+  let disposer: (() => void) | undefined;
+  if (typeof tools.include === "function") {
+    // DSH 0.3：tools.include 按当前 scope 动态暴露（与 graphify-tools 同一写法）。
+    const getAll = (scope?: unknown): any[] => {
+      if (scope === undefined) return [tool];
+      return visibleFor(scope) ? [tool] : [];
+    };
+    tools.include({
+      getAll,
+      get(name: string, scope?: unknown): any {
+        if (name !== DELEGATE_CONTROL_TOOL) return undefined;
+        return getAll(scope).find((item) => item?.name === name);
+      },
+    });
+  } else if (typeof tools.register === "function") {
+    // DSH 0.2.2：全局 register + when(activation) 每次 step 重新判定可见性。
+    try {
+      const maybeDisposer = tools.register(tool, { when: (activation: any) => visibleFor(activation?.agent) });
+      if (typeof maybeDisposer === "function") disposer = maybeDisposer;
+    } catch (error) {
+      // 注册失败绝不拖垮插件：记录告警，保持默认工具面不变。
+      ctx?.logger?.warn?.("[cohub delegate_control] 工具注册失败（已忽略）：" + textOf(error));
+    }
+  }
+  return {
+    dispose(): void {
+      try {
+        if (typeof disposer === "function") disposer();
+      } catch { /* ignore */ }
+    },
+  };
+}

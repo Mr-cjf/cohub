@@ -176,7 +176,7 @@ function makePluginCtx(presetId: string | undefined) {
   check("白名单无通配 / 无前缀许可（不含 * / mcp__ / cohub_）",
     [...allow].every(name => !name.includes("*") && !name.startsWith("mcp__") && !name.startsWith("cohub_")));
   for (const name of [
-    "delegate", "delegate_batch", ...panelTools, "skill", "ask_user_question",
+    "delegate", "delegate_batch", "delegate_control", ...panelTools, "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
     "workflow", "ralph", "present",
