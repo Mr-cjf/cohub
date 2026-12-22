@@ -21,7 +21,13 @@ import { assessQuality, isQualityEnabled } from './task-manager/quality';
 import { ContextEngine } from './context/engine';
 import { resolveStrategy } from './context/strategy';
 import type { ContextStrategy } from './context/types';
-import { loadCoHubConfig, resolveReuseBudget, type AgentOverride } from './config/loader';
+import {
+  loadCoHubConfig,
+  loadCoHubConfigStrict,
+  resolveReuseBudget,
+  type AgentOverride,
+  type CoHubConfig,
+} from './config/loader';
 import { appendCtxDiag, appendTaskDiag, resolveCtxDiagSettings } from './context/diag-log';
 import { createCouncilTool, CouncilManager } from './tools/council';
 import { createCloseJobTool } from './tools/job-control';
@@ -36,6 +42,16 @@ import { classifyRateLimit } from './orchestration/rate-limit';
 import { stripExistingContracts } from './orchestration/contract';
 import { enforcePromptBudget } from './context/extractor';
 import type { PortableToolDefinition } from './tools/portable';
+import { createGraphifyTools, GRAPHIFY_TOOL_NAMES } from './tools/graphify';
+import {
+  GRAPHIFY_WRITE_AGENTS,
+  defaultRefreshPermissionFor,
+  getEffectiveRefreshPermission,
+  setEffectiveRefreshPermission,
+} from './graphify/roles';
+import { currentGraphifyGeneration, disposeGraphify } from './graphify/manager';
+import { guidanceForAgent, GRAPHIFY_READONLY_GUIDANCE } from './graphify/guidance';
+import { applyCaptainScope, buildCaptainTaskPermission, isCaptain } from './orchestrator-task-scope';
 
 /** 默认 prompt 最大 token 数（超过此值的 CoHub 注入将被整体降级为裸用户 prompt） */
 const DEFAULT_PROMPT_MAX_TOKENS = 12_000;
@@ -164,26 +180,6 @@ interface AgentDefinition {
 const CHINESE_INSTRUCTION = CHINESE_LANGUAGE_INSTRUCTION;
 
 /**
- * 运行模式标记。
- *
- * 同一份工厂被两代宿主复用：v1 入口直接调它，v2 入口（`src/v2/index.ts`）
- * 也调它取 hooks，再由适配层翻译成 v2 的 domain 注册。
- *
- * 但有一种能力**无法跨代复用**：v1 的工具包装器 `tool()` 来自
- * `@opencode-ai/plugin`，而 2.x 宿主不装这个包（那是 `Cannot find package`
- * 崩溃的直接原因）。所以 v2 路径下必须跳过工具包装，改由适配层用
- * `ctx.tool.add()` 注册中立形状的 `PortableToolDefinition`。
- *
- * 用模块级标记而不是参数，是为了不改变 v1 工厂的公开签名（有测试直接调用它）。
- */
-let nativeToolWrapping = true;
-
-/** 由 v2 入口在调用工厂前关闭 v1 工具包装（内部 API，不对外承诺稳定性） */
-export function __setNativeToolWrapping(enabled: boolean): void {
-  nativeToolWrapping = enabled;
-}
-
-/**
  * v1 工具包装器。
  *
  * 之所以延迟到调用时才 import：模块顶层的 `import { tool } from '@opencode-ai/plugin'`
@@ -199,7 +195,31 @@ async function loadV1Tool(): Promise<((input: unknown) => unknown) | undefined> 
   }
 }
 
-const CoHubPlugin: Plugin = async (input, options) => {
+/**
+ * Graphify 引导文本解析（集中注入，不在 prompts/*.md 里写静态图查询段）。
+ *
+ * 身份来源优先级：宿主直接给出的 `agent`（v2 会传）→ sessionID 记录（v1 的
+ * `chat.message` / `chat.params` 提供 agent）→ 无法核实则**零注入**。
+ * 写角色若最终权限是 deny（用户只读覆盖），降级为只读措辞，不暗示可以 refresh。
+ */
+function graphifyGuidanceFor(
+  input: unknown,
+  sessionAgents: Map<string, string>,
+): string | undefined {
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const direct = typeof raw.agent === 'string' ? raw.agent.trim() : '';
+  const sid = typeof raw.sessionID === 'string' ? raw.sessionID : '';
+  const name = direct || (sid.length > 0 ? sessionAgents.get(sid) ?? '' : '');
+  if (name.length === 0) return undefined;
+  const base = guidanceForAgent(name);
+  if (!base) return undefined;
+  if (!GRAPHIFY_WRITE_AGENTS.includes(name)) return base;
+  return getEffectiveRefreshPermission(name) === 'deny' ? GRAPHIFY_READONLY_GUIDANCE : base;
+}
+
+// 1.x 会把根入口导出的每个不同函数都当作插件工厂。工具包装开关仅供 v2 内部
+// 调用时传入，不能单独导出，也不能让一次 v2 初始化改变其他实例的包装行为。
+const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) => {
   // 插件级 client 闭包：event hook 的参数（{ event: Event }）会遮蔽插件外层 input，
   // 后台终态证据验证（verifyChildTerminal）必须用本闭包引用，避免 undefined 导致读取失败。
   const pluginClient = input.client;
@@ -263,6 +283,7 @@ const CoHubPlugin: Plugin = async (input, options) => {
   }
 
   // ===== Agent 定义（co-orchestrator 双注册：opencode.json<TAB> + return<ACP>） =====
+  // 每位队员都要提供 description，缺省时两代宿主都会提示模型仅在用户点名时调用。
   const agents = [
     {
       name: 'co-orchestrator',
@@ -274,18 +295,22 @@ const CoHubPlugin: Plugin = async (input, options) => {
     },
     {
       name: 'co-oracle',
+      description: '战略顾问——架构审查、复杂调试',
       config: { mode: 'subagent', temperature: 0.1, prompt: ORACLE_PROMPT },
     },
     {
       name: 'co-librarian',
+      description: '研究员——查文档、搜索、Web检索',
       config: { mode: 'subagent', prompt: LIBRARIAN_PROMPT },
     },
     {
       name: 'co-explorer',
+      description: '代码探索者——项目结构、grep/glob搜索',
       config: { mode: 'subagent', prompt: EXPLORER_PROMPT },
     },
     {
       name: 'co-designer',
+      description: '设计师——UI/UX设计实现、视觉润色',
       config: { mode: 'subagent', prompt: DESIGNER_PROMPT },
     },
     {
@@ -331,7 +356,47 @@ const CoHubPlugin: Plugin = async (input, options) => {
   ];
 
   // ===== 加载用户配置覆盖 =====
+  // 内置基线：记下「没有任何用户配置时」的样子，供热重载回滚。
+  // 没有它的话，用户删掉某条覆盖后旧模型会一直残留到下次进程重启。
+  const builtinAgentSettings = new Map<string, { model?: unknown; variant?: unknown; prompt?: unknown }>();
+  for (const agent of agents) {
+    const cfg = agent.config as Record<string, unknown>;
+    builtinAgentSettings.set(agent.name, {
+      model: cfg.model,
+      variant: cfg.variant,
+      prompt: cfg.prompt,
+    });
+  }
+
+  /**
+   * 把一份配置的 `agents` 覆盖应用到内置 agents 上（先回滚基线，再叠加覆盖）。
+   * 首次加载与配置热重载共用这一条路径，保证两者的合并结果不会分叉。
+   */
+  const applyAgentOverrides = (config: CoHubConfig): Record<string, AgentOverride> => {
+    const applied: Record<string, AgentOverride> = {};
+    for (const agent of agents) {
+      const cfg = agent.config as Record<string, unknown>;
+      const builtin = builtinAgentSettings.get(agent.name);
+      if (builtin) {
+        if (builtin.model === undefined) delete cfg.model;
+        else cfg.model = builtin.model;
+        if (builtin.variant === undefined) delete cfg.variant;
+        else cfg.variant = builtin.variant;
+        if (builtin.prompt === undefined) delete cfg.prompt;
+        else cfg.prompt = builtin.prompt;
+      }
+      const override = config.agents?.[agent.name];
+      if (!override) continue;
+      if (override.model) cfg.model = override.model;
+      if (override.variant) cfg.variant = override.variant;
+      if (override.prompt) cfg.prompt = override.prompt;
+      applied[agent.name] = override;
+    }
+    return applied;
+  };
+
   const userConfig = loadCoHubConfig(projectDir);
+  applyAgentOverrides(userConfig);
   // 软复用预算（默认开启 200K；非法字段消费侧回退默认；关闭时不影响既有任务追踪）
   const reuseBudget = resolveReuseBudget(userConfig.reuseBudget);
   /**
@@ -341,32 +406,43 @@ const CoHubPlugin: Plugin = async (input, options) => {
    * （见 idle 分支），避免映射无界增长；dispose 时整体清空（尊重插件生命周期）。
    */
   const samplingSeq = new Map<string, number>();
+  /**
+   * sessionID → 最近一次请求的 agent。v1 的 `experimental.chat.system.transform`
+   * 入参不带 agent（SDK 1.17.15 只有 sessionID/model），只能从 chat.message /
+   * chat.params 记录下来，再在注入引导时复用；核实不到就零注入。
+   */
+  const sessionGraphifyAgents = new Map<string, string>();
+  const rememberSessionAgent = (sessionID: unknown, agent: unknown): void => {
+    const sid = typeof sessionID === 'string' ? sessionID : '';
+    const name = typeof agent === 'string' ? agent.trim() : '';
+    if (sid.length === 0 || name.length === 0) return;
+    sessionGraphifyAgents.set(sid, name);
+    if (sessionGraphifyAgents.size > 512) {
+      const oldest = sessionGraphifyAgents.keys().next();
+      if (!oldest.done) sessionGraphifyAgents.delete(oldest.value);
+    }
+  };
   // 诊断开关（缺省关闭）：在初始化时求值一次，热路径只读常量
   const ctxDiag = resolveCtxDiagSettings(userConfig.diag);
-  if (userConfig.agents) {
-    for (const agent of agents) {
-      const override = userConfig.agents[agent.name];
-      if (override) {
-        if (override.model) (agent.config as Record<string, unknown>).model = override.model;
-        if (override.variant) (agent.config as Record<string, unknown>).variant = override.variant;
-        if (override.prompt) agent.config.prompt = override.prompt;
-      }
-    }
-  }
 
   syncAgentConfig();  // 写入 agent 配置供 TUI 面板读取（覆盖完成后执行）
 
   // ===== 应用文件级覆盖（优先级：文件替换 > 文件追加 > JSON 配置 > 内置常量） =====
-  for (const agent of agents) {
-    const override = fileOverrides[agent.name];
-    if (override) {
+  //
+  // 幂等前提：调用前 `agent.config.prompt` 必须是「内置基线 + JSON 覆盖」的样子
+  // （即先跑 `applyAgentOverrides`），否则重复 reload 会把 append 片段叠加多次。
+  const applyFileOverrides = (overrides: PromptOverrides): void => {
+    for (const agent of agents) {
+      const override = overrides[agent.name];
+      if (!override) continue;
       agent.config.prompt = resolvePrompt(
         agent.config.prompt as string,
         override.replace,
         override.append,
       );
     }
-  }
+  };
+  applyFileOverrides(fileOverrides);
 
   // ===== Council 初始化（无配置时使用内置默认预设） =====
   const DEFAULT_COUNCIL_CONFIG = {
@@ -385,6 +461,25 @@ const CoHubPlugin: Plugin = async (input, options) => {
   const councilConfig = userConfig.council ?? DEFAULT_COUNCIL_CONFIG;
   const councilManager = new CouncilManager(input.client, input.directory, councilConfig);
   const councilTools = createCouncilTool(input, councilManager);
+  // ===== 工具：Graphify（只读图查询 + 显式建图） =====
+  // 可信根：v1 取宿主传入的 directory/worktree；v2 由 compat 暴露 `graphifyRoot`
+  // （v2 缺 location 时为 null = 没有可信根：不回退 process.cwd()，直接零图操作）。
+  // 不接受模型自报路径。
+  const graphifyRootField = (input as unknown as { graphifyRoot?: string | null }).graphifyRoot;
+  const graphifyRoot =
+    graphifyRootField === null
+      ? undefined
+      : typeof graphifyRootField === 'string' && graphifyRootField.trim().length > 0
+        ? graphifyRootField
+        : input.directory;
+  const graphifyTools = createGraphifyTools({
+    directory: graphifyRoot,
+    worktree: graphifyRootField === null ? undefined : input.worktree,
+    options,
+    // 最终权限来源：v1 config hook / v2 setup 合并后的 permission.cohub_graph_refresh
+    resolveRefreshPermission: (agent) => getEffectiveRefreshPermission(agent),
+  });
+  const graphifyGeneration = currentGraphifyGeneration();
   // close_job 真实取消落地（底层保证第4回调仅首次真实取消时调用一次）：
   // alias → getJobByAlias → engine 镜像 cancelled + 按 job.parentSessionId 精确刷新（不用 currentParentSessionId 回退）
   const jobTools = createCloseJobTool(
@@ -406,7 +501,7 @@ const CoHubPlugin: Plugin = async (input, options) => {
     defs: Record<string, PortableToolDefinition>,
   ): Promise<NonNullable<Awaited<ReturnType<Plugin>>['tool']>> => {
     const out: Record<string, NonNullable<Awaited<ReturnType<Plugin>>['tool']>[string]> = {};
-    // v2 路径不经过这里（见 __setNativeToolWrapping），避免触碰 v1 宿主包
+    // v2 直接注册中立定义，避免加载 v1 宿主包
     if (!nativeToolWrapping) return out;
     const tool = await loadV1Tool();
     if (!tool) return out;
@@ -746,6 +841,9 @@ const CoHubPlugin: Plugin = async (input, options) => {
   const COUNCIL_ONLY_TOOLS = { council_session: 'deny' as const };
   // close_job 仅 co-orchestrator / co-orchestrator-gpt 可用；co-council 不可调用（co-council 用 council_session）
   const ORCHESTRATOR_ONLY_TOOLS = { close_job: 'deny' as const };
+  // cohub 的队员名单与权限清单同源：都从上方 `agents` 派生，不另手维护
+  // （新增代理只注册到 agents 即自动获得可委派资格，也不会漏掉队长限制）。
+  const captainTaskPermission = buildCaptainTaskPermission(agents);
   for (const agent of agents) {
     const base = {
       ...agent.config,
@@ -755,19 +853,72 @@ const CoHubPlugin: Plugin = async (input, options) => {
     // 权限管控：
     // - council_session 仅 co-council 可用，非 co-council 显式 deny
     // - close_job 仅 co-orchestrator / co-orchestrator-gpt 可用，其余显式 deny
+    // - task 委派：两位队长只能委派给已注册队员（* deny + 逐队员 allow，最后匹配优先）
     // 若 config 已有 permission 则合并（保留已有键）。
     const existingPermission = (base.permission as Record<string, unknown> | undefined) ?? {};
     if (agent.name !== 'co-council') {
       base.permission = { ...existingPermission, ...COUNCIL_ONLY_TOOLS };
     }
-    if (!['co-orchestrator', 'co-orchestrator-gpt'].includes(agent.name)) {
+    if (!isCaptain(agent.name)) {
       base.permission = { ...(base.permission as Record<string, unknown>), ...ORCHESTRATOR_ONLY_TOOLS };
     } else {
-      // co-orchestrator / co-orchestrator-gpt 显式写回 allow：不依赖"无条目默认放行"，防未来全局权限策略收紧时误拦
-      base.permission = { ...(base.permission as Record<string, unknown>), close_job: 'allow' as const };
+      applyCaptainScope(base, captainTaskPermission);
     }
+    // Graphify 手动刷新：仅写角色默认 allow，其余显式 deny（工具层另有身份 + 最终权限硬拦）
+    base.permission = {
+      ...(base.permission as Record<string, unknown>),
+      [GRAPHIFY_TOOL_NAMES.refresh]: GRAPHIFY_WRITE_AGENTS.includes(agent.name) ? ('allow' as const) : ('deny' as const),
+    };
+    // 登记插件默认值：config hook 拿到宿主合并结果后会以**最终值**覆盖这里；
+    // v2 入口在 agent.transform 之后同样回写最终值（见 src/v2/index.ts）。
+    setEffectiveRefreshPermission(agent.name, defaultRefreshPermissionFor(agent.name));
     agentConfigs[agent.name] = base;
   }
+
+  /**
+   * 把「可热更新字段」从 `agent.config` 同步到对外快照 `agentConfigs`。
+   *
+   * 为什么必须同步：`agentConfigs[name]` 是 `{ ...agent.config, ... }` 的**浅拷贝**，
+   * 装配时还叠加了 permission/tools 等由本插件强制的字段。v2 入口在 setup 期
+   * 用 `Object.values(hooks.agent)` 抓到这批对象后，只靠 `ctx.agent.reload()`
+   * 重放 transform 读它们（reload 不会重跑 setup）。若不同步，`agent.config`
+   * 已经换成新模型，派发用的仍是旧快照 —— 表现为"面板显示新模型、实际仍旧模型"，
+   * 必须新开主会话才生效。
+   *
+   * 只搬 model/variant/prompt 三个字段，**绝不整体替换**：整体替换会丢掉
+   * 上面装配阶段加工出来的 permission/tools 约束（队长 bash/edit deny 等）。
+   * 三个字段在快照里缺失时显式 delete，保证"用户删掉覆盖"能回到无键状态。
+   */
+  const syncAgentSnapshots = (): void => {
+    for (const agent of agents) {
+      const snapshot = agentConfigs[agent.name] as Record<string, unknown> | undefined;
+      if (!snapshot) continue;
+      const cfg = agent.config as Record<string, unknown>;
+      for (const key of ['model', 'variant', 'prompt'] as const) {
+        if (cfg[key] === undefined) delete snapshot[key];
+        else snapshot[key] = cfg[key];
+      }
+    }
+  };
+  // 首次装配后即对齐一次，让 setup 期抓到的快照与 `agent.config` 同源
+  syncAgentSnapshots();
+
+  // 供 v2 入口做配置热重载：重新读取配置文件后按同一份规则重算覆盖项，
+  // 并把结果写回 `agent.config` + 对外快照 `agentConfigs`（v2 的 transform
+  // 重放时读的就是快照对象）。与首次加载共用 `applyAgentOverrides`，两者不会分叉。
+  //
+  // 用严格加载：配置写坏时抛错，调用方（v2 watcher）保留上一份有效配置；
+  // 宽松加载会把坏 JSON 当成"空配置"，反而把已生效的 model/variant 回滚成内置值。
+  const reloadUserConfig = (projectDirOverride?: string): Record<string, AgentOverride> => {
+    const targetDir = projectDirOverride ?? projectDir;
+    const fresh = loadCoHubConfigStrict(targetDir);
+    const applied = applyAgentOverrides(fresh);
+    // 文件级覆盖要跟着重算：否则 reload 会把上一次的 append 片段叠加进 prompt
+    applyFileOverrides(loadFileOverrides(targetDir));
+    syncAgentConfig();
+    syncAgentSnapshots();
+    return applied;
+  };
 
   return {
     name: 'oh-my-opencode-cohub',
@@ -775,11 +926,14 @@ const CoHubPlugin: Plugin = async (input, options) => {
     // 方式一：直接返回 agent 字段（HTTP 服务器模式更可靠）
     agent: agentConfigs,
 
+    // v2 入口用：配置热重载钩子（重新加载 JSON 并重算覆盖项）
+    reloadConfig: reloadUserConfig,
+
     // 工具：council_session（多模型并行共识）+ close_job（中止卡住子任务）
-    tool: await wrapPortableTools({ ...councilTools, ...jobTools }),
+    tool: await wrapPortableTools({ ...councilTools, ...jobTools, ...graphifyTools }),
 
     // v2 入口用：中立形状的原始定义（不依赖任何宿主包，见 src/tools/portable.ts）
-    portableTools: { ...councilTools, ...jobTools },
+    portableTools: { ...councilTools, ...jobTools, ...graphifyTools },
 
     // 方式二：config hook 再次写入（确保兼容所有模式）
     config: async (cfg: Record<string, unknown>) => {
@@ -812,14 +966,29 @@ const CoHubPlugin: Plugin = async (input, options) => {
         const existingPerm0 = (merged.permission as Record<string, unknown>) ?? {};
         if (name === 'co-council') {
           merged.permission = { ...existingPerm0, council_session: 'allow' as const, ...ORCHESTRATOR_ONLY_TOOLS };
-        } else if (['co-orchestrator', 'co-orchestrator-gpt'].includes(name)) {
-          merged.permission = {
-            ...existingPerm0,
-            ...COUNCIL_ONLY_TOOLS,
-            close_job: 'allow' as const,
-          };
+        } else if (isCaptain(name)) {
+          // 在插件默认 allow 合入前读取用户的 permission 和旧版 tools。
+          applyCaptainScope(merged, captainTaskPermission, existing);
         } else {
           merged.permission = { ...existingPerm0, ...COUNCIL_ONLY_TOOLS, ...ORCHESTRATOR_ONLY_TOOLS };
+        }
+        // Graphify 刷新权限：只读角色强制 deny（安全方向收紧）；写角色**保留用户显式值**
+        // （deny / ask），仅在未设置时补插件默认 allow——绝不把用户的显式 deny 改写回 allow。
+        {
+          const refreshKey = GRAPHIFY_TOOL_NAMES.refresh;
+          const declared = (merged.permission as Record<string, unknown>)[refreshKey];
+          const declaredEffect =
+            declared === 'allow' || declared === 'deny' || declared === 'ask' ? declared : undefined;
+          const finalEffect =
+            GRAPHIFY_WRITE_AGENTS.includes(name)
+              ? (declaredEffect ?? defaultRefreshPermissionFor(name))
+              : ('deny' as const);
+          merged.permission = {
+            ...(merged.permission as Record<string, unknown>),
+            [refreshKey]: finalEffect,
+          };
+          // 登记最终值：工具层 refresh 判定 = 可信身份 + 最终权限（见 graphify/roles.ts）
+          setEffectiveRefreshPermission(name, finalEffect);
         }
         c.agent[name] = merged;
       }
@@ -1430,14 +1599,29 @@ const CoHubPlugin: Plugin = async (input, options) => {
     },
 
     'experimental.chat.system.transform': async (input, output) => {
-      // 将中文语言指令和并行工具调用指令注入到系统提示词中
+      // 将中文语言指令、并行工具调用指令与 Graphify 角色引导注入到系统提示词中
       try {
         if (output?.system && Array.isArray(output.system)) {
           output.system.push(CHINESE_LANGUAGE_INSTRUCTION);
           output.system.push(PARALLEL_TOOL_INSTRUCTION);
+          // Graphify 引导集中一处注入：只在能核实 agent 时注入（disabled 时工具集为空，
+          // 这里也不会命中引导表；写角色被用户只读覆盖时降级为只读措辞）。
+          const guide = graphifyGuidanceFor(input, sessionGraphifyAgents);
+          if (guide) output.system.push(guide);
         }
       } catch (err) {
         appendLog('system.transform', 'hook 失败', err);
+      }
+    },
+
+    // 记录 sessionID → agent：system.transform 拿不到 agent，只能在这里取
+    // （v1 SDK 的 chat.message input 带可选 agent；v2 入口另有直接传参）。
+    'chat.message': async (input) => {
+      try {
+        const raw = (input ?? {}) as Record<string, unknown>;
+        rememberSessionAgent(raw.sessionID, raw.agent);
+      } catch (err) {
+        appendLog('chat.message', '记录 session/agent 失败', err);
       }
     },
 
@@ -1445,6 +1629,9 @@ const CoHubPlugin: Plugin = async (input, options) => {
       clearInterval(cleanupTimer);
       clearInterval(contextCleanupTimer);
       samplingSeq.clear(); // 采样代次守卫随插件生命周期释放
+      // Graphify：kill 在途子进程 + 清空缓存（无 watch / 定时器 / LLM）。
+      // 只释放自己那一代：旧插件实例的 dispose 不得杀掉新代次的共享实例。
+      disposeGraphify(graphifyGeneration);
     },
   };
 };

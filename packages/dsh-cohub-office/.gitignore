@@ -1,0 +1,12 @@
+lib/
+node_modules/
+.test/
+.tmp/
+tmp-*.mjs
+analysis/
+.playwright-mcp/
+# 本地试用素材（社区图集 / 动画）留在发布清单外，由 scripts/save-office-local-assets.mjs 自取
+assets/office-community/
+assets/office-character-animation/
+character-animation/
+community/

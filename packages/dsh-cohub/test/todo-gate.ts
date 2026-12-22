@@ -78,6 +78,7 @@ function makeAgent(session: any, opts: { throwOnSteer?: boolean } = {}) {
   const steers: any[] = [];
   const agent: any = {
     session,
+    ctx: { tools: { get: (name: string, scope: unknown) => scope === agent && name === "todo_write" ? { name } : undefined } },
     steer(message: any) {
       if (opts.throwOnSteer) throw new Error("宿主拒绝：turn 已终结（测试桩故意抛出）");
       steers.push(message);
@@ -160,6 +161,23 @@ function textOf(msg: any): string {
   nul.emit(a2.agent);
   check("投影缺失（null）→ 0 次且不抛", () => assert.equal(a2.steers.length, 0));
 }
+
+check("Timeline 开启或无写工具时忽略残留 Todo 投影，恢复 Todo 后正常催办", () => {
+  const ctx = makeCtx([todo("旧版任务")]);
+  const { agent, steers } = makeAgent(sessionOf("switch-panel"));
+  const visible = new Set(["timeline_tasks", "todo_write"]);
+  agent.ctx.tools.get = (name: string) => visible.has(name) ? { name } : undefined;
+  registerTodoGate(ctx);
+  ctx.emit(agent);
+  visible.delete("todo_write");
+  ctx.emit(agent);
+  visible.clear();
+  ctx.emit(agent);
+  assert.equal(steers.length, 0);
+  visible.add("todo_write");
+  ctx.emit(agent);
+  assert.equal(textOf(steers[0]), GATE_TEXT);
+});
 
 // ---- 用例 3：内容变化触发第 2 次；再变被 session 上限截断（总 2 次） ----
 {

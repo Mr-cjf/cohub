@@ -206,6 +206,99 @@ export const TIER_TOOLS: Readonly<Record<Tier, TierTools>> = {
   cordis: { deny: [...WRITE_DENY, ...UNIVERSAL_DENY] },
 };
 
+/**
+ * 写 / 执行能力工具名：**复用 READ_ONLY_DENY** 的判定口径（只读档被裁掉的那些工具即写能力）。
+ * 显式 tools 集只按此表判定是否具备写权限；表外名字一律不赋予写能力——未知不得借推断扩权。
+ * 双平台 shell 名都算：win32 上声明 tool-bash 的角色仍具执行能力。
+ */
+export const WRITE_CAPABLE_TOOLS: readonly string[] = [
+  "write",
+  "edit",
+  "bash",
+  "pwsh",
+  "create_worktree",
+  "workflow",
+];
+
+/** 规范化显式工具集：trim + 去空 + 去重（保持声明顺序） */
+export function normalizeToolNames(tools: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  for (const tool of tools ?? []) {
+    const name = typeof tool === "string" ? tool.trim() : "";
+    if (name.length > 0 && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** 显式工具集是否含写 / 执行能力（false = 该角色只可能只读） */
+export function hasWriteCapability(tools: readonly string[] | undefined): boolean {
+  return normalizeToolNames(tools).some((tool) => WRITE_CAPABLE_TOOLS.includes(tool));
+}
+
+/**
+ * 显式工具集 → 权限族档位（**只收紧，不放宽**）。
+ *   - 含任一平台 shell → rw-shell；
+ *   - 只含 write / edit 等非 shell 写工具 → rw；
+ *   - 不含任何写 / 执行能力 → ro。
+ * tools-only 角色（只写 tools、不写 tier）靠这条派生档位：此前它落到 tier=null，
+ * preset 按 rw-shell 兜底 → 一个「只给 web_search」的角色反而拿到 write/edit/shell。
+ */
+export function tierOfExplicitTools(tools: readonly string[] | undefined): Tier {
+  const names = normalizeToolNames(tools);
+  if (names.includes(SHELL_TOOL) || names.includes("bash") || names.includes("pwsh")) return "rw-shell";
+  return hasWriteCapability(names) ? "rw" : "ro";
+}
+
+/** 一次派发的**单一有效角色判定**：tier / 显式工具集 / 只读 出自同一次解析 */
+export interface EffectiveRolePolicy {
+  /** 生效档位；null = 无法判定（未知角色且无显式工具集），调用方决定兜底还是拒绝 */
+  readonly tier: Tier | null;
+  /** 生效的显式工具集（customRoles.tools > roleOverrides.tools；空 = 无显式声明） */
+  readonly tools?: readonly string[];
+  /** 是否只读目标（档位 ro/ro-net，或显式工具集不含任何写 / 执行能力） */
+  readonly readOnly: boolean;
+}
+
+/** 把「档位 + 显式工具集」归一成一次判定（**只收紧，不放宽**） */
+export function policyOf(baseTier: Tier | null, tools: readonly string[]): EffectiveRolePolicy {
+  const names = normalizeToolNames(tools);
+  if (names.length === 0) {
+    return { tier: baseTier, readOnly: baseTier === "ro" || baseTier === "ro-net" };
+  }
+  const writable = hasWriteCapability(names);
+  const tier = writable ? baseTier ?? tierOfExplicitTools(names) : baseTier === "ro-net" ? "ro-net" : "ro";
+  return { tier, tools: names, readOnly: tier === "ro" || tier === "ro-net" || !writable };
+}
+
+/**
+ * 解析一次派发的有效角色判定（纯函数）：**preset / toolFilter / 只读闸门读同一份结论**。
+ *
+ * 缺陷根因（本批修复）：这三处此前各自重新查档位，且都只拿到 customRoles、漏了
+ * roleOverrides，于是 `roleOverrides: [{ name: "co-fixer", tier: "ro" }]` 对 preset 与工具裁剪
+ * 完全不生效；tools-only 自定义角色则被判成 tier=null 而按 rw-shell 扩权。
+ *
+ * @param roleName - 被派发的角色名
+ * @param opts.customRoles - 自定义角色表（同名时 tier / tools 优先）
+ * @param opts.roleOverrides - 内置角色覆盖表
+ */
+export function resolveRolePolicy(
+  roleName: string | undefined,
+  opts: { customRoles?: readonly CustomRoleConfig[]; roleOverrides?: readonly RoleOverride[] } = {},
+): EffectiveRolePolicy {
+  const key = (roleName ?? "").trim();
+  const declared = normalizeToolNames(
+    opts.customRoles?.find((role) => (role?.name ?? "").trim() === key)?.tools
+      ?? findRoleOverride(key, opts.roleOverrides)?.tools,
+  );
+  return policyOf(resolveTier(key, opts.customRoles, opts.roleOverrides), declared);
+}
+
+/** 快照条目 → 有效角色判定（preset / toolFilter / 只读闸门共用，避免三处各自解析） */
+export function policyFromRole(role: { tier: Tier | null; tools?: readonly string[] } | undefined): EffectiveRolePolicy | undefined {
+  if (role === undefined) return undefined;
+  return policyOf(role.tier, role.tools ?? []);
+}
+
 /** 自定义角色（用户配置里的 role 定义）；只声明档位 / 类型解析需要的最小字段 */
 export interface RoleSpec {
   /** 角色名（与内置角色同名即覆盖内置） */
@@ -394,6 +487,11 @@ export function presetForTier(tier: Tier): string {
 
 /** 自定义角色运行时配置（Config.customRoles 的元素；schema 已保证 name/description/prompt/tier 必填） */
 export interface CustomRoleConfig extends RoleSpec {
+  /**
+   * 显式工具集（Config.customRoles[i].tools）：非空时**优先于档位推导**，与 RoleOverride.tools 同规则。
+   * 不带 tier 的 tools-only 角色靠它定权限，因此必须在快照里保留——不能被同名覆盖分支丢弃。
+   */
+  readonly tools?: readonly string[];
   /** 一句话职责（进技能目录 / 工具 description；缺省用兜底文案） */
   readonly description?: string;
   /** 该角色的任务指令：作为子代理 brief 注入（替代内置技能的 brief） */
@@ -607,6 +705,155 @@ export function resolveTeamFilter(
   if (byPreset !== null) return { team: byPreset, source: "preset", presetId: preset };
   const legacy = resolveActiveTeam(config);
   return { team: legacy, source: legacy === null ? "none" : "legacy", presetId: preset };
+}
+
+// ── 纯调度主代理判定（lead-guard 与 delegate 子预设继承共用，唯一判定源） ──────
+//
+// 为什么放在 roles.ts：lead-guard.ts 依赖 delegate.ts（parseRestrictableNames），若 delegate.ts
+// 反过来 import lead-guard 就成环。把判定下沉到 roles.ts 后，两条路径共用同一份规则与同一份
+// 配置快照，不会出现「设置页按 A 裁、派发层按 B 判」的错位。
+
+/** 纯调度主代理判定所需的配置快照（与 lead-guard 的 LeadGuardSnapshot 同形） */
+export interface DispatchOnlySnapshot {
+  readonly teams?: readonly TeamConfig[];
+  readonly customRoles?: readonly CustomRoleConfig[];
+  readonly roleOverrides?: readonly RoleOverride[];
+}
+
+/**
+ * 该 presetId 是否为**纯调度主代理**——即其工具面不应挂执行类工具
+ * （文件 / Shell / 联网检索；联网检索由 co-librarian 代劳，见 lead-guard 的 `LEAD_EXEC_TOOL_DENY`）。
+ *
+ * 命中路径（按优先级，与运行时人格 / 团队限员同源，全部复用既有判定，不复刻第二套规则）：
+ *   ⓪ **快照中的团队显式占用该 preset id**（`teams[].presetId`）→ 以
+ *      {@link resolveSessionTeam} 解析出的**实际队长**为准。`co-orchestrator` 不是保留字：
+ *      team-presets.ts 的「id 冲突时用户优先」与 resolveSessionTeam 的「用户团队优先」
+ *      都允许用户用自己的团队接管它，此时团队语义（队长是谁）优先于「静态主预设」默认身份。
+ *      注：team-presets 侧快照是「用户 ∪ 内置」，故内置 dev 复用该 id 时也走本档，
+ *      但 resolveSessionTeam 解析出的正是 dev 的 `lead: co-orchestrator`，结果同为纯调度；
+ *   ① `co-orchestrator`（{@link PRIMARY_AGENT_ROLE}）且**没有**用户团队占用该 id
+ *      —— 静态主预设；内置 dev 团队复用同一 id（`dev.presetId`）不算用户覆盖，仍是纯调度；
+ *   ② 其它团队预设（`cohub-team-<id>` 或团队显式 `presetId`）且该团队队长
+ *      `resolveRoleKind(...) === "lead"`。
+ *
+ * 不命中（返回 false）：空 / 纯空白 presetId、执行型队长团队（队长回退到 co-fixer 之类 member 角色，
+ * **含用户团队接管 co-orchestrator 的情形**）、`cohub-subagent-*` 档位预设、官方 code preset
+ * ——它们要么有自己的执行职责，要么根本不需要联网。
+ */
+export function isDispatchOnlyPresetId(presetId: string | undefined, snapshot: DispatchOnlySnapshot = {}): boolean {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return false;
+  // ⓪ 快照中有团队显式占用该 id → 团队语义优先（例：用户把 co-orchestrator 挂成 lead=co-fixer 的
+  //    实施团队，它就是执行型主代理，不该被当作纯调度裁掉执行工具）。
+  const ownedByTeam = (snapshot.teams ?? []).some((team) => teamPresetId(team) === id);
+  if (ownedByTeam) {
+    const owned = resolveSessionTeam(snapshot, id);
+    if (owned !== null) {
+      return resolveRoleKind(owned.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
+    }
+  }
+  // ① 静态主预设（内置 dev 团队复用该 id 也走这里：内置不算覆盖，默认恒纯调度）
+  if (id === PRIMARY_AGENT_ROLE) return true;
+  // ② 团队预设：队长解析与运行时完全同源（用户团队优先、再内置团队、lead 回退规则一并生效）
+  const team = resolveSessionTeam(snapshot, id);
+  if (team === null) return false;
+  return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
+}
+
+/** 只读档位 preset（继承它只会让子代理连写/执行能力都拿不到） */
+export function isReadOnlyTierPresetId(presetId: string): boolean {
+  const id = (presetId ?? "").trim();
+  return id === TIER_TO_PRESET.ro || id === TIER_TO_PRESET["ro-net"];
+}
+
+/** 该档位是否只读（无写盘、无 shell） */
+export function isReadOnlyTier(tier: Tier | null | undefined): boolean {
+  return tier === "ro" || tier === "ro-net";
+}
+
+/**
+ * 可执行档位 preset（rw / rw-shell / cordis）。
+ *
+ * 只认 {@link TIER_TO_PRESET} 里登记、且随包真实安装的三个档位 preset —— 不做
+ * 「cohub-subagent- 前缀」之类的宽匹配：前缀匹配会把只读档位也误判成可执行。
+ */
+const EXECUTABLE_TIER_PRESETS: readonly string[] = [
+  TIER_TO_PRESET.rw,
+  TIER_TO_PRESET["rw-shell"],
+  TIER_TO_PRESET.cordis,
+];
+
+/** 是否是已知的可执行档位 preset（可证明父组合有写盘 / 执行工具） */
+export function isExecutableTierPresetId(presetId: string): boolean {
+  const id = (presetId ?? "").trim();
+  return id.length > 0 && EXECUTABLE_TIER_PRESETS.includes(id);
+}
+
+/**
+ * 是否是「代码生成的执行型团队」预设。
+ *
+ * 必须是 {@link resolveSessionTeam} 能按真实 team/preset id 映射到的团队（内置 ∪ 配置），
+ * 且该团队的**真实 lead**（经 {@link resolveTeamLead} 回退）不是纯调度队长 —— 此时
+ * team-presets.ts 的 buildTeamDef 会挂执行工具行，才是执行型团队。仅「有团队设置」
+ * 不够：lead 为 co-orchestrator / co-team-lead 的团队仍是纯调度。
+ */
+export function isExecutableTeamPresetId(
+  presetId: string,
+  snapshot: DispatchOnlySnapshot = {},
+): boolean {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return false;
+  const team = resolveSessionTeam({ teams: snapshot.teams, customRoles: snapshot.customRoles }, id);
+  if (team === null) return false;
+  return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) !== "lead";
+}
+
+/**
+ * 父组合种类（决定「子代理能不能隐式继承父 preset」的唯一分类）。
+ *
+ * - `dispatch-only`：纯调度主代理（{@link isDispatchOnlyPresetId}）—— 继承 = 派出一个没有任何
+ *   执行工具的空壳子代理，**禁止隐式继承**；
+ * - `readonly`：只读档位 preset —— 继承 = 子代理连写盘/跑测试都没有，同样禁止；
+ * - `unknown`：取不到 preset 身份（旧宿主 / preset-free 组合）—— 无法证明父组合有执行工具，
+ *   也不允许静默继承（要求调用方显式声明独立子预设或换执行父）；
+ * - `exec`：可证明是执行型组合（普通 fork 的真实 preset）—— 允许继承，也是 preset 被宿主
+ *   拒绝时唯一允许「去掉 id 继承重试」的父类型。
+ */
+export type ParentComposition = "dispatch-only" | "readonly" | "unknown" | "exec";
+
+/** 父组合是否允许子代理隐式继承（只有可证明的执行型父允许） */
+export function allowsPresetInheritance(composition: ParentComposition): boolean {
+  return composition === "exec";
+}
+
+/**
+ * 按父 preset id + 配置快照给父组合分类（delegate / delegate_batch / 后续原生入口共用）。
+ *
+ * **只有可证明的执行型组合才返回 `exec`**（= 允许继承父 preset）：
+ *   ① 已知的可执行档位 preset（{@link isExecutableTierPresetId}：rw / rw-shell / cordis）；
+ *   ② 代码生成的执行型团队预设（{@link isExecutableTeamPresetId}：真实 team/preset 映射
+ *      且真实 lead 不是纯调度队长）。
+ *
+ * 其余一律不升级：
+ *   · 空 preset → unknown（取不到身份）；
+ *   · 未知的非空 id（第三方 / 已卸载 / 拼错的 preset）→ unknown —— 无法证明有执行工具，
+ *     宁可 fail-closed 也不静默继承；
+ *   · 纯调度 / 只读档位分别归 dispatch-only / readonly。
+ *
+ * @param presetId - 父会话 preset id（`resolveAgentPresetId` 的结果；"" = 取不到）
+ * @param snapshot - 与 lead-guard / team-presets 共用的同一份配置快照
+ */
+export function classifyParentComposition(
+  presetId: string,
+  snapshot: DispatchOnlySnapshot = {},
+): ParentComposition {
+  const id = (presetId ?? "").trim();
+  if (id.length === 0) return "unknown";
+  if (isDispatchOnlyPresetId(id, snapshot)) return "dispatch-only";
+  if (isReadOnlyTierPresetId(id)) return "readonly";
+  if (isExecutableTierPresetId(id)) return "exec";
+  if (isExecutableTeamPresetId(id, snapshot)) return "exec";
+  return "unknown";
 }
 
 /**
@@ -878,6 +1125,10 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
       : "用户自定义角色 " + name;
     // 优先级：customRoles 自身的 tier > 同名 override 的 tier > 内置表（resolveTier 即此顺序）。
     const tier = isTier(raw.tier) ? raw.tier : resolveTier(name, undefined, overrides);
+    // 显式工具集：customRoles.tools > 同名 override.tools（与 tier 同一优先级链）。
+    // tools-only 角色**必须**把工具集带进快照：否则派发层按 tier=null 猜档位，既裁不出只读闸门
+    // （resolveSkillToolFilter 落到 UNIVERSAL_DENY），也会被 resolveSkillAgentPreset 按 rw-shell 扩权。
+    const explicitTools = normalizeToolNames(raw.tools);
     const at = position.get(name);
     if (at === undefined) {
       position.set(name, roles.length);
@@ -885,10 +1136,13 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
         skill: { name, description, brief: prompt, source: CUSTOM_ROLE_SOURCE, content: prompt },
         tier,
         builtin: false,
+        ...(explicitTools.length > 0 ? { tools: explicitTools } : {}),
       });
     } else {
       const prev = roles[at]!;
-      // 同名覆盖：用户给的 prompt 为空时回落内置 brief/content，绝不把角色指令清空
+      // 同名覆盖：用户给的 prompt 为空时回落内置 brief/content，绝不把角色指令清空；
+      // 工具集同理——custom 没写 tools 时保留先一步由 override 算出的工具集（此前这里会丢）。
+      const tools = explicitTools.length > 0 ? explicitTools : prev.tools;
       roles[at] = {
         skill: {
           ...prev.skill,
@@ -898,6 +1152,7 @@ export function resolveSkillSnapshot(config?: SkillSnapshotConfig): SkillSnapsho
         },
         tier,
         builtin: false,
+        ...(tools !== undefined && tools.length > 0 ? { tools } : {}),
       };
     }
   }

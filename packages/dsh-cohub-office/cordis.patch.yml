@@ -1,0 +1,8 @@
+# dsh-cohub-office 插件补丁：作为独立插件插入。
+# 依赖内核插件 dsh-cohub 提供的版本化服务 cohubLifecycle（cohub.lifecycle/1）：
+# 本插件订阅 delegate/start、delegate/bind、delegate/end 事件并把它们投影为办公室记录，
+# 同时注册办公室服务端路由（/api/cohub/office/*）、静态素材与客户端面板 / 右栏 tab。
+# 首期仅支持 CoHub 委派事件；不修改内核的委派语义。
+- insert:
+    - id: cohub-office
+      name: "dsh-cohub-office"

@@ -1,5 +1,134 @@
 # CHANGELOG
 
+## [1.25.3] - 2026-12-16
+
+### 修复
+
+- 修复 OpenCode 2.x 两位主代理看不到 `acp_status`、`compress` 的问题。宿主按 ACP 的权限 action 过滤工具快照，主代理此前因通配拒绝规则在进入 CoHub 前就丢失了这两个工具；现在可直接压缩当前会话，同时继续禁止文件、命令和未授权工具。
+- OpenCode 2.x 执行主代理的 ACP 工具前按精确工具名检查宿主权限，用户对 `acp_status`、`compress` 的拒绝或询问配置会生效。
+- 更新主代理提示词与开发规范，明确当前会话压缩由主代理直接处理，并补充权限回归测试，防止后续白名单调整再次隐藏 ACP 工具。
+
+## [1.25.2] - 2026-12-15
+
+### 修复
+
+- 修复 OpenCode 2.x 委派子代理时因模型目录缺少 `max` 等推理档位而报 `Variant unavailable` 的问题。插件现在通过宿主的模型编辑接口补齐代理声明的档位，并按提供商传递推理参数。
+- 多个项目同时加载时，插件会等当前项目生成默认档位后再补齐缺项，保留已有档位和用户自定义参数。
+- 在 CoHub 配置中新增、切换或删除代理档位时，插件先刷新模型目录，再刷新代理定义，使后续委派使用最新配置。
+
+## [1.25.1] - 2026-12-15
+
+### 修复
+
+- `co-orchestrator` 和 `co-orchestrator-gpt` 不再直接使用 `read`、`grep`、`glob` 等工具。主代理保留委派、提问和任务管理能力，文件操作与检索交给队员。
+- OpenCode 2.3+ 在生成模型请求和执行工具前检查主代理的工具白名单，避免全局 `allow` 重新开放工作工具或 Code Mode 的 `execute` 入口。
+- 补齐 `co-explorer`、`co-librarian`、`co-oracle`、`co-designer` 的用途说明，避免宿主提示模型仅在用户点名时调用。两位主代理的提示词分别说明了 1.x 的 `task` 和 2.3+ 的 `subagent` 参数。
+- 修复 OpenCode 1.x 将内部工具包装开关当作插件工厂调用，导致会话启动报错的问题。
+
+## [1.25.0] - 2026-12-07
+
+### 修复
+
+- **配置热重载后「同一个主会话」派发仍用旧模型**：`src/index.ts` 用
+  `{ ...agent.config, name, description }` 生成对外快照 `agentConfigs`（= 工厂返回的
+  `hooks.agent`）。v2 入口在 setup 期用 `Object.values(hooks.agent)` 抓住这批对象，
+  之后只靠 `ctx.agent.reload()` 重放 transform 读它们（reload **不会**重跑 setup）。
+  旧实现里 `reloadConfig` 只更新 `agent.config`、没有回写快照，于是面板显示新模型、
+  实际派发仍旧模型 —— 表现为「改完配置必须新开主会话才生效」。
+  - 新增 `syncAgentSnapshots()`：把 `agent.config` 的 `model` / `variant` / `prompt`
+    **原地**同步到快照对象（缺失键显式 `delete`，让「用户删掉覆盖」能回到无键状态）。
+    只搬这三个字段、绝不整体替换，装配期加工出的 `permission` / `tools` 约束
+    （队长 bash/edit deny、council_session / close_job 边界）完整保留。
+  - 首次装配后立即对齐一次；`reloadConfig` 末尾再对齐一次，因此同一个 V2 实例后续
+    派发从最新定义读取，无需新开会话。
+- **坏配置不再静默回滚**：`src/config/loader.ts` 新增 `loadCoHubConfigStrict()`，
+  文件存在但内容不是合法 JSON 时抛错（`loadCoHubConfig()` 首次加载仍保持宽松语义，
+  插件不会因坏配置构造失败）。热重载改用严格加载，watcher 捕获异常后保留上一份有效
+  配置，编辑到一半的半截 JSON 不会把已生效的 model/variant 打回内置默认值。
+- **文件级提示词覆盖跟随热重载**：抽出 `applyFileOverrides()`，reload 时按
+  `loadFileOverrides()` 重算，避免 `*_append.md` 片段在多次 reload 后重复叠加。
+
+### 测试
+
+- 新增 `src/v2/hot-reload-agent-sync.test.ts`（真实 v1 工厂 + 真实 `applyAgentDefinition`，
+  在临时 HOME 子进程内隔离运行，不启动宿主、不调用模型、不读真实配置）：
+  reload 后快照与内部配置一致、transform 读到新 provider/model/variant、
+  权限字段不被整体替换、删覆盖后旧键被清除、坏 JSON 抛错且保留上一份有效配置、
+  V1 config hook 读到同步后的值。
+
+## [1.24.0] - 2026-12-04
+
+### 新增
+
+- **配置热重载（2.x 入口）**：`~/.config/opencode/oh-my-opencode-cohub.json` 与项目级 `.opencode/oh-my-opencode-cohub.json` 保存后**自动生效**，不再需要 `opencode reload` 或重启。实现分三层：
+  - `src/v2/hot-reload.ts`（新增）：`watchConfigFiles({ files, onChange })` 监听配置文件所在**目录**而非文件本身（编辑器用 rename 替换目标文件时文件级监听会失效，且文件可能尚不存在）。用 `byDirectory: Map<string, Map<string,string>>` 记录**原始路径**作为键（`path.join` 在 Windows 上会把 `/` 换成 `\`，导致键对不上），只在内容真正变化时才回调；200ms 去抖，`timer.unref()` 不阻止进程退出；监听目录不存在只写诊断不抛错；`close()` 幂等。
+  - `src/index.ts`：新增 `builtinAgentSettings` 记录 13 个代理「无用户配置时」的 model/variant/prompt 基线，抽出 `applyAgentOverrides(config)` 统一「先回滚基线、再叠加覆盖」（**没有基线回滚的话，用户删掉某条覆盖后旧模型会残留到下次进程重启**）。首次加载与热重载共用这一条路径，两者不会分叉。导出 `reloadConfig` 钩子供 v2 入口调用。
+  - `src/v2/index.ts`：setup 末尾起 watcher，回调里 `reloadConfig()` 重读配置并写回 `agentDefs`（**必须是可变引用**），再调 `ctx.agent.reload()` 重放已注册的 transform。配置解析失败时**保留上一份有效配置**（插件不会因配置写坏而不可用）；`fs.watch` 不可用只写诊断、不阻断插件；卸载时先 `watcher.close()` 再 `dispose()`，避免卸载过程中再触发一次 reload。
+- **`variant` 补齐跟随热重载**：原先 variant 只按 setup 期的 `agentDefs` 快照补齐；现在改为在 `catalog.transform` 回调内**重新收集**，改配置里的 `variant` 后补齐结果同步更新，不会因目录里缺 variant 抛 `VariantUnavailableError`。
+- **`ctx.model` 兜底**：真实宿主（OpenCode 2.3.2 实测）**没有** `ctx.catalog` 域，模型目录挂在 `ctx.model` 上。现在 `ctx.catalog ?? ctx.model` 两处都接。
+
+### 修复
+
+- **`src/v2/index.ts` 的 `AgentEditor.default()` 与 `agentDefs` 顺序**：重排后 `projectDirectory` / `activeOverrides` 在 agent 注册之前声明，避免热重载回调读到 `undefined`。
+
+### 变更
+
+- **`src/config/loader.ts`**：导出 `USER_CONFIG_PATH` 与 `PROJECT_CONFIG_RELATIVE`，供 v2 入口监听（此前是模块私有常量）。
+
+### 测试边界
+
+- 单测 `bun test ./src`：**683 pass / 0 fail**（36 个文件、1872 条断言），含新增 `src/v2/hot-reload.test.ts`（11 例：内容未变不回调、去抖合并、rename 替换后仍能捕获、监听目录不存在不抛错、多个文件分别触发、`close()` 幂等、`filename: null` 时保守复查、回调抛错被捕获等）。
+- `tsc --noEmit`、`npm run build` 通过；`dist/v2/index.js` 中 `@opencode-ai/plugin` **仅**出现在 `loadV1Tool()` 内的动态 `await import`（1 处），无静态 import。
+- 离线端到端脚本（fake ctx + 构建产物）验证：`plugin id = oh-my-opencode-cohub`、setup 完成、写配置后 `reloadConfig` 被调用、`ctx.agent.reload()` 触发 1 次。
+- **本轮未做真实宿主端到端验收**：未在运行中的 OpenCode 里用真实模型验证改配置后的实际生效链路。
+
+## [1.23.0] - 2026-12-02
+
+### 新增
+
+- **队长委派边界：只能派给静态注册队员**：新增 `src/orchestrator-task-scope.ts` 作为唯一判定入口，从 `src/index.ts` 的 `agents` 注册数组**同源派生**队员名单（只收 `mode === 'subagent'` 的静态项，队长自身与任意外部/虚构代理名排除），生成有序 `permission.task`——先 `'*': 'deny'` 封住任意代理名，再逐个已注册队员 `allow`。新增队员只需注册进 `agents` 即自动进入白名单，无需另改权限清单。
+- **V2 队长运行时守卫（`src/v2/captain-guard.ts`）**：挂官方 `ctx.permission.hook('evaluate')`，在宿主规则求值之后、放行之前改写 effect，压住用户 `opencode.json` 全局/agent 级 allow 对队长 `shell`/`edit`/`subagent`/`council_session` deny 的穿透。**fail-closed**：受控动作拿不到调用身份时一律 deny；宿主缺少 `permission.hook` 或 `session.get` 时**直接抛错**而不是静默降级（静默降级等于放行）。
+- **V2 调用身份补全（`src/v2/tool-caller.ts`）**：2.x 工具上下文缺 `agent` 时，用 `ctx.session.get()` 的会话绑定身份补出调用者，且不修改宿主传入对象；补不出就保持缺失，交由工具层拒绝。
+- **V1 队长命令/编辑硬 deny**：两位队长在注册装配与 `config` hook 两处强制 `bash: 'deny'`、`edit: 'deny'`（V1 的 `edit` 覆盖 `write`/`patch`），并同步把 legacy `tools` 的 `bash`/`edit`/`write`/`patch` 开关压回 `false`，防止旧宿主用 `tools: { bash: true }` 重新打开能力。合并用户权限时把顶层通配键固定到对象首位，具体拒绝键始终写在末尾，保证官方执行器「最后匹配优先」的结果仍为 deny。
+
+### 修复
+
+- **`council_session` 身份缺失由「放行」改为「拒绝」**：原先 `toolContext.agent` 为空时直接跳过专属校验，等于让任意代理绕过 co-council 专属契约。现在身份缺失（含空白串）一律拒绝，契约「仅 co-council 可调用」不变，只是缺失不再被当作无限制。
+- **V1 → V2 权限词汇错配导致 deny 事实上失效**：`src/v2/adapt.ts` 补 `V1_TO_V2_ACTION` 映射（`task` → `subagent`、`bash` → `shell`、`write`/`patch` → `edit`）。此前未映射的旧 action 名在 v2 永不匹配，队长的 `task` deny 会变成事实放行。同时支持 v1 的嵌套有序子映射（`{ task: { '*': 'deny', 'co-fixer': 'allow' } }`）按插入顺序展开为 `resource` 规则，顺序即语义，不重排。
+- **显式统一键被 legacy 键绕过**：一旦出现 `edit`（或 `bash`）标量键，legacy `write`/`patch`（或 v2 词汇 `shell`）条目被丢弃，避免 legacy `allow` 排在统一 `deny` 之后重新打开能力。
+- **宿主更宽的 allow 残留**：插件对 `subagent`/`shell`/`edit` 声明 `resource: '*'` 的 deny 时，清掉宿主同 action 的所有旧规则（不只同 key），防止规则链里残留更宽的 allow；队员通常没有这些 action 的插件规则，其既有权限不受影响。`cohub_graph_refresh` 保持「宿主既有规则优先」不变。
+
+### 变更
+
+- 队长提示词（`orchestrator.md` / `orchestrator-gpt.md`）补入委派边界说明：只能派给可用代理列表中的静态队员，不得创建智能体或派给列表外代理名。
+
+### 升级注意
+
+- **OpenCode 2.x 宿主最低版本升到 2.3**：V2 队长运行时守卫依赖 `ctx.permission.hook('evaluate')` 与 `ctx.session.get()`（`src/v2/index.ts:328-341` 的 fail-closed 判定，守卫实现见 `src/v2/captain-guard.ts`）。2.0–2.2.x 宿主缺这两个能力时，插件**在加载期直接抛错拒绝运行**，不会静默把用户 `opencode.json` 的全局 `allow` 当作放行。老 2.x 宿主请先升级 OpenCode（本机目标宿主：CLI 2.3.2 / Desktop 2.4.3），再更新本插件。
+- 1.x 宿主不受影响，行为与 1.22.x 一致。
+
+### 测试边界
+
+- 单测 `bun test ./src`：**672 pass / 0 fail**（35 个文件、1854 条断言），含新增 `captain-guard.test.ts`、`captain-guard-hook.test.ts`、`captain-scope-v2.test.ts`、`setup-guard.test.ts`、`tool-caller.test.ts`、`orchestrator-task-scope.test.ts`、`council-identity.test.ts`。
+- `tsc --noEmit`、`npm run build`、`npm pack --dry-run`、`git diff --check` 均通过。
+- **本轮未做真实宿主验收**：V1 宿主挂起问题未在本轮排障，未调用真实模型或凭据，因此不宣称 V1 或 LLM 端到端已通过；宿主侧生效性由后续独立验收任务确认。
+
+## [1.22.1] - 2026-11-30
+
+### 修复
+- **POSIX 上刷新真正终止进程树**：`src/graphify/core.ts` 从 DSH 侧源重新生成，带上进程组终止修复（非 Windows 用 `detached` + `process.kill(-pid)`，2 秒后升级 SIGKILL）。1.22.0 在 Linux/macOS 只终止直接子进程，graphify 派生的 AST 孙进程会残留并拖住管道。
+
+## [1.22.0] - 2026-11-30
+
+### 新增
+- **共享 Graphify 核心**：`build` 第一步 `scripts/sync-graphify-core.ts` 把 `packages/dsh-cohub/src/graphify.ts`（DSH 侧已单测覆盖的唯一真源）原样生成到 `src/graphify/core.ts`，加生成头并校验**自包含**（只允许 `node:` 内置 import），发布产物因此不含兄弟包路径、也不泄漏未发布的 sibling 类型。
+- **角色引导短文案**：写类与只读角色各注入一段集中引导，同一工程共享一份索引。
+- **查询不限并发，但仍有遍历预算与字符上限**：`query` 按符号/关系返回小结果（`budget` 控制节点/边遍历量，超出返回 TRUNCATED；输出另有字符上限），不读整图；只有建图/刷新受控（首建 single-flight 合并、refresh 同工程串行）。首次缺图自动本地 AST 建图（`--code-only`、单 worker、`--no-cluster`，不含语义 LLM），只写工程内 `graphify-out/`。
+
+### 变更
+- `src/graphify/core.ts` 是**生成物**（已被 `.gitignore` 排除），禁止手改；改核心一律改 DSH 侧源文件后重新构建。
+- 核心漂移与自包含由构建期闸门拦截：核心引入非 `node:` 依赖时 `build` 直接失败。
+
 ## [1.21.0] - 2026-11-06
 
 ### 新增

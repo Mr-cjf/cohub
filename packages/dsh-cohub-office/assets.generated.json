@@ -1,0 +1,891 @@
+[
+  {
+    "path": "rooms/office-day.png",
+    "mime": "image/png",
+    "bytes": 2006365,
+    "sha256": "3fa2d846482858c13999721d26ceaf303a29fb8b3cd07e27c3169e851ee29b51",
+    "source": "upstream"
+  },
+  {
+    "path": "rooms/office-night.png",
+    "mime": "image/png",
+    "bytes": 1956915,
+    "sha256": "76a1c77880c8a66fe99a127459831379127e4174a52140b23f3cb0c9b089a6d2",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/appliances/coffee-off.png",
+    "mime": "image/png",
+    "bytes": 162516,
+    "sha256": "2bcd16dd305963d8c711eec5f5550981e98bf44a13fa26dea739cc374a1255e1",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/appliances/coffee-on.png",
+    "mime": "image/png",
+    "bytes": 170559,
+    "sha256": "d51fa712ca77bd28b682d2d356eadf8a50679cde312bf3ce1d3699416fe1e140",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-left-walk1.webp",
+    "mime": "image/webp",
+    "bytes": 9486,
+    "sha256": "66061872d8292b18b2f34bb812ec57884beb7780e538e470907e85e4b62a703f",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-left-walk2.webp",
+    "mime": "image/webp",
+    "bytes": 8368,
+    "sha256": "891205554e4744a47e678ca1dea9d1e75a209aaf009087d4067272bf30001e4a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-left-walk3.webp",
+    "mime": "image/webp",
+    "bytes": 9322,
+    "sha256": "6f072282c7dd3b20272281b343cd72a502b6e319f1c3da98a30bbfa6a230b831",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-left-walk4.webp",
+    "mime": "image/webp",
+    "bytes": 8210,
+    "sha256": "c287d370d0d9dcff5d21e91561164c778acc5e22509812627eeb05ab54e3f716",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-left.png",
+    "mime": "image/png",
+    "bytes": 332457,
+    "sha256": "baea9616cc1522fd877b359d2195efea6043d4b95c24bb7441a9472698836984",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-right-walk1.webp",
+    "mime": "image/webp",
+    "bytes": 10122,
+    "sha256": "8729685d9b7f94d3657e4cc9f4deab9c1dbb94022aa83feddc32e3c0963d79e1",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-right-walk2.webp",
+    "mime": "image/webp",
+    "bytes": 8402,
+    "sha256": "7f73b9fc759ebbeaa917ded4d8afef9f12b9b4076fde21e588b6ee7a28b70b3a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-right-walk3.webp",
+    "mime": "image/webp",
+    "bytes": 9376,
+    "sha256": "f8147459016313079e4942db88d49a74924183d65f0fbda47f29962881c58fc6",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-right-walk4.webp",
+    "mime": "image/webp",
+    "bytes": 8270,
+    "sha256": "bda4b6d804475b2353b443446f8c0aba278c8aef5efe2ba768e29d910538e636",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-front-right.png",
+    "mime": "image/png",
+    "bytes": 345550,
+    "sha256": "9afe0a7cf17d075222eef903f31eb3d1a054bdaba3b2861053e1f3055e549617",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-left-walk1.webp",
+    "mime": "image/webp",
+    "bytes": 9368,
+    "sha256": "c292cddf295cac62f4663f8636326370066708eda472fb2da7495dca6ba54d84",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-left-walk2.webp",
+    "mime": "image/webp",
+    "bytes": 7728,
+    "sha256": "84ac245412b3847e5ff832cddfa99332e9b78f3d477fbd92b1a49f484df8617b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-left-walk3.webp",
+    "mime": "image/webp",
+    "bytes": 9288,
+    "sha256": "46deba8ccdfadb4b58db9d1064426f27deb9125c8152113c48844c61c369b1aa",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-left-walk4.webp",
+    "mime": "image/webp",
+    "bytes": 7842,
+    "sha256": "72841f2192ed75b0781df89ece45ccdf42b7f995e0ca5c4049154a2a002ab0d6",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-left.png",
+    "mime": "image/png",
+    "bytes": 334097,
+    "sha256": "25fd50abd33ab568032da629ca3d5a700f8ba7664b18e8dfdf928a18d872818b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/characters/Claude-1-rear-right.png",
+    "mime": "image/png",
+    "bytes": 333167,
+    "sha256": "a175f25dca4ad0cebd59379eebacfc6605031ac8d41d5aab56341cfeb5196561",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/culture/bell.png",
+    "mime": "image/png",
+    "bytes": 68209,
+    "sha256": "6c1e2b66c74c372c30df2a791ad9a3f8002975c3b4daff3313ac0f26f99151f3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/culture/days-last-incident.png",
+    "mime": "image/png",
+    "bytes": 948732,
+    "sha256": "92889f2c04364fecad1fbc936214f15d985340c1091fb5d72a654d2ff919f042",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/culture/deploying-screen.png",
+    "mime": "image/png",
+    "bytes": 637557,
+    "sha256": "9b06837a12ef41935c28f9d18a5807d62d819d63e169139d7cf8ad707eacaa02",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/culture/todo-board.png",
+    "mime": "image/png",
+    "bytes": 459093,
+    "sha256": "efb516f5ba8e12dea11a30a2c3007ce0dfc81aeeadaa7d2ddb171ab7e53ce307",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/debugger.png",
+    "mime": "image/png",
+    "bytes": 297630,
+    "sha256": "dda5f20c83536eb799c6b182cd9c2d3ce332371531f7732d02a230630ca774e3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/ac-wall-unit.png",
+    "mime": "image/png",
+    "bytes": 207697,
+    "sha256": "0c5c8df326d994594d7cb176954d9be80cfeff4021fb821b3086aac5c2e9f9a2",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 44612,
+    "sha256": "0bdd4c2f080017fb723a5582bfdee45ec4ea547c0896d19da2da41ec8739733d",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-easter.webp",
+    "mime": "image/webp",
+    "bytes": 45078,
+    "sha256": "0a52fa1dfc610a81cf43083a62362f866dfda3af5c228476fba390722e5dc583",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 48142,
+    "sha256": "7203ffae41ba9ae6356b7bbfb9ba61f0767c1e964899f8345771c9368cd1ea7b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-spring.webp",
+    "mime": "image/webp",
+    "bytes": 40852,
+    "sha256": "86cb280b487e4b8cae9735e4ef831e3c17cd0191b21ed9404c952b99945f5a05",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-summer.webp",
+    "mime": "image/webp",
+    "bytes": 46026,
+    "sha256": "cd3b6ba5a6b84dff92324a54fb8acfa237654e9096d4b2674718110e1d6a0d24",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 41382,
+    "sha256": "71377c9a56da5f3624b56bdd6c97ad442dcd73fea87474c3d48de3ae5793799f",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-winter.webp",
+    "mime": "image/webp",
+    "bytes": 44710,
+    "sha256": "6999cc948c6f48fffdc12f932562dc087217b900bb711d960cfb2c8b3270f242",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 26834,
+    "sha256": "5e869705e43f1f192f45c5ff9755c245cdea59fda12aa4612a26f42a498b3bbd",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/money-tree.png",
+    "mime": "image/png",
+    "bytes": 202202,
+    "sha256": "e9fa1f8daae1f18a6d849a6629b7f8bb9514c35e8f9c950303fa7f589d23cad5",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 75558,
+    "sha256": "628c681f2f250ecf6c977e94d11f81a6be4d04dcdf688a5ea3580e03e76034f8",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-easter.webp",
+    "mime": "image/webp",
+    "bytes": 71306,
+    "sha256": "6729d7d417035f6017ce11c988db60de6cd7b95e6d983afbe0bdf0c0f8de7969",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 72870,
+    "sha256": "2c14636e41ab2fb3f14dc96efe214d729f1649d797034267ecce89b288159c8a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-spring.webp",
+    "mime": "image/webp",
+    "bytes": 65784,
+    "sha256": "866bdab7aa99ac20740690f5d1972afbf526c8c43b3af09a71b53daea1b7faf7",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-summer.webp",
+    "mime": "image/webp",
+    "bytes": 70800,
+    "sha256": "4a151f1c0c30cb5b1ea448116139dd06f87eb5487892c9953df25433c63f5cef",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 68236,
+    "sha256": "8b4bb7d4e84669091a216a03ba8d8f53d0969aaf1011ce943c01db71ab0eb172",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-winter.webp",
+    "mime": "image/webp",
+    "bytes": 74242,
+    "sha256": "5c9248137b4bf4b3cc48c7d10ae5fbbd6afe467a25852459478a379e24af02ba",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 39216,
+    "sha256": "145036f35c50cdaf9809480b643017d5d0b43cd499f7dfc90fc335acfcb31ab9",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/monstera-plant.png",
+    "mime": "image/png",
+    "bytes": 287348,
+    "sha256": "d68f3aab1798a2367593a4af02de44e1fcbf458cd027c73496abbf5084c53649",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/printer-broken.png",
+    "mime": "image/png",
+    "bytes": 240948,
+    "sha256": "5bcdd4e5b756a6828b8b6e1065941a1e934e69cd477e8dd5473635ecfa2b3e52",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/printer-working.png",
+    "mime": "image/png",
+    "bytes": 232766,
+    "sha256": "ced3130fc22bbcbb87370c6266863d902bbece19f16baafdbe079343fc79acdd",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/printer.png",
+    "mime": "image/png",
+    "bytes": 184259,
+    "sha256": "25fa141aea8fbe55f83c6dab836644ea953c540e66006749ab26be2abc777209",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 40128,
+    "sha256": "4448f25d58909637e1a51a54963c9638665fed4c8bef5d298e1a6e41b8d4432c",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-easter.webp",
+    "mime": "image/webp",
+    "bytes": 42020,
+    "sha256": "e7020eb473a3ebe0a81dc3e8de75595abd58416cb44200e671fb70ee9be10920",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 42798,
+    "sha256": "ea4184720c9a48eeda1ea23ed1e2dff7fc3bb2c5404d6dc8f19a6751b2557ec1",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-spring.webp",
+    "mime": "image/webp",
+    "bytes": 37928,
+    "sha256": "e0d685f043e288daeb4e69e03e07d8889be4027b864039320383be0d428c50de",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-summer.webp",
+    "mime": "image/webp",
+    "bytes": 47002,
+    "sha256": "af6d205af19ee0d76c14abb03b8736a3fc9631d99d524b5522567038dee91856",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 40500,
+    "sha256": "706687e246d672f83554a8a1f2f010ceaa378edbf6389da664e3e8cdbbf7edba",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-winter.webp",
+    "mime": "image/webp",
+    "bytes": 38304,
+    "sha256": "2f92b8e00b58143400e9226f3eb7ac1a8ff39b61426cb1618d75d847925d63b9",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 27406,
+    "sha256": "7ac4450f609651a9f59af37963af7e5b18fe5e8ed3b5f19e143c05b317441ae7",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/snake-plant.png",
+    "mime": "image/png",
+    "bytes": 182647,
+    "sha256": "fea8884f07f55ec6324f4399dbc92a3485f6f6d263b31d342789302fc5d1cc12",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/decoration/white-board.png",
+    "mime": "image/png",
+    "bytes": 594670,
+    "sha256": "10ce330b6658c66b45caa1715ba7967c09039fd2032fde4b96612b5197aee802",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/devops.png",
+    "mime": "image/png",
+    "bytes": 316676,
+    "sha256": "1bcafffd7d345c399cccb81ab587d7e2e5df3405f713561f828f4a9934fd974a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/build-failed.png",
+    "mime": "image/png",
+    "bytes": 60216,
+    "sha256": "5465da6486da28d9c7b50f979ed1b4f747714e63031cc425ea2ef105748e7a55",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/cake.png",
+    "mime": "image/png",
+    "bytes": 35526,
+    "sha256": "274a028862d970e4bee07953daad1836969f005266a377636a377cd70772563c",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/fire.png",
+    "mime": "image/png",
+    "bytes": 28962,
+    "sha256": "9dc19ed70c6193663b3ef7c418c8e378672767adbc7006fe2e997e21963a5968",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/github-pr-merge.png",
+    "mime": "image/png",
+    "bytes": 76419,
+    "sha256": "981be925af3df3394461ff25a7cc5c6bb2ac4e6b76852469d83df1feee48b12a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/glass-water.png",
+    "mime": "image/png",
+    "bytes": 31026,
+    "sha256": "d25addb0332503154260e490fe8f1aa3df30562b65c131932c4080f061a7f487",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-frankenstein.png",
+    "mime": "image/png",
+    "bytes": 40927,
+    "sha256": "637ffc24e5c1702a0c457a4ff08061defe55a1d9a26c784dc49daadeb8ece899",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-ghost.png",
+    "mime": "image/png",
+    "bytes": 49927,
+    "sha256": "8eece40fd59290e7efdb7dbfbe2c25718b3e2d0de0f67a150aedd95df1d1f530",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-hockey.png",
+    "mime": "image/png",
+    "bytes": 53270,
+    "sha256": "f00247626267fc481f55c3b89b07c12df20385fba436706f87b5ba19757699e7",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-pale.png",
+    "mime": "image/png",
+    "bytes": 46928,
+    "sha256": "172d6d0d636ca70bce5445f8ddccc25fddbfb7b06774a0586f69c5dfb3100581",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-pumpkin.png",
+    "mime": "image/png",
+    "bytes": 47111,
+    "sha256": "b2e75e1ab1df7f96f1d385c63653d7181ddaed051417c9530ba6907d515ea3c8",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/mask-skull.png",
+    "mime": "image/png",
+    "bytes": 46607,
+    "sha256": "958e9c01120025ac01048b980707cc09a1037d9d682a40455f47a2d1d0241502",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/monster-energy.png",
+    "mime": "image/png",
+    "bytes": 3868,
+    "sha256": "50ee90371636b48431c9207174ec5280de53a417ec9082558db8e9b757cac3a3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/need-coffee.png",
+    "mime": "image/png",
+    "bytes": 27452,
+    "sha256": "741dc23fd08cad6c558f515848a6e7f1657daf0b3a4f889c6aa837323a8a5e4a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/party.png",
+    "mime": "image/png",
+    "bytes": 42709,
+    "sha256": "51245294f5513341801f9ebc8f8b4f6f5542c32ec9a2ecb75ff8899c540eb779",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/pizza.png",
+    "mime": "image/png",
+    "bytes": 33814,
+    "sha256": "a8c62a6f385f8c0019ed27ef1a433b40bf41f42c10057e31ac84dc21ed2c3b05",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/post-it.png",
+    "mime": "image/png",
+    "bytes": 30116,
+    "sha256": "9ae24cf58ff008e31589b0e54ef3c751cdf27d196a427df03f91041dce126c9a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/redbull-energy.png",
+    "mime": "image/png",
+    "bytes": 4258,
+    "sha256": "9e926a66a80fbc77c3d7e1f8f886c6630f17586b697c001cf27f9de48faaf49a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/rocket.png",
+    "mime": "image/png",
+    "bytes": 36278,
+    "sha256": "d85c2080451bc010272f971e103c204d7b9697f0204691828d2d430d327e2e8b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/santa-hat.png",
+    "mime": "image/png",
+    "bytes": 23580,
+    "sha256": "11bc7b183cb5bf416f208595ec7d38e1588c0d12975618257d14c513eba9bd6e",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/sleeping.png",
+    "mime": "image/png",
+    "bytes": 22682,
+    "sha256": "c8658876c5d9580ecf770b5e86dca2c56d7fcac68366d7c7c8c6fb912d389b8a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/star.png",
+    "mime": "image/png",
+    "bytes": 28826,
+    "sha256": "9401813c729adc3232650bb7e3bc9e8e753d99804949e0331ff4152cd91613e3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/thumb-up.png",
+    "mime": "image/png",
+    "bytes": 27916,
+    "sha256": "6a2ff44bed79652fc9cb4a6f3f4738dea1684cd37110cda7ca98c1bbfafbff21",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/typing.png",
+    "mime": "image/png",
+    "bytes": 19190,
+    "sha256": "4dd2a379add5ccc88b7920492534b00ac45d827dd02cac34c2584c42ea6bcf50",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/watering-can.png",
+    "mime": "image/png",
+    "bytes": 26278,
+    "sha256": "117a5116cf691fd39b16e8015802c1d7cf7b29824469251dae48d028776adc88",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/effects/witch-hat.png",
+    "mime": "image/png",
+    "bytes": 22098,
+    "sha256": "0ebfe0e2932ea7f787b3bd80a7a9f5b876146bf15f2cfb822f6c653b8214f3a3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/frontend.png",
+    "mime": "image/png",
+    "bytes": 328482,
+    "sha256": "d68560bf5597842efeabbc9193ecef431b038347c8ece884330a0e560bcc8e35",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/fullstack.png",
+    "mime": "image/png",
+    "bytes": 377386,
+    "sha256": "8afa320185adc4139d76ef58370d167393577a7cd2241a619e5f77640eb17260",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/filling-closed.png",
+    "mime": "image/png",
+    "bytes": 126897,
+    "sha256": "27baee56f2ae130e607bfcb8ebddf8b5d6a9bbe1b3225d74d4895dff28e0139e",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/filling-open.png",
+    "mime": "image/png",
+    "bytes": 157319,
+    "sha256": "d442e46a86511143d325908c1a9589f1318f15ef1e655a30fd9e754c2e0a6e01",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 84842,
+    "sha256": "f8e88254b580d7857277633e5f29daa43dc673da05961254e7caabeec584c46c",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-easter.webp",
+    "mime": "image/webp",
+    "bytes": 87868,
+    "sha256": "c0bf84d93bce5bac5b1883bbbeffaf5555e81cb9f4e12ed433c7ca8098593dbc",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 90090,
+    "sha256": "a32b3bcbfb5cb2112faff04db263ba6ced120d80db020013ee4e8d8a624fb070",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-spring.webp",
+    "mime": "image/webp",
+    "bytes": 96310,
+    "sha256": "ba8f2ae454837492616da949d3cf0b4d656f611f8e90a34aa519587ce4045491",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-summer.webp",
+    "mime": "image/webp",
+    "bytes": 92070,
+    "sha256": "1f76cc6ba7888ab850f9ec2ab2d2ea213d8b4749cf6c0de2a643480674c66d57",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 92230,
+    "sha256": "7e303cd29b6c81d643710bc66f942d4b92e65f8138a78adb34074fab20791616",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-winter.webp",
+    "mime": "image/webp",
+    "bytes": 88110,
+    "sha256": "01203bfad36d1e32813501f0d5797bfb08f2daf76faa2ef3c885960951b39332",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 79474,
+    "sha256": "70938770c4a625123163bdd961ee58041eef62fd6adcd5911930cfb848c00164",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-front.png",
+    "mime": "image/png",
+    "bytes": 422501,
+    "sha256": "4b7a5f991141654e23efc555bcee9cef54c69fe28c1cbeda752feb2b8973f2c7",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 73984,
+    "sha256": "8542f7a5f2243cb0095fd2d4f15379970ee9b6bee0826149656c12a536e7af88",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-easter.webp",
+    "mime": "image/webp",
+    "bytes": 75338,
+    "sha256": "42d89d42f649a68909854e05e92f6e46b3fac5845343d84917698ce49e8e6691",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 77420,
+    "sha256": "9d404c089584551bc754f173d8a9485411523964f2180d9b86d5c9de644b0423",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-spring.webp",
+    "mime": "image/webp",
+    "bytes": 76118,
+    "sha256": "3d0bf3e9b65db67e5e3664dee87ac087b94ad0d3584e607ffbea8a583e68115d",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-summer.webp",
+    "mime": "image/webp",
+    "bytes": 79772,
+    "sha256": "cbc33df9602cc68497217b3f5b7fd1fce599fe6eae6cbdec1efa04e1776cc76a",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 77676,
+    "sha256": "e846ced1689c4f9b9c0c46105e1bc6c22f8554ca11af99c746cde504f072b99e",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-winter.webp",
+    "mime": "image/webp",
+    "bytes": 73078,
+    "sha256": "41f4be797adee743e21b090610f7dde114870be2f68f5728bca4b95cf247924d",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 69142,
+    "sha256": "d67a4e886d65552ffc9282cd287f1d0f0dd468e34fb5a6c24672d90e217e5396",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-left-rear.png",
+    "mime": "image/png",
+    "bytes": 379173,
+    "sha256": "dd5d7914157d02c25ec8cd6e3a2016dc865de3c0d8f6d0716e017bebce7783ed",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 86440,
+    "sha256": "599b1a9a3e41771c59f4374a7c1f6a7d41ee3d0a6d200290dfcc415f62243ac5",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-easter.webp",
+    "mime": "image/webp",
+    "bytes": 81108,
+    "sha256": "ebdb4dd19a101655cef6c7fb0f1e0622b9bf2d0cc8bdfac977f8aedaab13aef4",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 86960,
+    "sha256": "5ed63f0e93219579caa8366c3b9b823bb6a3bc3ab01b4638aad4848f54332fe3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-spring.webp",
+    "mime": "image/webp",
+    "bytes": 90558,
+    "sha256": "ea26165eb062af42c564580226ec772dac321c808d7e36f44d4c06ea16944e43",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-summer.webp",
+    "mime": "image/webp",
+    "bytes": 86920,
+    "sha256": "e7588d744351baf96e6408cb2c263f41e55ed0f88f67ca244783913cead17720",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 91330,
+    "sha256": "81fa09173e46339a902c3266011ec7c4dcece330570dc1772c28b0069a8353ce",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-winter.webp",
+    "mime": "image/webp",
+    "bytes": 83364,
+    "sha256": "4a1401e1581a1c702922c3ff56b30b9a63a0b69aa03d532719b2b75028ca4909",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 79260,
+    "sha256": "1d8bc9f7cd6a297cd317f2c47856fa89a9fccb733f0fb964d2bf883293a5740b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-front.png",
+    "mime": "image/png",
+    "bytes": 426436,
+    "sha256": "89a7c1d80decf3b1520616fe6375e03b4618a6cdc90c007f04496ea9add11e14",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-autumn.webp",
+    "mime": "image/webp",
+    "bytes": 72824,
+    "sha256": "c3a5203ac964be400edbede4f84c1fba226e958b61603b260a33afce3aa8477e",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-easter.webp",
+    "mime": "image/webp",
+    "bytes": 72562,
+    "sha256": "517a4cf3013fbd645414beb82207c5d247e3869636274b8b486994cbb17b2446",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-halloween.webp",
+    "mime": "image/webp",
+    "bytes": 74938,
+    "sha256": "9186499869e32003b95620632b7f83f85265bb0c9a8c9f5062d740a18a827c48",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-spring.webp",
+    "mime": "image/webp",
+    "bytes": 79066,
+    "sha256": "463503938a58dd49c40f7315ffc6fde9a32e9f2154b2b7f49252c9beb7d21cf8",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-summer.webp",
+    "mime": "image/webp",
+    "bytes": 76186,
+    "sha256": "09a7492452ebcaae4077b92cf099dbc57593e70f5f59cbf5987e64fd64c49f39",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-valentine.webp",
+    "mime": "image/webp",
+    "bytes": 75694,
+    "sha256": "7e100e32672a59d609f2b3b526e4b6142e984777d442f3454a6b97cfa350559d",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-winter.webp",
+    "mime": "image/webp",
+    "bytes": 70836,
+    "sha256": "13df9c369bd8e7e6e31f27f4095f469cc80f16f3e6f9052e3e6bbfc809ba4e47",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear-xmas.webp",
+    "mime": "image/webp",
+    "bytes": 64650,
+    "sha256": "3234ba5b2f66f84222ffe881dc14041a03a35e181fa87874654b3d0c7608f39b",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/furniture/standing-desk-right-rear.png",
+    "mime": "image/png",
+    "bytes": 370984,
+    "sha256": "0769750b61249fbaf39430778e715a8f048acd40f4f5290a437716e7f155d82c",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/manager.png",
+    "mime": "image/png",
+    "bytes": 377426,
+    "sha256": "9ee5519af08927dd643ea39059d36efdcf284f3f9f9ba3b5b2e6db5489a88de4",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/reviewer.png",
+    "mime": "image/png",
+    "bytes": 297056,
+    "sha256": "11115a18c68b7cc0862c969f950053d4836832b8827f06a23e2e7ec3112bccc5",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/security.png",
+    "mime": "image/png",
+    "bytes": 359107,
+    "sha256": "1ce7142ca3ef96c702aa8052944e9b9c588f0a7bcbfba61b154c8f3e8304dde3",
+    "source": "upstream"
+  },
+  {
+    "path": "sprites/tester.png",
+    "mime": "image/png",
+    "bytes": 293503,
+    "sha256": "5a965b563d2bd8cf7b89338e46ad9968d15fd0b4dda4843b3e6ca7bcee484d83",
+    "source": "upstream"
+  }
+]

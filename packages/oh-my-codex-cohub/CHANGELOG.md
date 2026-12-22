@@ -1,5 +1,44 @@
 # 变更记录
 
+## [1.8.4] - 2026-11-30
+
+### 修复
+
+- **测试断言在 Windows runner 上比较未规范化的路径**：`test/graphify-mcp.test.mjs` 的「模型硬塞 workspace / project_path」用例改为比较 `realpath` 后的路径，并允许 `project=` 输出长名或短名。windows-latest 的 `tempdir()` 是 8.3 短名（`C:\Users\RUNNER~1\…`），而 runner cwd 与结果里的 project 都已被 realpath 变成长名（`C:\Users\runneradmin\…`），直接比字符串会误报「cwd 没停在可信根」。**产品行为无需改动**（可信根解析正确），只是断言口径与事实对齐。
+
+## [1.8.3] - 2026-11-30
+
+### 修复
+
+- **Windows 检出下的 drift 误报**：`scripts/build-graphify-core.mjs` 的 `sourceHash()` 先做行尾规范化（`\r\n` → `\n`）再哈希。本仓 `core.autocrlf=true`，windows-latest 检出为 CRLF、Linux 为 LF，同一份源算出两个哈希，`npm run build:codex`（validate）在 Windows runner 上误报「源变了没重新生成」（实测 CRLF 原文 `165898c…` vs 规范化 `9fa945…`）。规范化后两端一致，已入库的 `graphify-core.mjs` banner 无需重写。
+
+## [1.8.2] - 2026-11-30
+
+### 修复
+
+- **POSIX 主机上的绝对路径判定**：`planRegistration` 改用与平台无关的 `isAbsolutePathOf`（本机 `isAbsolute` 或 `win32.isAbsolute` 任一成立即算绝对路径）。1.8.1 只修了 basename，Linux 上 `C:\...\graphify_server.mjs` 仍被当成「插件声明的相对 args」而走 `add`（Linux CI 实证：`'add' !== 'skip'`），导致已指向当前版本的条目被反复重加。
+
+## [1.8.1] - 2026-11-30
+
+### 修复
+
+- **安装器在 POSIX 主机上误判自己的条目**：`scripts/install-graphify-mcp.mjs` 原先直接用平台相关的 `node:path.basename` 比较，Linux 上 `C:\...\graphify_server.mjs` 取不到文件名，导致本插件自己的条目被判为「用户自定义」并 refuse（Linux CI 实证：`'refuse' !== 'skip'`）。改为与平台无关的 `baseNameOf`：先把反斜杠统一成 `/` 再取 basename；Windows 行为不变。
+- **`mcp/graphify-core.mjs` 随 DSH 源重新生成**：带上 POSIX 进程组终止修复，`source-sha256` 同步更新（drift 门禁通过）。
+
+## [1.8.0] - 2026-11-30
+
+### 新增
+
+- **`cohub-graphify` MCP 服务**：`.mcp.json` 注册第二个零依赖服务（`node ./mcp/graphify_server.mjs`），只暴露两个只读工具 `cohub_graph_query`（查符号/关系）与 `cohub_graph_status`（看索引状态与新鲜度），不提供写/刷新工具。
+- **共享 Graphify 核心**：`mcp/graphify-core.mjs` 由 `npm run build:graphify` 用 bun 从唯一真源 `packages/dsh-cohub/src/graphify.ts` 打包成自包含 ESM，只依赖 `node:` 内置模块；安装者只需 Node ≥ 20，不需要 bun、不需要 `npm install`。生成文件**必须入库**（Codex marketplace 直接读仓库），文件头写入源文件 sha256。
+- **首次缺图自动建图**：目标工程没有图时自动跑一次本地 AST 派生索引（`extract . --code-only --no-cluster --max-workers 1`，不含语义 LLM），只写工程内 `graphify-out/`；同一工程并发首查只建一次。
+- **查询不限并发，但仍有遍历预算与字符上限**：按符号/关系返回小结果（`budget` 控制节点/边遍历量，超出返回 TRUNCATED；输出另有字符上限），不读整图；同一工程并发首查由 single-flight 合并为一次建图（刷新走 CLI，不在 MCP 内）。图不保证最新或完整，初建失败/过期/无结果时回退 grep。
+
+### 变更
+
+- **维护走 CLI，不走 MCP**：刷新用 `npm run graphify:refresh`（或 `scripts/graphify-refresh.mjs --status/--refresh`）；MCP 侧只有 `graphify_query` / `graphify_status`，不提供 refresh 工具。角色引导与写类角色手刷权限属宿主差异，本宿主由 CLI 承担。
+- **drift 门禁**：`npm run build`（`scripts/validate.mjs`）校验 `mcp/graphify-core.mjs` 的 source-sha256 与源文件一致，并断言其自包含（无相对路径、无兄弟包、无 `@deepseek-ai/*` 引用）；源变了没重新生成即构建失败。
+
 ## 1.7.0（2026-11-06）
 
 ### 新增

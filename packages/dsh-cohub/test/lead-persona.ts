@@ -142,9 +142,9 @@ check("大小写敏感（Co-Writer ≠ co-writer）→ member", resolveRoleKind(
 check("自定义 kind=lead 优先于内置表（覆盖内置 co-writer → lead）",
   resolveRoleKind("co-writer", [{ name: "co-writer", kind: "lead" }]) === "lead");
 check("自定义缺 kind 时回退内置表（覆盖 co-team-lead 仍是 lead）",
-  resolveRoleKind("co-team-lead", [{ name: "co-team-lead", prompt: "x" }]) === "lead");
+  resolveRoleKind("co-team-lead", [{ name: "co-team-lead" }]) === "lead");
 check("自定义缺 kind 且非内置 → member（老配置语义）",
-  resolveRoleKind("my-legacy", [{ name: "my-legacy", prompt: "x" }]) === "member");
+  resolveRoleKind("my-legacy", [{ name: "my-legacy" }]) === "member");
 check("脏 kind 不拦截解析（回退内置表 / member）",
   resolveRoleKind("my-dirty", [{ name: "my-dirty", kind: "boss" as any }]) === "member"
   && resolveRoleKind("co-orchestrator", [{ name: "co-orchestrator", kind: "boss" as any }]) === "lead");

@@ -15,7 +15,7 @@
  *
  * 代价是保留了 v1 的部分词汇（`path/body/query` 调用风格），收益是业务逻辑零分叉。
  */
-import { CoHubPlugin, __setNativeToolWrapping } from '../index';
+import { CoHubPlugin } from '../index';
 import { createV1Input } from './compat';
 import { toV1Event, mapEventType } from './events';
 import {
@@ -26,7 +26,17 @@ import {
   setZod,
   type V1AgentLike,
 } from './adapt';
-import { backfillVariants, type CatalogModelInfo } from './variant-backfill';
+import { backfillVariants, type DeclaredVariant, type VariantBackfillCatalog } from './variant-backfill';
+import { watchConfigFiles } from './hot-reload';
+import { setEffectiveRefreshPermission } from '../graphify/roles';
+import { applyCaptainGuardHook, isCaptainTool } from './captain-guard';
+import { withResolvedCallerAgent } from './tool-caller';
+import { CAPTAIN_ACP_SESSION_TOOLS, listTeamMembers, isCaptain } from '../orchestrator-task-scope';
+import {
+  USER_CONFIG_PATH,
+  PROJECT_CONFIG_RELATIVE,
+  type AgentOverride,
+} from '../config/loader';
 import type { PortableToolDefinition } from '../tools/portable';
 import { z } from 'zod';
 import * as fs from 'node:fs';
@@ -39,32 +49,24 @@ export interface V2PluginDefinition {
   setup: (ctx: V2Context) => Promise<() => void> | (() => void);
 }
 
-/**
- * 只读的模型目录视图（仅取我们需要的部分）。
- *
- * 分工：`get` 用于确认模型已存在，`update` 只作用于已存在模型——
- * 宿主 `update` 是 upsert，对未知模型调用会创建空模型污染目录。
- */
-interface CatalogView {
-  model?: {
-    update?(
-      providerID: string,
-      modelID: string,
-      fn: (draft: CatalogModelInfo) => void,
-    ): void;
-    get?(providerID: string, modelID: string): CatalogModelInfo | undefined;
-  };
+interface ModelDomain {
+  transform?: (fn: (editor: VariantBackfillCatalog) => void) => unknown;
+  reload?: () => unknown;
 }
 
 /** 只声明我们真正用到的 v2 上下文能力，避免把宿主类型变成硬依赖 */
 interface V2Context {
   location?: { directory?: string };
   options?: Record<string, unknown>;
-  catalog?: {
-    transform(fn: (catalog: CatalogView) => unknown): Promise<unknown> | unknown;
+  catalog?: ModelDomain;
+  model?: ModelDomain & {
+    list?: () => unknown;
+    default?: (input?: unknown) => Promise<unknown> | unknown;
   };
   agent?: {
     transform: (fn: (editor: V2AgentEditor) => void) => Promise<unknown>;
+    /** 重放已注册的 transform（不会重跑 setup），配置热重载依赖它 */
+    reload?: () => Promise<unknown> | unknown;
   };
   tool?: {
     transform: (fn: (editor: V2ToolEditor) => void) => Promise<unknown>;
@@ -72,15 +74,28 @@ interface V2Context {
   };
   session?: {
     hook: (name: string, fn: (input: unknown) => unknown) => Promise<unknown>;
+    /** 读取会话元数据（含绑定的 agent id），用于运行时队长守卫 */
+    get?: (input: { sessionID: string }) => Promise<Record<string, unknown> | undefined>;
   };
   shell?: {
     hook: (name: 'create.before', fn: (input: unknown) => unknown) => Promise<unknown>;
   };
   event?: {
-    subscribe: (options?: { types?: readonly string[] }) => AsyncIterable<{ type?: string; data?: Record<string, unknown> }>;
+    subscribe: (options?: { types?: readonly string[] }) => AsyncIterable<{
+      type?: string;
+      location?: { directory?: string };
+      data?: Record<string, unknown>;
+    }>;
   };
   permission?: {
     hook: (name: 'evaluate', fn: (input: unknown) => unknown) => Promise<unknown>;
+    /** 按会话的实际规则求值（deny 拒绝、ask 等待用户、allow 放行） */
+    assert?: (input: {
+      sessionID: string;
+      agent?: string;
+      action: string;
+      resources: string[];
+    }) => Promise<unknown>;
   };
 }
 
@@ -116,6 +131,14 @@ interface V1Hooks {
     output: { system: string[] },
   ) => Promise<void>;
   dispose?: () => Promise<void>;
+  /**
+   * 配置热重载钩子（**v2 入口专用**，v1 宿主不消费）。
+   *
+   * 重新读取配置文件、按与首次加载相同的规则重算覆盖项并写回 agents，
+   * 返回本次生效的覆盖映射（诊断用）。调用后需要 `ctx.agent.reload()`
+   * 让 transform 重放，改动才会落到宿主状态。
+   */
+  reloadConfig?: (projectDir?: string) => Record<string, AgentOverride>;
 }
 
 interface V1ToolInput {
@@ -221,9 +244,6 @@ export function createV2Plugin(): V2PluginDefinition {
     setup: async (ctx: V2Context) => {
       const v1Input = createV1Input(ctx);
 
-      // v2 宿主没有 `@opencode-ai/plugin`，工厂内禁止走 v1 的工具包装器
-      __setNativeToolWrapping(false);
-
       // v1 工厂的第二个参数是插件 options（来自 opencode.json 的 plugins 条目）
       const options = ctx.options ?? {};
 
@@ -231,7 +251,8 @@ export function createV2Plugin(): V2PluginDefinition {
       const hooks = (await (CoHubPlugin as unknown as (
         input: unknown,
         options: unknown,
-      ) => Promise<V1Hooks>)(v1Input, options)) ?? {};
+        nativeToolWrapping: false,
+      ) => Promise<V1Hooks>)(v1Input, options, false)) ?? {};
 
       // ---------- 诊断 ----------
       // COHUB_V2_DIAG=1 时把注册结果写到文件，便于在真实宿主里核对（默认关闭）
@@ -250,16 +271,23 @@ export function createV2Plugin(): V2PluginDefinition {
       // ---------- 1. 代理注册 ----------
       // v2 的 AgentEditor 没有 add()，但 update() 对未知 id 会创建条目
       // （已用 OpenCode 2.2.5 真实二进制验证）。因此 13 个代理逐个 update 即可。
+      //
+      // ⚠️ 热重载关键：`agentDefs` 是 **可变引用**（const 数组、内容可改）。
+      // host 的 `agent.reload()` 只重放 transform、**不重跑 setup**，所以配置变更
+      // 必须写进这些对象，重放时才能读到新值（实测见 hot-reload 的探针结论）。
       const agentDefs = Object.values(hooks.agent ?? {});
       diag(`agentDefs=${agentDefs.length} names=${agentDefs.map((d) => d.name).join(',')}`);
 
+      // 从宿主读一次真实上下文，用于把变更事实交给上游
+      const projectDirectory = ctx.location?.directory;
+
+      // 快照「配置只写了哪些字段」，用于判断某代理是否被用户覆盖（诊断/统计用）
+      let activeOverrides: Record<string, AgentOverride> = {};
+
       // ---------- 补齐 agent 声明的 variant ----------
-      // v2 宿主遇到 model.variants 里不存在的 variant 会抛 VariantUnavailableError
-      // （v1 只是静默降级），导致子代理加载失败。
-      // 这里把 agent 配置声明的 variant 直接补进 catalog，让宿主能找到它。
-      // 幂等：每次目录物化都会重放，已存在则跳过。
-      if (ctx.catalog && typeof ctx.catalog.transform === 'function') {
-        const declared: Array<{ providerID: string; modelID: string; variant: string }> = [];
+      const domain = ctx.model?.transform ? ctx.model : ctx.catalog;
+      const collectDeclaredVariants = (): DeclaredVariant[] => {
+        const declared: DeclaredVariant[] = [];
         for (const def of agentDefs) {
           const cfg = resolveConfig(def);
           const ref = toV2Model(cfg.model);
@@ -268,24 +296,43 @@ export function createV2Plugin(): V2PluginDefinition {
           if (typeof variant !== 'string' || variant.length === 0) continue;
           declared.push({ providerID: ref.providerID, modelID: ref.id, variant });
         }
+        return declared;
+      };
 
-        if (declared.length > 0) {
-          try {
-            await ctx.catalog.transform((catalog: CatalogView) => {
-              backfillVariants(catalog, declared, diag);
-            });
-          } catch {
-            // catalog 不可用：不阻断代理注册。此时 variant 保持原样下发，
-            // 若宿主报 VariantUnavailableError，需在 opencode.json 手动声明。
-          }
+      // 2.3+ 的配置插件在 setup 批次末尾生成默认档位。先写入 max 会让它
+      // 跳过六个默认档位，或被显式 reasoning 配置重置。首轮目录就绪后再追加。
+      let disposed = false;
+      let registered = false;
+      let modelsReady = !(ctx.model?.transform && ctx.event && hooks.event);
+      const registerVariants = async () => {
+        if (!modelsReady || disposed || registered || !domain?.transform || !collectDeclaredVariants().length) return;
+        registered = true; // 注册本身也会触发 model.updated，必须先标记。
+        try {
+          await domain.transform((editor) => backfillVariants(editor, collectDeclaredVariants(), diag));
+        } catch (error) {
+          registered = false;
+          diag(`variant 注册失败: ${String(error)}`);
         }
-      }
+      };
+      if (modelsReady) await registerVariants();
 
       if (agentDefs.length > 0 && ctx.agent) {
         await ctx.agent.transform((editor) => {
           for (const def of agentDefs) {
             editor.update(def.name, (target) => {
-              applyAgentDefinition(target as Record<string, unknown>, def);
+              const t = target as Record<string, unknown>;
+              applyAgentDefinition(t, def);
+              // 最终权限：以宿主上合并后的规则数组为准（applyAgentDefinition 已并入插件默认，
+              // 但 cohub_graph_refresh 上用户显式规则优先），登记给工具层做 refresh 判定。
+              const rules = Array.isArray(t.permissions)
+                ? (t.permissions as Array<{ action?: unknown; effect?: unknown }>)
+                : [];
+              const rule = rules.find((r) => r && r.action === 'cohub_graph_refresh');
+              const effect = rule?.effect;
+              setEffectiveRefreshPermission(
+                def.name,
+                effect === 'allow' || effect === 'deny' || effect === 'ask' ? effect : undefined,
+              );
             });
           }
           // co-orchestrator 是 cohub 的默认主代理；v1 通过 config hook 写 default_agent，
@@ -293,6 +340,103 @@ export function createV2Plugin(): V2PluginDefinition {
           if (agentDefs.some((d) => d.name === 'co-orchestrator')) {
             editor.default('co-orchestrator');
           }
+        });
+      }
+
+      // ---------- 1.2 配置热重载 ----------
+      // 宿主只把 `opencode.json(c)` 当配置输入（`config/discovery.ts` 的 names），
+      // cohub 自有的 `oh-my-opencode-cohub.json` 不在任何监听目标内；插件本身又只在
+      // setup 期读一次配置。于是"改完模型要 `opencode reload` 甚至重启"。
+      //
+      // 修改档位时先重放模型，再让代理引用新目录。首次新增档位也要注册。
+      // 官方明确支持在 setup 之外调用（reload 只重放 transform、不重跑 setup），
+      // 所以配置必须落在**可变引用**里，不能是闭包快照。
+      let watcher: { close(): void; watchedDirectories(): string[] } | undefined;
+      let reloadQueue = Promise.resolve();
+      if (typeof hooks.reloadConfig === 'function') {
+        const configFiles = [
+          USER_CONFIG_PATH,
+          ...(typeof projectDirectory === 'string'
+            ? [path.join(projectDirectory, PROJECT_CONFIG_RELATIVE)]
+            : []),
+        ];
+        try {
+          watcher = watchConfigFiles({
+            files: configFiles,
+            onDiag: diag,
+            onChange: (file) => {
+              const before = JSON.stringify(collectDeclaredVariants());
+              try {
+                activeOverrides = hooks.reloadConfig?.(projectDirectory) ?? {};
+                diag(`配置已重读: ${file} overrides=${Object.keys(activeOverrides).length}`);
+              } catch (error) {
+                // 配置写坏时保留上一份有效配置，绝不让插件因此不可用
+                diag(
+                  `配置重读失败，保留旧配置: ${error instanceof Error ? error.message : String(error)}`,
+                );
+                return;
+              }
+              const variantsChanged = before !== JSON.stringify(collectDeclaredVariants());
+              reloadQueue = reloadQueue.then(async () => {
+                if (disposed) return;
+                if (variantsChanged) {
+                  if (!registered) await registerVariants();
+                  else await domain?.reload?.();
+                }
+                if (!disposed) await ctx.agent?.reload?.();
+              }).catch((error: unknown) => {
+                diag(`配置重放失败: ${String(error)}`);
+              });
+            },
+          });
+          diag(`热重载已启用，监听目录=${watcher.watchedDirectories().join(' | ')}`);
+        } catch (error) {
+          // 监听不可用不应阻断插件（例如受限容器里 fs.watch 被禁）
+          diag(`热重载不可用: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      // ---------- 1.5 队长运行时守卫 ----------
+      // 宿主的 last-match-wins 求值会把**用户** opencode.json 里的全局/agent 级
+      // permission 追加在插件规则之后，使队长的文件操作和委派限制被覆盖
+      // （真实宿主 2.3.2 实测）。agent.transform 无法压制随后追加的规则，
+      // 因此这里再挂一层官方 permission.evaluate hook：规则求值之后、放行之前
+      // 改写 effect。只对两位队长收紧，其他代理原样放行。
+      //
+      // fail-closed：受控动作拿不到调用身份
+      // 时一律 deny，绝不把用户全局 allow 当默认放行（见 captain-guard.ts）。
+      const teamMembers = listTeamMembers(agentDefs as never);
+      const hasCaptain = agentDefs.some((d) => isCaptain(d.name));
+      const canHookPermission = !!ctx.permission && typeof ctx.permission.hook === 'function';
+      const canReadSessionAgent = !!ctx.session && typeof ctx.session.get === 'function';
+      diag(
+        `captainGuard members=${teamMembers.length} hasCaptain=${hasCaptain} permissionHook=${canHookPermission} sessionGet=${canReadSessionAgent}`,
+      );
+      if (hasCaptain && (!canHookPermission || !canReadSessionAgent)) {
+        // 明确报错而非静默失效：缺少 evaluate hook 或会话身份读取时，用户的全局
+        // allow 会直接打穿队长 deny，必须让宿主/用户看到具体缺失的能力。
+        throw new Error(
+          `[oh-my-opencode-cohub] 队长权限守卫不可用：需要 OpenCode V2.3+ 的 ctx.permission.hook('evaluate') 与 ctx.session.get()。` +
+            `当前 permissionHook=${canHookPermission} sessionGet=${canReadSessionAgent}。` +
+            `缺少这些能力时，用户 opencode.json 的全局 allow 会覆盖队长 deny，因此拒绝在不支持的宿主上静默运行。`,
+        );
+      }
+      if (canHookPermission) {
+        const permission = ctx.permission!;
+        const session = ctx.session!;
+        await permission.hook('evaluate', async (raw: unknown) => {
+          // 判定与 effect 改写都在 applyCaptainGuardHook 内（同一份实现被测到）
+          await applyCaptainGuardHook(raw, {
+            members: teamMembers,
+            getSessionAgent: async (sessionID) => {
+              const record = await session.get!({ sessionID });
+              return typeof record?.agent === 'string' ? record.agent : undefined;
+            },
+            onDiag: diag,
+          });
+          // 两种宿主取法都覆盖：原地已改写 input.effect，返回值也带回同一对象，
+          // 免得宿主只读返回值时拿到 undefined 又把结果退回 allow。
+          return raw;
         });
       }
 
@@ -307,10 +451,24 @@ export function createV2Plugin(): V2PluginDefinition {
             // v2 的 tool 需要 name 与 input；input 是完整 schema（v1 的 args 是字段表）
             const v2Tool = {
               name,
+              // 全局 allow 可能重新启用 Code Mode。调度工具始终直连，队长无需 execute。
+              ...(isCaptainTool(name) ? { options: { codemode: false } } : {}),
               description: def.description,
               input: wrapToolInput(def.args),
               execute: async (input: unknown, toolCtx: unknown) => {
-                const result = await def.execute(input, toolCtx as never);
+                // 2.x 的工具上下文形状与 1.x 不完全一致；`agent` 缺失时用会话记录补出
+                // 调用身份，否则 council_session 的「必须明确是 co-council」会把真正的
+                // co-council 一并拒掉。补不出来就保持缺失，由工具层 fail-closed 拒绝。
+                const ctxArg = await withResolvedCallerAgent(toolCtx, {
+                  getSessionAgent:
+                    ctx.session && typeof ctx.session.get === 'function'
+                      ? async (sessionID) => {
+                          const record = await ctx.session!.get!({ sessionID });
+                          return typeof record?.agent === 'string' ? record.agent : undefined;
+                        }
+                      : undefined,
+                });
+                const result = await def.execute(input, ctxArg as never);
                 // v2 的 Result 用 content 承载文本
                 if (typeof result === 'string') return { content: result };
                 return { content: JSON.stringify(result) };
@@ -333,8 +491,27 @@ export function createV2Plugin(): V2PluginDefinition {
       // v1 的 callID ↔ v2 的 id；v1 的 output.args ↔ v2 可变的 input
       if (hooks['tool.execute.before'] && ctx.tool) {
         const before = hooks['tool.execute.before'];
+        const acpSessionTools = new Set<string>(CAPTAIN_ACP_SESSION_TOOLS);
         await ctx.tool.hook('execute.before', async (raw) => {
-          const e = raw as { tool: string; sessionID: string; id: string; input: unknown };
+          const e = raw as { agent?: string; tool: string; sessionID: string; id: string; input: unknown };
+          // 宿主在直接调用和 Code Mode 内部调用前都会给出本次调用的真实 agent。
+          if (e.agent && isCaptain(e.agent) && !isCaptainTool(e.tool)) {
+            throw new Error(`主代理不能直接使用 ${e.tool}。主代理仅可调度和管理当前会话，项目工作请通过 subagent 委派给对应队员。`);
+          }
+          // ACP 工具把宿主 action 写成字面量 `"allow"`，宿主快照只看 action，不会按工具名
+          // 自动检查用户的 compress/acp_status 规则，ACP 执行器也不调用 permission.assert。
+          // 这里按当前会话补做精确工具名的权限求值：allow 立即放行，deny 抛错，ask 进入宿主审批。
+          if (acpSessionTools.has(e.tool)) {
+            if (typeof ctx.permission?.assert !== 'function') {
+              throw new Error(`无法确认用户是否允许主代理使用 ${e.tool}：当前 OpenCode 不提供 permission.assert。`);
+            }
+            await ctx.permission.assert({
+              sessionID: e.sessionID,
+              ...(e.agent ? { agent: e.agent } : {}),
+              action: e.tool,
+              resources: ['*'],
+            });
+          }
           const args = (e.input && typeof e.input === 'object' ? e.input : {}) as Record<string, unknown>;
           await before(
             { tool: e.tool, sessionID: e.sessionID, callID: e.id, args },
@@ -378,17 +555,26 @@ export function createV2Plugin(): V2PluginDefinition {
           const e = raw as {
             sessionID?: string;
             agent?: string;
+            tools?: Record<string, unknown>;
             model?: unknown;
             system?: unknown[];
             messages?: V1Message[];
           };
           diag(`session.context fired agent=${e.agent} systemParts=${Array.isArray(e.system) ? e.system.length : 'n/a'} msgs=${Array.isArray(e.messages) ? e.messages.length : 'n/a'}`);
 
+          // 在宿主合并全局/项目权限后，再裁剪本次请求的工具表，不影响子会话。
+          if (e.agent && isCaptain(e.agent) && e.tools) {
+            for (const name of Object.keys(e.tools)) {
+              if (!isCaptainTool(name)) delete e.tools[name];
+            }
+          }
+
           if (systemTransform && Array.isArray(e.system)) {
             const texts = systemPartsToText(e.system);
             const beforeLen = texts.length;
             await systemTransform(
-              { sessionID: e.sessionID, model: e.model },
+              // v1 的 system.transform 入参不含 agent；这里补上，引导注入才能按角色分支
+              { sessionID: e.sessionID, model: e.model, agent: e.agent },
               { system: texts },
             );
             e.system = textToSystemParts(texts);
@@ -418,6 +604,14 @@ export function createV2Plugin(): V2PluginDefinition {
         void (async () => {
           try {
             for await (const ev of stream) {
+              if (disposed) break;
+              if (ev.type === 'model.updated' && !registered) {
+                // 常驻服务广播所有项目的事件。只有本项目的更新能证明目录已就绪。
+                const directory = ev.location?.directory;
+                if (projectDirectory && (!directory || path.relative(projectDirectory, directory) !== '')) continue;
+                modelsReady = true;
+                await registerVariants();
+              }
               const mapped = mapEventType(ev.type ?? '');
               if (!mapped) continue;
               const v1Event = toV1Event({
@@ -459,6 +653,13 @@ export function createV2Plugin(): V2PluginDefinition {
 
       // ---------- 6. 卸载 ----------
       return () => {
+        disposed = true;
+        // 先停监听再释放业务资源：否则卸载过程中还能触发一次 reload
+        try {
+          watcher?.close();
+        } catch {
+          // 关闭失败不影响插件卸载
+        }
         void hooks.dispose?.();
       };
     },

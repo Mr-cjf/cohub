@@ -1,9 +1,23 @@
 // dsh-port/src/council.ts —— 多模型共识工具（M4）
 // 移植自 OpenCode 版 src/tools/council.ts 的聚合逻辑；
 // 多模型并行不再手动建 session：直接走 ctx.subagents seam + agentOptions 路由覆盖。
+//
+// T3 包B：councillors **一律显式独立只读档位**（tier "ro" → presetForTier），并带上父组合
+// （parentComposition）。原因：council 是只读分析，如果省略 agentPreset，宿主会按
+// `applyChildComposition` 复制父组合 —— 从纯调度父（co-orchestrator / lead-only 团队）派出的
+// councillor 会继承一个**没有执行工具**的空壳组合（council 连只读代码库检查都做不了），
+// 现场只会看到模型空谈。显式档位让每个 councillor 稳定拿到只读工具（read / grep / glob），
+// 与模型并行、聚合、用户设置（councillors / 超时 / provider）互不影响。
+// 只读档位在宿主侧缺失/被拒时由 startSubagentRun 按 parentComposition fail-closed 并报真实 id，
+// 绝不静默退回继承父组合。
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { contentText } from "./text-utils.ts";
-import { DEFAULT_SPAWN_TRANSPORT, startSubagentRun } from "./delegate.ts";
+import { DEFAULT_SPAWN_TRANSPORT, resolveAgentPresetId, startSubagentRun } from "./delegate.ts";
+import {
+  classifyParentComposition,
+  presetForTier,
+  type DispatchOnlySnapshot,
+} from "./roles.ts";
 import { shortModelLabel } from "./shared/model.ts";
 import { COUNCIL_TIMEOUT_MS } from "./shared/constants.ts";
 import {
@@ -31,13 +45,20 @@ export interface CouncilRuntimeConfig {
   councillors: CouncillorConfig[];
   councilTimeoutMs: number;
   councilProvider: string;
+  /**
+   * 父组合判定所需快照（teams / customRoles / roleOverrides，来自 settings）。
+   *
+   * 不提供时按空快照判定：团队型纯调度父可能被判成 "exec"，从而少拦一层；index.ts 注册时
+   * 接入 currentSettings()，让 council 与 delegate 用**同一份**判定输入。
+   */
+  parentSnapshot?: () => DispatchOnlySnapshot;
 }
 
 /**
  * 创建 council_session 工具。
  * 并行调用 ctx.subagents.startActivation()（实际路径 startSubagentRun → startActivation），
- * 每个 councillor 通过 agentOptions 路由到自己的 provider/model；
- * 结果聚合为结构化文本返回给调用代理（co-council）综合。
+ * 每个 councillor 通过 agentOptions 路由到自己的 provider/model，并**显式**指定只读档位
+ * agentPreset（不继承父组合）；结果聚合为结构化文本返回给调用代理（co-council）综合。
  */
 export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
   return defineTool({
@@ -70,6 +91,13 @@ export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
       const provider = config.councilProvider ?? DEFAULT_SPAWN_TRANSPORT;
       const timeoutMs = config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS;
 
+      // 父组合：与 delegate 同源判定。council 不继承父组合，这里只用它决定「档位被拒时是否允许
+      // 继承重试」（只有可证明的执行型父才允许，见 startSubagentRun）。
+      const parentPresetId = resolveAgentPresetId(ctx, parent);
+      const parentComposition = classifyParentComposition(parentPresetId, config.parentSnapshot?.() ?? {});
+      // councillor 的独立只读档位（tier "ro"）。co-council 的档位也是 ro，语义一致。
+      const councillorPreset = presetForTier("ro");
+
       // 并行启动所有 councillor
       const starts = await Promise.allSettled(councillors.map(c =>
         startSubagentRun(ctx, provider, {
@@ -77,6 +105,12 @@ export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
           prompt: [{ type: "text", text: formatCouncillorPrompt(String(args.prompt), c.prompt) }],
           parent,
           agentOptions: { provider: c.provider, model: c.model },
+          // 显式独立只读档位 + 父组合：绝不从纯调度/只读父继承出空壳组合
+          agentPreset: councillorPreset,
+          parentComposition,
+          // T3：council 的每个 councillor 都是只读任务（tier ro）——即使父组合可证明是执行型，
+          // 也只允许用独立只读 preset，绝不降级继承父组合（否则 councillor 会拿到写盘 / shell）。
+          taskTier: "ro",
           signal: exec.signal,
         }),
       ));

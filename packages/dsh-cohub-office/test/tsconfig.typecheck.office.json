@@ -1,0 +1,34 @@
+{
+  // 办公室（Claude-Office 上游闭包）测试的类型门禁。自包含（不再 extends 内核测试 tsconfig）：
+  // 这些测试是 JS 风格脚本（`.find()` 直接取用、`check(name, fn)` 无注解、
+  // 断言动作联合体时按运行时形状取字段），同时又真实 import 上游 vendor 的 TS 模块。
+  // 因此只对这几个文件关闭两项「脚本风格相关」检查：
+  //   - noImplicitAny: 测试回调/命名参数不写注解；
+  //   - strictNullChecks: `.find()` 结果直接解引用。
+  // 生产源码仍由 typecheck:src（全 strict，0 错误）把关。
+  "compilerOptions": {
+    "strict": true,
+    "noImplicitAny": false,
+    // strictNullChecks 必须开启：office-port 测试跨包 import 内核 delegate/delegate_batch
+    // 源码，关闭它会让内核里的 `{ok:true} | {ok:false, error}` 等可辨识联合失去收窄
+    // （TS 在 strictNullChecks=false 时不做 discriminant narrowing），产生大量假错误。
+    "strictNullChecks": true,
+    "noEmit": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "target": "es2020",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "jsx": "react",
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": false,
+    "isolatedModules": true,
+    "allowJs": true,
+    "checkJs": false,
+    "types": ["node"],
+    "noUnusedLocals": false,
+    "noUnusedParameters": false
+  },
+  "include": ["office-*.ts", "office-port/**/*.ts", "types/*.ts", "../types/*.d.ts"]
+}

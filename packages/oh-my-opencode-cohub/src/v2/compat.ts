@@ -117,8 +117,13 @@ export function createV1Input(ctx: V2ContextLike): Record<string, unknown> {
     v1Session.messages = (options?: V1CallOptions) => toV1Result(() => session.context!(flatten(options)));
   }
 
-  const directory =
-    typeof ctx.location?.directory === 'string' ? ctx.location.directory : process.cwd();
+  // 真实宿主根：只认 ctx.location.directory（非空字符串）。
+  const locationDirectory =
+    typeof ctx.location?.directory === 'string' && ctx.location.directory.trim().length > 0
+      ? ctx.location.directory
+      : undefined;
+  // 其它既有功能（任务追踪 / council / 上下文引擎）保持原来的 cwd 回退语义，不动。
+  const directory = locationDirectory ?? process.cwd();
 
   return {
     client: { session: v1Session },
@@ -128,5 +133,9 @@ export function createV1Input(ctx: V2ContextLike): Record<string, unknown> {
     worktree: directory,
     serverUrl: undefined,
     $: undefined,
+    // Graphify 专用：`null` 表示 v2 没有可信 location——禁止回退 cwd（否则会去索引
+    // 插件自己的 cache 目录）。v1 宿主没有这个字段（undefined），Graphify 继续用
+    // PluginInput.directory/worktree。
+    graphifyRoot: locationDirectory ?? null,
   };
 }

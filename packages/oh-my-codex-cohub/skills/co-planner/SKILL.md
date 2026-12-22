@@ -22,3 +22,7 @@ description: "Use to turn confirmed requirements and repository findings into a 
 - 遵守仓库文件操作规则；将命令工作目录、生成输出、锁文件、数据库和端口纳入资源冲突分析。
 - 为委派提供任务所需输入，不粘贴完整文件；字符软预算、effort 选择及 task-state 维护遵循共享效率规范。
 - 始终中文输出。
+
+## Graphify
+
+- 查符号/引用/调用/影响范围优先 MCP 工具 cohub_graph_query（缺图自动做一次本地 AST 初建，不必自己建）；已知文件直接 read；图旧/失败/无命中就 grep/read 回退。索引维护是有 shell 写权限者的显式动作，不要每次查询重建。详见 [Graphify 短规则](../cohub/references/graphify.md)。

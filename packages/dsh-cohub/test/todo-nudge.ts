@@ -26,7 +26,8 @@ const MAX_PER_SESSION = 2;
 /** 假 exec：只提供 agent + deferContext，不连宿主；agent 每次新建以避免 WeakMap 跨用例污染 */
 function makeExec(opts: { throwOnDefer?: boolean; extra?: Record<string, any> } = {}) {
   const calls: any[] = [];
-  const agent = {};
+  const tools = new Set(["todo_write"]);
+  const agent = { ctx: { tools: { get: (name: string, scope: unknown) => scope === agent && tools.has(name) ? { name } : undefined } } };
   const exec: any = {
     agent,
     deferContext(msg: any) {
@@ -35,7 +36,7 @@ function makeExec(opts: { throwOnDefer?: boolean; extra?: Record<string, any> } 
     },
     ...(opts.extra ?? {}),
   };
-  return { exec, agent, calls };
+  return { exec, agent, calls, tools };
 }
 
 /** 从 createUserMessage 产出的消息里取纯文本（content 数组 → 拼接 text） */
@@ -117,7 +118,7 @@ function textOf(msg: any): string {
     assert.doesNotThrow(() => maybeDeferTodoNudge(null), "exec 为 null 也必须 fail-soft");
   });
   check("无 deferContext 不消耗配额（事后补上宿主能力仍可注入）", () => {
-    const agent = {};
+    const { agent } = makeExec();
     const calls: any[] = [];
     maybeDeferTodoNudge({ agent }); // 第一次：无能力，静默
     maybeDeferTodoNudge({ agent, deferContext: (m: any) => calls.push(m) }); // 同 agent 第二次：有能力
@@ -147,10 +148,17 @@ function textOf(msg: any): string {
     const branchBody = src.slice(jobBranchAt, nudgeAt);
     assert.ok(/return\s/.test(branchBody), "jobId 分支内必须有 return 提前返回，后台任务才不会被注入");
   });
-  check("delegate_batch.ts：仅在批量结果成型后注入 1 次（无后台分支）", () => {
+  check("delegate_batch.ts：前台注入 1 次；后台批量分支在其之前 return（仅提交不注入）", () => {
     const src = readFileSync(new URL("../src/delegate_batch.ts", import.meta.url), "utf8");
     assert.equal(src.split("maybeDeferTodoNudge(exec)").length - 1, 1, "delegate_batch.ts 应只有 1 处注入调用点");
-    assert.ok(!/jobId|background/.test(src), "delegate_batch 无后台模式，不应出现 jobId/background 分支");
+    // 后台批量（顶层 background:true）只提交、不等结果 → 不能注入「立刻回写 todo」提醒；
+    // 该分支必须位于唯一注入点之前，并在分支体内 return 提前离开。
+    const bgAt = src.indexOf("if (args.background === true) {");
+    assert.ok(bgAt > -1, "未找到 delegate_batch 后台批量分支（代码结构已变）");
+    const nudgeAt = src.indexOf("maybeDeferTodoNudge(exec)");
+    assert.ok(bgAt < nudgeAt, "后台批量分支必须位于 nudge 注入点之前");
+    const branchBody = src.slice(bgAt, nudgeAt);
+    assert.ok(/return\s/.test(branchBody), "后台批量分支内必须有 return 提前返回，仅提交成功不注入");
   });
 }
 
@@ -165,9 +173,43 @@ function textOf(msg: any): string {
     assert.doesNotThrow(() => maybeDeferTodoNudge(exec), "连续失败也必须 fail-soft");
   });
   check("agent 上无残留可观测副作用（key 仍是普通对象，无新增自有字段）", () => {
-    assert.deepEqual(Object.keys(exec.agent ?? {}), [], "计数只存 WeakMap，不应污染 agent 对象");
+    assert.deepEqual(Object.keys(exec.agent ?? {}), ["ctx"], "计数只存 WeakMap，不应污染 agent 对象");
   });
 }
+
+check("Timeline 优先，切换可见工具立即生效，不重复写两套面板", () => {
+  const { exec, calls, tools } = makeExec();
+  tools.add("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  assert.match(textOf(calls[0]), /timeline_tasks/);
+  assert.doesNotMatch(textOf(calls[0]), /todo_write|整表/);
+  tools.delete("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  assert.equal(textOf(calls[1]), NUDGE_TEXT);
+});
+check("没有面板或只有只读工具时静默，恢复写入工具后仍有两次提醒", () => {
+  const { exec, calls, tools } = makeExec();
+  tools.clear();
+  maybeDeferTodoNudge(exec);
+  tools.add("timeline_read");
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 0);
+  tools.add("timeline_tasks");
+  maybeDeferTodoNudge(exec);
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(m => textOf(m).includes("timeline_tasks")));
+});
+check("子代理、不可查询或查询失败的工具表均不催回写", () => {
+  const { exec, calls } = makeExec();
+  exec.agent.session = { header: { origin: "subagent" } };
+  maybeDeferTodoNudge(exec);
+  exec.agent = {};
+  maybeDeferTodoNudge(exec);
+  exec.agent.ctx = { tools: { get() { throw new Error("工具表未就绪"); } } };
+  maybeDeferTodoNudge(exec);
+  assert.equal(calls.length, 0);
+});
 
 console.log("\n总计：" + (pass + fail) + " 条断言，PASS " + pass + "，FAIL " + fail);
 process.exit(fail ? 1 : 0);

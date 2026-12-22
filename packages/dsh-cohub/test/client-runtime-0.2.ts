@@ -1,4 +1,4 @@
-// dsh-port/test/client-runtime-0.2.ts —— DSH 0.2 客户端模块契约门禁（构建产物级，非源码 grep）
+// dsh-port/test/client-runtime-0.2.ts —— DSH 0.2 / 0.3 客户端模块契约门禁（构建产物级，非源码 grep）
 // 用法：npm run test:client（node test/client-runtime-0.2.ts，node >= 24 类型剥离）
 // 前置：已 bun run build（lib/client.js 为真实构建产物，不是 src 直接引用）。
 //
@@ -27,9 +27,13 @@ function check(name: string, cond: boolean) {
   console.log("===== 层 1：manifest 客户端注入声明 =====");
   const manifest = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8"));
   const injectPkgs: string[] = manifest.dsh?.client?.inject ?? [];
+  // 办公室视图的真实依赖：src/client/index.js:8288 注入 sidebar.panellist、
+  // :8321 注入 sidebar.right.pane.tab、:8308 调用 ctx.sidebarRightTabs.register，
+  // 因此 manifest 必须声明 sidebar-right 注入包（不是冗余项）。
   const required = [
     "@deepseek-ai/dsh-client-locale",
     "@deepseek-ai/dsh-client-ui-settings",
+    "@deepseek-ai/dsh-client-ui-sidebar-right",
     "@deepseek-ai/dsh-api-remotes",
   ];
   for (const pkg of required) {
@@ -56,7 +60,7 @@ function check(name: string, cond: boolean) {
   // session-projection：tokenMeter 真实使用 ctx.sessionProjections.snapshot，peer 必须 required
   const peers: Record<string, string> = manifest.peerDependencies ?? {};
   const optional: Record<string, unknown> = manifest.peerDependenciesMeta ?? {};
-  check("peer 含 @deepseek-ai/dsh-session-projection ^0.2.2-rc.1", peers["@deepseek-ai/dsh-session-projection"] === "^0.2.2-rc.1");
+  check("session-projection peer 兼容两代 DSH", peers["@deepseek-ai/dsh-session-projection"] === "^0.2.2-rc.1 || ^0.3.0-rc.2");
   check("session-projection peer 非 optional（required）", optional["@deepseek-ai/dsh-session-projection"] === undefined);
   const projMeta = JSON.parse(readFileSync(join(process.cwd(), "node_modules", "@deepseek-ai/dsh-session-projection", "package.json"), "utf8"));
   check("session-projection 已安装 0.2.2-rc.1（dev 精确锁定）", projMeta.version === "0.2.2-rc.1");
@@ -68,12 +72,42 @@ function check(name: string, cond: boolean) {
 interface El { type: any; props: Record<string, any>; children: any[] }
 const renderShim = {
   createElement: (type: any, props: any, ...children: any[]): El => ({ type, props: props ?? {}, children }),
+  // vendor 的 officeSpriteOverride 在模块顶层建 React Context（useOfficeAssets 消费），
+  // 因此 shim 必须提供 React 18 的 createContext/useContext 两件套：
+  // 本测试不建立真实渲染树，Context 只保留默认值语义，Provider/Consumer 仅透传 children，
+  // 元素树在 elementText/walkElements 里照常可见（不改变任何既有断言口径）。
+  createContext: (defaultValue: any) => {
+    const context: any = {
+      _currentValue: defaultValue,
+      defaultValue,
+      Provider: (props: any) => props?.children,
+      Consumer: (props: any) => (typeof props?.children === "function" ? props.children(context._currentValue) : props?.children),
+    };
+    return context;
+  },
+  useContext: (context: any) => context?._currentValue,
+  // Fragment / memo / useRef / useId / useLayoutEffect 是 office vendor 组件的真实依赖集
+  // （Character 等用 memo 包裹；列表 key 用 useId）。语义按「无真实渲染树」的最小合理实现：
+  // Fragment 只是占位 type（children 照常遍历）、memo 恒等包装、useRef 返回可变盒、
+  // useId 返回稳定序号、useLayoutEffect 等同 effect。不新增任何 hook 之外的运行时行为。
+  Fragment: Symbol.for("react.fragment"),
+  memo: (component: any) => {
+    const wrapped = (props: any) => (typeof component === "function" ? component(props) : component);
+    (wrapped as any).displayName = component?.displayName ?? component?.name ?? "Memo";
+    return wrapped;
+  },
+  useRef: (initial: any) => ({ current: initial }),
+  useId: (() => { let seq = 0; return () => ":" + ++seq + ":"; })(),
+  useLayoutEffect: () => {},
   useState: (value: any) => [value, () => {}],
   useEffect: () => {},
   useCallback: (fn: any) => fn,
   useMemo: (fn: () => any) => fn(),
   useSyncExternalStore: (subscribe: () => any) => subscribe(),
 };
+// CJS interop：bun 产物用 `import_reactN.default.memo` / `.default.createElement` 的形状访问，
+// shim 自引用 default 才能被同一份产物代码消费（与真实 react 的 CJS 导出形状一致）。
+(renderShim as Record<string, any>).default = renderShim;
 function walkElements(node: any, visit: (el: El) => void) {
   if (node === null || node === undefined) return;
   if (Array.isArray(node)) { for (const item of node) walkElements(item, visit); return; }
@@ -106,8 +140,8 @@ let captured: { id?: string; factory?: (require: (id: string) => unknown) => any
   // 注意：captured 只在 __ModuleLoader__.load 闭包里被赋值，CFA 会把此处收窄成 null
   check("module id = dsh-cohub", (captured as { id?: string } | null)?.id === "dsh-cohub");
 
-  // 客户端 bundle 只允许 require("react")：设置页是手写 createElement，不引官方 primitives
-  // （官方 dsh-client-ui-primitives 没有 Select/Dropdown，本页不需要它）。
+  // 设置页只需要 React；此 stub 不提供结果卡/整理弹窗可选的宿主 UI 模块，
+  // 同时覆盖这些模块缺失时仍可加载设置页的降级路径。
   const requireStub = (id: string): unknown => {
     if (id === "react") return renderShim;
     throw new Error("client 模块不应 require 其他外部模块，却请求: " + id);
@@ -117,6 +151,7 @@ let captured: { id?: string; factory?: (require: (id: string) => unknown) => any
   for (const service of ["slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms"]) {
     check(`inject 声明 ${service}`, (mod.inject ?? []).includes(service));
   }
+  check("0.2.2-rc.1 缺少 remote.models 时仍可启动", !(mod.inject ?? []).includes("remote.models"));
   const staleServices = ["settingsScope", "settings", "settings.plugin.item"];
   check("inject 不含已改名的旧服务", (mod.inject ?? []).filter((s) => staleServices.includes(s)).length === 0);
 }
@@ -150,7 +185,7 @@ let zhDict: Record<string, string> = {};
   const effectStub = (fn: () => unknown) => { const off = fn(); return typeof off === "function" ? off : () => {}; };
 
   const slotInjected: string[] = [];
-  const registrations: { name: string; id?: string; order?: number; label?: unknown; locale?: string }[] = [];
+  const registrations: { name: string; id?: string; key?: string; priority?: number; order?: number; label?: unknown; locale?: string }[] = [];
   let component: unknown = null;
   const slotsStub = {
     inject: (name: string, cb: () => unknown) => { slotInjected.push(name); return cb(); },
@@ -174,8 +209,11 @@ let zhDict: Record<string, string> = {};
     },
   };
   const configFormsStub = { get: (ns: string) => { (configFormsStub as any).asked = ns; return scopeStub; }, asked: "" };
-  const eventNames: string[] = [];
+  const listeners = new Map<string, () => void>();
+  let modelsRemote: { catalog: () => Promise<unknown> } | undefined;
   const remoteStub = {
+    // Cordis 不允许通过属性访问未注入的服务，可选服务需走 ctx.get。
+    get models(): never { throw new Error("cannot get property remote.models without inject"); },
     session: {
       modelCatalog: () => Promise.resolve({
         ok: true,
@@ -195,23 +233,28 @@ let zhDict: Record<string, string> = {};
         },
       }),
     },
-    $on: (name: string, _cb: () => void) => { eventNames.push(name); return () => {}; },
+    $on: (name: string, cb: () => void) => { listeners.set(name, cb); return () => listeners.delete(name); },
   };
 
   const accessed: string[] = [];
   const ctx = new Proxy(
-    { locale: localeStub, effect: effectStub, slots: slotsStub, configForms: configFormsStub, remote: remoteStub },
+    { locale: localeStub, effect: effectStub, slots: slotsStub, configForms: configFormsStub, remote: remoteStub,
+      get: (key: string) => key === "remote.models" ? modelsRemote : undefined },
     { get(target, prop) { accessed.push(String(prop)); return (target as any)[prop]; } },
   );
 
-  // apply 是同步函数（src/client/index.js:3673 无 return 值）：宿主不会 await 它，
-  // 一旦改成 async，注册与注入就被静默吞掉。这里校验同一 tick 内可读的同步副作用：
-  // 返回值无意义、slots.inject 恰好一次 settings.section、register 恰好一条。
+  // apply 保持同步：宿主不会 await 它。设置页仍应在同一 tick 内恰好注册一次；
+  // 新增工具结果视图使用独立 slot，不能用所有 slot 的总数代替设置页注册数。
   const applyReturn: unknown = mod.apply(ctx);
   check("apply 同步返回 undefined，且当场完成 settings.section 注入与注册",
     applyReturn === undefined
-    && slotInjected.length === 1 && slotInjected[0] === "settings.section"
-    && registrations.length === 1 && registrations[0].name === "settings.section");
+    && slotInjected.filter((name) => name === "settings.section").length === 1
+    && registrations.filter((entry) => entry.name === "settings.section").length === 1);
+  const jobViews = registrations.filter((entry) => entry.name === "tool.call.toolview");
+  check("job_output 结果视图同步注册一次并优先于宿主默认视图",
+    slotInjected.filter((name) => name === "tool.call.toolview").length === 1
+    && jobViews.length === 1 && jobViews[0].key === "job_output"
+    && typeof jobViews[0].priority === "number" && jobViews[0].priority < 0);
   check("locale.register 注册 cohub 字典（zh/en）",
     registerCalls.length === 1 && registerCalls[0].ns === "cohub" && !!registerCalls[0].dict?.zh && !!registerCalls[0].dict?.en);
   {
@@ -235,7 +278,7 @@ let zhDict: Record<string, string> = {};
   check("section 组件是函数（React 组件）", typeof component === "function");
   sectionComponent = component;
   zhDict = registerCalls[0].dict.zh;
-  check("订阅 llm/adapters-updated 刷新目录", eventNames.includes("llm/adapters-updated"));
+  check("订阅适配器和模型变化刷新目录", listeners.has("llm/adapters-updated") && listeners.has("llm/models-updated"));
 
   const banned = ["settingsScope", "settings", "settings.plugin.item"];
   check("apply 不访问已改名的旧服务", accessed.filter((p) => banned.includes(p)).length === 0);
@@ -252,7 +295,7 @@ let zhDict: Record<string, string> = {};
   await Promise.resolve();
   await Promise.resolve();
   let snapshot = observable.getSnapshot();
-  check("modelCatalog 成功后 catalogStatus = ready", snapshot?.catalogStatus === "ready");
+  check("0.2.2-rc.1 走 session.modelCatalog 后 catalogStatus = ready", snapshot?.catalogStatus === "ready");
   check("目录含供应商 p1", Array.isArray(snapshot?.providers) && snapshot.providers.some((p: any) => p.id === "p1"));
   check("目录含 p1 的模型 m1", Array.isArray(snapshot?.modelsByProvider?.p1) && snapshot.modelsByProvider.p1[0].id === "m1");
   // 推理档位单独建表（effortsByModel[provider][modelId]）：标签优先 effort.name，缺失退回 id。
@@ -266,6 +309,30 @@ let zhDict: Record<string, string> = {};
     snapshot?.effortsByModel?.p1?.m2 === undefined);
   check("初始渲染 13 个代理行", Array.isArray(snapshot?.rows) && snapshot.rows.length === 13);
   check("13 行覆盖 co-cordis（旧实现遗漏的代理）", snapshot.rows.some((r: any) => r.name === "co-cordis"));
+
+  // 模拟切换到 0.3.0-rc.2 的服务表，保留旧方法检测优先级和错误回退。
+  const oldCatalog = remoteStub.session.modelCatalog;
+  let legacyCalls = 0;
+  remoteStub.session.modelCatalog = () => { legacyCalls++; return oldCatalog(); };
+  modelsRemote = { catalog: async () => ({ ok: true, value: { groups: [
+    { id: "p2", models: [{ id: "m3", reasoning: { efforts: [{ id: "high" }] } }] },
+  ] } }) };
+  listeners.get("llm/models-updated")?.();
+  await Promise.resolve();
+  snapshot = observable.getSnapshot();
+  check("0.3.0-rc.2 优先用 models.catalog 更新模型和推理档位", snapshot.catalogStatus === "ready"
+    && snapshot.modelsByProvider?.p2?.[0]?.id === "m3" && snapshot.effortsByModel?.p2?.m3?.[0]?.id === "high"
+    && snapshot.modelsByProvider?.p1 === undefined && legacyCalls === 0);
+  modelsRemote.catalog = async () => ({ ok: false, error: { message: "catalog unavailable" } });
+  listeners.get("llm/adapters-updated")?.();
+  await Promise.resolve();
+  snapshot = observable.getSnapshot();
+  check("models.catalog 返回错误时保留原错误且不重复请求旧接口", snapshot.catalogStatus === "error"
+    && snapshot.catalogError === "catalog unavailable" && legacyCalls === 0);
+  modelsRemote = undefined;
+  face.retryCatalog();
+  await Promise.resolve();
+  check("旧版目录重试恢复 p1", observable.getSnapshot().modelsByProvider?.p1?.[0]?.id === "m1" && legacyCalls === 1);
 
   // 编辑 → 草稿脏 → 外部 revision 推进 → 冲突栅栏（不得覆盖别处的新配置）
   face.editRow("co-fixer", "provider", "p1");
@@ -348,6 +415,28 @@ let zhDict: Record<string, string> = {};
     effortWritten.length === 1 && effortWritten[0].reasoningEffort === "high");
   check("保存 reasoningEffort 不影响 model/provider",
     effortWritten[0].provider === "p1" && effortWritten[0].model === "m1");
+
+  // ── 保存瞬间冲突（settings/conflict）：configForms 把冲突折叠成 false 并 recover 刷新快照 ──
+  // 目的：保留草稿并把提示切成冲突，而不是笼统的「保存失败」。
+  const originalMutate = scopeStub.mutate;
+  scopeStub.mutate = (ops: any[], revision: number) => {
+    mutations.push({ ops, revision });
+    formState.revision += 1; // 模拟 recover 后快照 revision 已推进（revision 由别处更新）
+    for (const fn of scopeListeners) fn();
+    return Promise.resolve(false);
+  };
+  face.editRow("co-fixer", "provider", "p1");
+  const conflictedSave = await face.save();
+  snapshot = observable.getSnapshot();
+  check("保存期冲突：save() 返回 false", conflictedSave === false);
+  check("保存期冲突：快照 revision 推进后判定 conflicted 而非 failed",
+    snapshot?.conflicted === true && snapshot?.failed === false);
+  check("保存期冲突：草稿保留（dirty 且编辑值还在）",
+    snapshot?.dirty === true && snapshot.rows.find((r: any) => r.name === "co-fixer")?.provider === "p1");
+  scopeStub.mutate = originalMutate;
+  face.discard();
+  snapshot = observable.getSnapshot();
+  check("冲突后放弃修改：conflicted/dirty 复位", snapshot?.conflicted === false && snapshot?.dirty === false);
 }
 
 // ── 层 4：纯函数写回契约（rowsToSkills / rowsFromSkills） ──
@@ -357,8 +446,10 @@ let zhDict: Record<string, string> = {};
   let spec: any = null;
   (globalThis as any).window = { __ModuleLoader__: { load: (s: any) => { spec = s; } } };
   new Function(src)();
+  // 与层 2/3 复用同一 shim：同一份产物在模块顶层就会建 Context / memo 包装，
+  // 纯函数层也绕不开这次模块求值，因此 stub 必须提供同一套 React 18 面。
   const mod = spec.factory((id: string): unknown => {
-    if (id === "react") return { createElement: () => null };
+    if (id === "react") return renderShim;
     throw new Error("不应 require: " + id);
   });
   const internals = mod.__internals;

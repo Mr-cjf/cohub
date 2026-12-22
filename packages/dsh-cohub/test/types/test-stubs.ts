@@ -52,6 +52,10 @@ export interface ToolRunContextStubInit {
   token?: any;
   deferContext?: (context: unknown) => void;
   concludeTurn?: () => void;
+  /** cohub 自己的可选批事件回调：delegate_batch 在 execute 末尾经
+   *  `(exec as any)?.onBatchEvents?.(envelope)` 发射（src/delegate_batch.ts:1368 / :2512）。
+   *  宿主类型里没有该字段（可选扩展），桩按运行期真实形状放宽声明。 */
+  onBatchEvents?: (envelope: any) => void;
 }
 
 /** 造一个 delegate / council 工具 execute 用的 ToolRunContext 桩。

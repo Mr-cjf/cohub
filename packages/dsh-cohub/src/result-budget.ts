@@ -23,8 +23,8 @@ export const CHARS_PER_TOKEN = 3;
 
 /** delegate 单次子代理结果上限（字符）：12000 ≈ 4000 tokens。 */
 // 依据（真实会话实测）：子代理典型输出 6–11k 字符（6,247 / 11,049），阈值过低会导致父代理拿到
-// locator 却无权读取（orchestrator 禁读文件），只能重新委派补信息——省下的传输开销被重复委派吃回去。
-// 12000 可覆盖绝大多数输出，避免走到「locator 却读不到」那条尴尬路径。
+// locator 却无权读取（orchestrator 无 read 工具，需再派子代理按 locator 读），只能重新委派补信息——
+// 省下的传输开销被重复委派吃回去。12000 可覆盖绝大多数输出，避免走到「截断 → 再派一次才能读」那条路径。
 export const DEFAULT_DELEGATE_RESULT_CHARS = 12_000;
 /** 失败路径 partial 的预算上限（字符）。 */
 export const DEFAULT_PARTIAL_BUDGET_CHARS = 3_000;
@@ -34,6 +34,8 @@ export const DEFAULT_BATCH_TASK_CHARS = 2_500;
 export const DEFAULT_BATCH_TOTAL_CHARS = 6_000;
 /** 预算守卫告警阈值（消息体量 tokens）。 */
 export const DEFAULT_CONTEXT_WARN_TOKENS = 60_000;
+/** 回包尾部「诊断 / 运行摘要」段的默认字符上限（字符）：4000 ≈ 1333 tokens，覆盖现有正常最坏值。 */
+export const DEFAULT_DIAGNOSTIC_TRAILER_CHARS = 4_000;
 
 /** 预算配置（来自插件 Config 的 resultBudget 段；全部可选，缺省即用上面的默认值）。 */
 export interface ResultBudgetConfig {
@@ -49,6 +51,8 @@ export interface ResultBudgetConfig {
   batchTotalMaxChars?: number;
   /** 预算守卫告警阈值（tokens）；超过只 warn，绝不阻断 */
   warnMessageTokens?: number;
+  /** 回包尾部「诊断 / 运行摘要」段的字符上限（见 clipDiagnosticTrailer） */
+  diagnosticTrailerMaxChars?: number;
 }
 
 /** 归一后的预算配置（所有字段已带默认值，可直接使用）。 */
@@ -59,6 +63,7 @@ export interface ResolvedResultBudget {
   batchTaskMaxChars: number;
   batchTotalMaxChars: number;
   warnMessageTokens: number;
+  diagnosticTrailerMaxChars: number;
 }
 
 /** 单个字符数配置的最小可用值：低于它会产生「越裁越长」的畸形输出。 */
@@ -68,8 +73,8 @@ const MIN_BUDGET_CHARS = 200;
 //
 // 历史方案曾把 co-planner 的输出硬压到 1500 字符，理由是「超长子任务清单改落文件」。该理由
 // 不成立：co-planner 跑在 readonly preset（无 `write` / `edit` 工具），它自己落不了盘；本模块
-// 的 spill 落盘是父侧插件代写，但能回读 locator 的只有 orchestrator，而 orchestrator 禁读文件
-// （见 skills/orchestrator.md）——于是「压到 1500 + 落盘」的实际效果只是把方案正文中段截断，
+// 的 spill 落盘是父侧插件代写，但回读 locator 需要再派一个子代理（orchestrator 无 read 工具，
+// 见 skills/orchestrator.md）——于是「压到 1500 + 落盘」的实际效果只是把方案正文中段截断，
 // 信息既补不回、也读不到，下游只能重新委派。
 //
 // 故结果上限**一律由全局档 `config.resultBudget.maxChars` 决定**（默认 12_000 字符
@@ -109,7 +114,7 @@ const LOCATOR_FALLBACK = "落盘失败";
 const OVERHEAD_RESERVE = 24;
 
 /** 尾部使用指引（中文；只在确实裁剪过时才出现） */
-const USAGE_HINT = "（全文已完整保存在该文件，主代理需要明细时直接 read（同一 locator 最多读 2 次）；子代理无需为控字数删减内容）";
+const USAGE_HINT = "（全文已完整保存在该文件；主代理需要明细时派子代理按该 locator 读指定行段（同一 locator 最多 2 次）；子代理无需为控字数删减内容）";
 
 /** 契约段自身的收缩标记（仅当契约段自己就把预算吃穿时出现） */
 const CONTRACT_CLIP_MARK = "\n…[契约段自身超预算，已中段省略]…\n";
@@ -142,6 +147,7 @@ export function resolveResultBudget(config?: ResultBudgetConfig | null): Resolve
     batchTaskMaxChars: pick(config?.batchTaskMaxChars, DEFAULT_BATCH_TASK_CHARS),
     batchTotalMaxChars: pick(config?.batchTotalMaxChars, DEFAULT_BATCH_TOTAL_CHARS),
     warnMessageTokens: pickTokens(config?.warnMessageTokens, DEFAULT_CONTEXT_WARN_TOKENS),
+    diagnosticTrailerMaxChars: pick(config?.diagnosticTrailerMaxChars, DEFAULT_DIAGNOSTIC_TRAILER_CHARS),
   };
 }
 
@@ -583,5 +589,105 @@ export async function budgetResultWithSpill(
     ...budgeted,
     spillFailed: spill.failed,
     ...(spill.reason === undefined ? {} : { spillReason: spill.reason }),
+  };
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 回包尾部「诊断 / 运行摘要」段的有界裁剪
+//
+// 定位：delegate / delegate_batch 的返回文本 = 正文（已由 applyResultBudget 裁剪）
+//       + 尾部诊断段（降级提示 / task 时间线）。尾段**必须在正文裁剪之后拼接**
+//       （否则会被从尾部切掉 → 标记静默），代价是它此前没有任何长度上界。
+//
+// 与 applyResultBudget 的分工（不要混用）：
+//   - applyResultBudget：面向**子代理正文**，会挑选契约段置顶、可能落盘拿 locator；
+//   - clipDiagnosticTrailer：只面向**插件自己生成的诊断文本**，不落盘、不加 locator/使用
+//     指引（尾段没有「全文落盘」这回事），不动契约段与失败原文。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 尾部诊断段保留头部比例：其余留给尾部（末次失败 / 收尾事件信息量更高）。 */
+const TRAILER_HEAD_RATIO = 0.6;
+
+/** 尾部诊断段的省略标记（单行、**不含 locator**：本段不经过 spill 通道，不能承诺读回位置）。 */
+function renderTrailerMark(omittedChars: number): string {
+  return "\n…[运行摘要已省略 " + omittedChars + " 字符 ≈ " + approxTokens(omittedChars)
+    + " tokens；尾部保留最后事件]…\n";
+}
+
+/** 尾部诊断段裁剪结果 */
+export interface DiagnosticTrailerResult {
+  /** 最终文本（未超限时与输入完全相同） */
+  text: string;
+  /** 原始字符数 */
+  fullChars: number;
+  /** 保留的字符数（不含省略标记） */
+  keptChars: number;
+  /** 被省略的字符数 */
+  omittedChars: number;
+  /** 是否发生了裁剪 */
+  truncated: boolean;
+}
+
+/** 归一尾段字符上限：非法值回到默认，低于最小值抬到最小值（与正文预算同一口径）。 */
+function normalizeTrailerMaxChars(value: unknown): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : NaN;
+  if (!Number.isFinite(n)) return DEFAULT_DIAGNOSTIC_TRAILER_CHARS;
+  return Math.max(MIN_BUDGET_CHARS, n);
+}
+
+/**
+ * 有界裁剪回包尾部的诊断 / 运行摘要段（纯同步，无 I/O）。
+ *
+ * 行为：
+ *   - 未超上限 → **逐字原样返回**（零行为变化；短内容与正常长度完全不动）；
+ *   - 超上限 → 头部 60% + 省略标记 + 尾部 40%，输出长度 **不超过** 上限；
+ *     尾部保留最后事件 / 末次失败信息，便于续跑判断。
+ *
+ * @param raw 诊断文本（降级提示 / task 时间线等；**不含**子代理正文与契约标记）
+ * @param maxChars 本段字符上限（缺省 DEFAULT_DIAGNOSTIC_TRAILER_CHARS；非法值同样回落默认）
+ */
+export function clipDiagnosticTrailer(raw: string, maxChars?: number): DiagnosticTrailerResult {
+  const source = typeof raw === "string" ? raw : "";
+  const cap = normalizeTrailerMaxChars(maxChars);
+  const fullChars = source.length;
+  if (fullChars <= cap) {
+    return { text: source, fullChars, keptChars: fullChars, omittedChars: 0, truncated: false };
+  }
+
+  // 先按「上限 - 标记长度」估出可用字数，再迭代修正：标记里省略数的位数变化会让标记长度抖动。
+  let keptHead = 0;
+  let keptTail = 0;
+  let omitted = fullChars;
+  for (let round = 0; round < 3; round += 1) {
+    const room = Math.max(0, cap - renderTrailerMark(omitted).length);
+    keptHead = Math.ceil(room * TRAILER_HEAD_RATIO);
+    keptTail = Math.max(0, room - keptHead);
+    const nextOmitted = fullChars - keptHead - keptTail;
+    if (nextOmitted === omitted) break;
+    omitted = nextOmitted;
+  }
+
+  const render = (): string => source.slice(0, keptHead)
+    + renderTrailerMark(omitted)
+    + (keptTail > 0 ? source.slice(fullChars - keptTail) : "");
+  let text = render();
+
+  // 硬保证不超上限：优先从头部让位（尾部是最后事件，信息量更高），最多修 4 轮。
+  for (let guard = 0; text.length > cap && guard < 4; guard += 1) {
+    const overflow = text.length - cap;
+    if (keptHead > overflow) keptHead -= overflow;
+    else if (keptTail > 0) keptTail = Math.max(0, keptTail - overflow);
+    omitted = fullChars - keptHead - keptTail;
+    text = render();
+  }
+  if (text.length > cap) text = text.slice(0, cap);
+
+  return {
+    text,
+    fullChars,
+    keptChars: keptHead + keptTail,
+    omittedChars: Math.max(0, omitted),
+    truncated: true,
   };
 }

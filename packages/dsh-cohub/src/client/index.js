@@ -11,6 +11,244 @@ window.__ModuleLoader__.load({
 
     var React = require("react");
 
+    // 公共浏览器模块；安装包 dist/assets 的内置模块表公开导出 MarkdownText。
+    var JobMarkdownText = null;
+    try { JobMarkdownText = require("@deepseek-ai/dsh-client-ui-primitives").MarkdownText || null; } catch (_) { /* 旧宿主显示原文 */ }
+    var JOB_OUTPUT_PRIORITY = -10; // 本机 slots: priority ?? 0；同 key 最低值胜，同值报错。
+    var JOB_OUTPUT_CSS = `
+.cohub-job-result{min-width:0;max-width:100%;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2,#8884);border-radius:12px;padding:14px;font:inherit;container-type:inline-size}
+.cohub-job-result .job-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+.cohub-job-result .job-header>strong{margin-right:auto}
+.cohub-job-result .job-status{font-size:.85em;opacity:.75;overflow-wrap:anywhere}
+.cohub-job-result .job-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.cohub-job-result .job-part{min-width:0;border:1px solid var(--dsw-alias-border-l2,#8883);border-radius:8px;padding:12px}
+.cohub-job-result .job-part h3{font-size:.9em;line-height:1.4;margin:0 0 10px;font-weight:650}
+.cohub-job-result .job-part-summary{grid-column:1/-1;border-inline-start:3px solid var(--dsw-alias-text-primary,#888);background:var(--dsw-alias-background-l2,#88808)}
+.cohub-job-result .job-part-other{grid-column:1/-1}
+.cohub-job-result .job-markdown{min-width:0;overflow-wrap:anywhere;line-height:1.65}
+.cohub-job-result .job-markdown>*{min-width:0;max-width:100%;box-sizing:border-box}
+.cohub-job-result .job-markdown>:first-child{margin-top:0}
+.cohub-job-result .job-markdown>:last-child{margin-bottom:0}
+.cohub-job-result pre{max-width:100%;box-sizing:border-box;overflow-x:auto;white-space:pre;overflow-wrap:normal}
+.cohub-job-result .job-original{white-space:pre-wrap;overflow-wrap:anywhere}
+.cohub-job-result .job-markdown pre code{white-space:pre;overflow-wrap:normal}
+.cohub-job-result .job-markdown table{display:block;max-width:100%;overflow-x:auto;white-space:nowrap}
+.cohub-job-result .job-disclosure{min-width:0;margin-top:12px;border-top:1px solid var(--dsw-alias-border-l2,#8883);padding-top:10px}
+.cohub-job-result .job-disclosure>summary{cursor:pointer;font-size:.9em;padding:3px 0;overflow-wrap:anywhere}
+.cohub-job-result .job-disclosure>summary:focus-visible{outline:2px solid currentColor;outline-offset:3px;border-radius:2px}
+.cohub-job-result .job-error{border-inline-start:3px solid var(--dsw-alias-state-error,#c44);padding:10px;margin:0 0 12px}
+.cohub-job-result[data-error=true]{border-color:var(--dsw-alias-state-error,#c44)}
+@container(min-width:600px){.cohub-job-result .job-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+`;
+
+    var JOB_TITLES = { summary: '摘要', changes: '变更', verification: '验证' };
+    // 用等长遮罩排除围栏和配对行内代码，切分始终使用原字符串的偏移。
+    function jobCodeMask(text) {
+      var fence = null;
+      var masked = text.replace(/[^\n]*(?:\n|$)/g, function (line) {
+        var f = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/.exec(line), protectedLine = !!fence;
+        if (fence) {
+          if (f && f[1][0] === fence.marker && f[1].length >= fence.size && /^\s*$/.test(f[2])) fence = null;
+        } else if (f && (f[1][0] !== '`' || f[2].indexOf('`') < 0)) {
+          fence = { marker: f[1][0], size: f[1].length }; protectedLine = true;
+        }
+        return protectedLine ? line.replace(/[^\r\n]/g, ' ') : line;
+      });
+      var runs = /`+/g, match, cursor = 0, output = '';
+      while ((match = runs.exec(masked))) {
+        var slashes = /\\*$/.exec(masked.slice(0, match.index))[0].length;
+        if (slashes % 2) continue;
+        var close, end = null, search = /`+/g;
+        search.lastIndex = runs.lastIndex;
+        while ((close = search.exec(masked))) {
+          if (close[0].length === match[0].length) { end = search.lastIndex; break; }
+        }
+        if (end === null) continue;
+        output += masked.slice(cursor, match.index) + masked.slice(match.index, end).replace(/[^\r\n]/g, ' ');
+        cursor = end; runs.lastIndex = end;
+      }
+      return output + masked.slice(cursor);
+    }
+    function jobEscapeContractTags(text) {
+      var mask = jobCodeMask(text);
+      return text.replace(/</g, function (char, offset) { return mask[offset] === '<' ? '&lt;' : char; });
+    }
+    function jobResultSections(text) {
+      var mask = jobCodeMask(text), tags = /<(\/)?(summary|changes|verification)>/g;
+      var candidates = mask.match(/<\/?(?:summary|changes|verification)\b[^>\r\n]*(?:>|$)/g) || [];
+      if (candidates.some(function (tag) { return !/^<\/?(?:summary|changes|verification)>$/.test(tag); })) return null;
+      var token, open = null, seen = {}, sections = [], cursor = 0;
+      while ((token = tags.exec(mask))) {
+        var start = token.index, end = tags.lastIndex;
+        if (!token[1]) {
+          if (open || seen[token[2]]) return null;
+          // 开标签必须独占行，或与闭标签同行且该行没有别的正文。
+          if (!/^ {0,3}$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start))) return null;
+          open = { name: token[2], start: start, content: end };
+        } else {
+          if (!open || open.name !== token[2]) return null;
+          var lineEnd = text.indexOf('\n', end);
+          if (!/^[ \t\r]*$/.test(text.slice(end, lineEnd < 0 ? text.length : lineEnd))) return null;
+          var openingTail = text.slice(open.content, text.indexOf('\n', open.content) < 0 ? text.length : text.indexOf('\n', open.content));
+          if (text.slice(open.content, start).indexOf('\n') >= 0 && (!/^[ \t\r]*$/.test(openingTail) || !/^ {0,3}$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start)))) return null;
+          if (open.start > cursor) sections.push({ name: 'other', text: text.slice(cursor, open.start), raw: text.slice(cursor, open.start) });
+          sections.push({ name: open.name, text: text.slice(open.content, start), raw: text.slice(open.start, end) });
+          seen[open.name] = true; cursor = end; open = null;
+        }
+      }
+      if (open || !sections.length) return null;
+      if (cursor < text.length) sections.push({ name: 'other', text: text.slice(cursor), raw: text.slice(cursor) });
+      return sections;
+    }
+    // ── 移植自主工作区（0.13.25）的宽容契约标签处理，用于 jobResultSections 严格切分失败时兜底 ──
+    /** 整行只有一对同行契约：`<summary>结论</summary>` → 标题 + 正文。 */
+    var JOB_INLINE_PAIR = /^ {0,3}<(summary|changes|verification)>([\s\S]*)<\/\1>[ \t]*$/;
+    // omitHtml 会吞掉 HTML 块及其正文；代码外的 < 一律作为可见文本送入安全渲染器。
+    // 反引号必须同长度配对，双反引号代码中的单反引号也原样保留。
+    // 逐行转义：只处理本行；跨行行内代码（如 `多行\n<summary>…</summary>\n代码`）由调用方
+    // 依据整篇遮罩整行放行，与 jobEscapeContractTags 保持同一口径。
+    function jobEscapeContractLine(line) {
+      return line.replace(/</g, '&lt;');
+    }
+    // 遮罩版：命中围栏外跨行行内代码的 `<` 保持原样，其余照常转义。
+    function jobEscapeContractLineMasked(line, maskLine) {
+      if (!maskLine || maskLine.length !== line.length) return jobEscapeContractLine(line);
+      return line.replace(/</g, function (char, offset) {
+        return maskLine[offset] === '<' ? '&lt;' : char;
+      });
+    }
+    // 转换围栏外契约标签：独占行完整配对的转标题，同行配对转标题+正文，
+    // 未配对 / 嵌套 / 混杂的只转义标签本身 —— 三种情况下正文都必须可见，也不执行 raw HTML。
+    function jobContractMarkdown(text) {
+      var lines = text.split(/\r?\n/), fence = null, open = null, pairs = [], invalid = false, fenced = [], consumed = [];
+      // 整篇遮罩按同一换行切分，行数与 lines 一致，逐行偏移即可对齐。
+      var masks = jobCodeMask(text).split(/\r?\n/);
+      lines.forEach(function (line, i) {
+        var f = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+        if (f) {
+          var marker = f[2][0];
+          fenced[i] = true;
+          if (fence) { if (marker === fence.marker && f[2].length >= fence.size && /^\s*$/.test(f[3])) fence = null; }
+          else if (marker !== '`' || f[3].indexOf('`') < 0) fence = { marker: marker, size: f[2].length };
+          return;
+        }
+        if (fence) { fenced[i] = true; return; }
+        var tag = /^ {0,3}<(\/)?(summary|changes|verification)>[ \t]*$/.exec(line);
+        if (!tag) return;
+        // 该标签若落在围栏外跨行行内代码里，就不是结构标签（与 jobResultSections 的遮罩同口径）。
+        var tagMask = masks[i];
+        if (tagMask && tagMask.length === line.length && tagMask[line.indexOf('<')] !== '<') return;
+        if (!tag[1]) { if (open) invalid = true; else open = { name: tag[2], index: i }; }
+        else if (!open || open.name !== tag[2]) invalid = true;
+        else { pairs.push({ name: open.name, start: open.index, end: i }); open = null; }
+      });
+      // 独占行配对完整才升级为标题；否则（错配 / 嵌套 / 未关闭）退回标签转义，内容照旧可见。
+      if (!invalid && !open && pairs.length > 0) {
+        pairs.forEach(function (p) {
+          lines[p.start] = '\n## ' + JOB_TITLES[p.name] + '\n';
+          lines[p.end] = '';
+          consumed[p.start] = true;
+          consumed[p.end] = true;
+        });
+      }
+      return lines.map(function (line, i) {
+        if (fenced[i]) return line;
+        // 遮罩行必须与源码行等长才可用于偏移判定，否则退回「全部转义」的安全侧。
+        var maskLine = masks[i] && masks[i].length === line.length ? masks[i] : null;
+        // 该行的起始标签若已被遮罩（落在跨行行内代码里），就不再当同行契约处理。
+        var lt = line.indexOf('<');
+        var tagFree = !(maskLine && maskLine.length === line.length && lt >= 0 && maskLine[lt] !== '<');
+        var m = consumed[i] || invalid || open || !tagFree ? null : JOB_INLINE_PAIR.exec(line);
+        if (m) {
+          // 正文起点 = 行内第一个 `>` 之后；遮罩按同一偏移切片，长度不符则退回全转义。
+          var bodyAt = line.indexOf('>') + 1;
+          var bodyMask = maskLine ? maskLine.slice(bodyAt, bodyAt + m[2].length) : null;
+          return '\n## ' + JOB_TITLES[m[1]] + '\n\n' + jobEscapeContractLineMasked(m[2], bodyMask && bodyMask.length === m[2].length ? bodyMask : null);
+        }
+        return jobEscapeContractLineMasked(line, maskLine);
+      }).join('\n');
+    }
+    function jobResultMarkdown(text) {
+      var sections = jobResultSections(text);
+      return sections ? sections.map(function (part) {
+        return (JOB_TITLES[part.name] ? '\n## ' + JOB_TITLES[part.name] + '\n\n' : '') + jobEscapeContractTags(part.text);
+      }).join('') : jobContractMarkdown(text);
+    }
+
+    // 非文本不送 Markdown。保底读取内容的叶子值，不 stringify 宿主实时对象。
+    function jobResultLeaves(value, seen) {
+      if (value == null || typeof value !== 'object') return String(value == null ? '' : value);
+      seen = seen || new Set();
+      if (seen.has(value)) return '[循环引用]';
+      seen.add(value);
+      var result = Object.keys(value).filter(function (key) { return typeof value[key] !== 'function'; }).map(function (key) {
+        return key + ': ' + jobResultLeaves(value[key], seen);
+      }).join('\n');
+      seen.delete(value);
+      return result;
+    }
+    function jobResultModel(props) {
+      var block = props.block || {}, content = block.content;
+      var textual = props.phase === 'result' && Array.isArray(content) && content.length > 0 && content.every(function (part) { return part && part.type === 'text' && typeof part.text === 'string'; });
+      var raw = textual ? content.map(function (part) { return part.text; }).join('\n') : (content === undefined ? '' : jobResultLeaves(content));
+      var call = block.call || block;
+      var args = typeof call.argsRaw === 'string' ? call.argsRaw : '';
+      var status = block.isError ? '错误' : props.phase === 'preparing' ? '准备中' : props.phase === 'start' ? '运行中' : '已返回';
+      // 宿主 statusLine() 在正文末尾追加这一独占行；原文仍完整保留。
+      var trailer = textual ? /\n(\[status: (running|stopping|completed|succeeded|failed|cancelled|killed|error)(?:, [^\r\n]*)?\])$/.exec(raw) : null;
+      var body = trailer ? raw.slice(0, trailer.index) : raw;
+      var errorText = block.error === undefined ? '' : jobResultLeaves(block.error);
+      var statuses = { running: '运行中', stopping: '停止中', completed: '已完成', succeeded: '已成功返回', failed: '失败', cancelled: '已取消', killed: '已终止', error: '错误' };
+      if (trailer && !block.isError) status = statuses[trailer[2]];
+      if (errorText) status = '错误';
+      return { raw: raw, body: body, textual: textual, args: args, status: status, trailer: trailer ? trailer[1] : '', error: !!block.isError || !!errorText || !!(trailer && /^(failed|error)$/.test(trailer[2])),
+        errorText: errorText, sections: textual ? jobResultSections(body) : null,
+        markdown: textual ? jobResultMarkdown(body) : '', phase: props.phase };
+    }
+    function JobOutputView(props) {
+      var model = jobResultModel(props), h = React.createElement;
+      var labels = { code: { copyLabel: '复制', copiedLabel: '已复制', toolbarLabels: { codeLabel: '代码', wrapLabel: '换行', unwrapLabel: '取消换行' } }, footnotes: '脚注' };
+      var canMarkdown = model.textual && !!JobMarkdownText && model.markdown.trim() !== '';
+      var emptyText = props.phase === 'result' ? '（空结果）' : '等待任务结果…';
+      function markdown(text) {
+        return h('div', { className: 'job-markdown' }, h(JobMarkdownText, { text: text, streaming: false, omitHtml: true, labels: labels }));
+      }
+      function disclosure(title, child) {
+        return h('details', { className: 'job-disclosure' }, h('summary', null, title), child);
+      }
+      var parts = model.sections ? model.sections.filter(function (part) { return part.name !== 'other' || part.text.trim(); }) : null;
+      // 摘要跨顶部；其余区块保留源顺序，未归类正文（包括风险）默认可见。
+      if (parts) parts = parts.filter(function (part) { return part.name === 'summary'; }).concat(parts.filter(function (part) { return part.name !== 'summary'; }));
+      return h('section', { className: 'cohub-job-result', 'data-error': String(model.error), 'aria-label': '任务结果' },
+        h('header', { className: 'job-header' }, h('strong', null, '任务结果'), h('span', { className: 'job-status', role: 'status' }, model.status + ' · ' + model.raw.length + ' 字符'),
+          props.inspect ? h('button', { type: 'button', onClick: props.inspect }, '检查调用') : null),
+        model.errorText ? h('pre', { role: 'alert', className: 'job-original job-error' }, model.errorText) : null,
+        model.trailer ? h('p', { className: 'job-status' }, model.trailer) : null,
+        canMarkdown ? (parts ? h('div', { className: 'job-grid' }, ...parts.map(function (part, index) {
+          return h('section', { key: index, className: 'job-part job-part-' + part.name, 'aria-label': JOB_TITLES[part.name] || '其他正文' },
+            h('h3', null, JOB_TITLES[part.name] || '其他正文'), markdown(jobEscapeContractTags(part.text)));
+        })) : markdown(model.markdown)) : h('div', null,
+          h('p', { className: 'job-status' }, !JobMarkdownText && model.textual ? '安全 Markdown 组件不可用，已显示完整原文。' : model.textual ? '暂无正文，已显示完整原文。' : '原始结果'),
+          h('pre', { className: 'job-original', style: { display: 'block' } }, model.raw.trim() ? model.raw : emptyText)),
+        disclosure('完整正文', canMarkdown ? markdown(model.markdown) : h('pre', { className: 'job-original' }, model.body)),
+        disclosure('完整原文', h('pre', { className: 'job-original' }, model.raw)),
+        model.args ? disclosure('调用参数', h('pre', { className: 'job-original' }, model.args)) : null);
+    }
+    function registerJobOutputView(ctx) {
+      ctx.effect(function () {
+        if (typeof document === 'undefined') return;
+        var style = document.createElement('style'); style.textContent = JOB_OUTPUT_CSS; document.head.appendChild(style);
+        return function () { style.remove(); };
+      }, 'cohub: job output styles');
+      // inject 负责 seat 生命周期；返回 register disposer，卸载时恢复原生注册。
+      return ctx.slots.inject('tool.call.toolview', function () {
+        return ctx.slots.register({ name: 'tool.call.toolview', key: 'job_output', priority: JOB_OUTPUT_PRIORITY }, JobOutputView);
+      });
+    }
+
+    // BEGIN COMPACT_CONFIRMATION
+    // END COMPACT_CONFIRMATION
+
     /* ────────────────────────────────────────────────────────────────
      * CoHub 代理设置页（DSH 0.2.1）
      *
@@ -36,11 +274,11 @@ window.__ModuleLoader__.load({
      *        scope.mutate(ops, expectedRevision) → Promise<boolean>
      *        scope.subscribe(fn) → () => void
      *      数组字段整体替换，所以一次 mutate 提交完整 skills 数组。
-     *   3. 模型目录走 ctx.remote.session.modelCatalog()（{ ok, value }），
+     *   3. 模型目录走 remote.models.catalog()，旧版走 remote.session.modelCatalog()（{ ok, value }），
      *      value.groups = [{ id, name, models: [{ id, name, reasoning? }] }]；必须判 .ok。
      *      reasoning = { efforts: [{ id, name }], defaultEffort? }（dsh-llm LlmModelReasoningInfo），
      *      不支持的模型整个 reasoning 字段缺失（不是空数组）→ 推理强度下拉禁用。
-     *      目录变化订阅 ctx.remote.$on("llm/adapters-updated", fn)。
+     *      目录变化订阅 llm/adapters-updated 和 llm/models-updated。
      *   4. slot 的 inject 返回 { hooks: { <name>: <observable> }, ...props }，
      *      渲染器把 observable 绑成 props.use<Name>(selector)；
      *      observable 只需 { getSnapshot(), subscribe(fn) }（uSES 语义，
@@ -55,7 +293,13 @@ window.__ModuleLoader__.load({
     /** 左侧导航位置：插在「模型」(10) 与「插件」(15) 之间。 */
     var SECTION_ORDER = 12;
 
-    var inject = ["slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms"];
+    // uiSession 不在宿主 0.2.2-rc.5 的 client 服务表里：把它列进 inject 会让整个客户端插件
+    // 因依赖缺失而不实例化（设置页与「上下文整理」入口一起消失）。本模块不使用它的任何能力。
+    // T2：内核客户端不再内联办公室——已移除 sidebarRightTabs / sidebarRight 两个仅办公室使用的
+    // 可选宿主服务依赖；办公室面板 / 右栏类型 / slot / 关闭钩子由 T3 迁到独立办公室插件后在那里注入。
+    var inject = [
+      "slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms", "sessions",
+    ];
 
     /** src/skills.ts 中 COHUB_SKILLS 的真实清单与顺序。 */
     var SKILL_NAMES = [
@@ -131,6 +375,7 @@ window.__ModuleLoader__.load({
       "skill.co-cordis": "Cordis 插件",
       tabTeams: "团队",
       tabRoles: "角色",
+      // 列表里有会话、用户还没选：这不是「没有会话」，文案必须给出可操作信息与总数。
       rolesTabHint: "先在这里建角色，再到「团队」里勾选",
       rolesTitle: "角色库",
       rolesDescription: "先在这里建角色，再到团队里勾选为成员。保存后运行时注册器约 1 秒内热加载，无需重启。",
@@ -1839,11 +2084,14 @@ window.__ModuleLoader__.load({
       catalogStatus: "loading",
       catalogError: "",
       roles: [],
+      savedRoles: [],
+      savedOverrides: [],
       rolesDirty: false,
       rolesSaved: false,
       rolesFailed: false,
       roleErrors: [],
       teams: [],
+      savedTeams: [],
       activeTeam: "",
       teamsDirty: false,
       teamsSaved: false,
@@ -2119,6 +2367,8 @@ window.__ModuleLoader__.load({
           catalogStatus: catalogStatus,
           catalogError: catalogError,
           roles: rolesDraft !== null ? rolesDraft.rows : currentRoles(),
+          savedRoles: currentRoles(),
+          savedModelRows: currentRows(),
           rolesDirty: rolesDraft !== null,
           rolesSaved: rolesSaved,
           rolesFailed: rolesFailed,
@@ -2127,10 +2377,12 @@ window.__ModuleLoader__.load({
           rolePicker: rolePicker,
           roleSearch: roleSearch,
           overrides: currentOverrides(),
+          savedOverrides: currentOverrides(),
           builtinEdit: builtinEdit,
           builtinEditNotice: builtinEditNotice,
           builtinEditNoticeName: builtinEditNoticeName,
           teams: teamsDraft !== null ? teamsDraft.rows : currentTeams(),
+          savedTeams: currentTeams(),
           activeTeam: currentActiveTeam(),
           teamsDirty: teamsDraft !== null,
           teamsSaved: teamsSaved,
@@ -2163,6 +2415,7 @@ window.__ModuleLoader__.load({
           && left.catalogStatus === right.catalogStatus
           && left.catalogError === right.catalogError
           && left.roles === right.roles
+          && left.savedRoles === right.savedRoles
           && left.rolesDirty === right.rolesDirty
           && left.rolesSaved === right.rolesSaved
           && left.rolesFailed === right.rolesFailed
@@ -2171,10 +2424,12 @@ window.__ModuleLoader__.load({
           && left.rolePicker === right.rolePicker
           && left.roleSearch === right.roleSearch
           && left.overrides === right.overrides
+          && left.savedOverrides === right.savedOverrides
           && left.builtinEdit === right.builtinEdit
           && left.builtinEditNotice === right.builtinEditNotice
           && left.builtinEditNoticeName === right.builtinEditNoticeName
           && left.teams === right.teams
+          && left.savedTeams === right.savedTeams
           && left.activeTeam === right.activeTeam
           && left.teamsDirty === right.teamsDirty
           && left.teamsSaved === right.teamsSaved
@@ -2201,13 +2456,51 @@ window.__ModuleLoader__.load({
       function onScopeChange() {
         if (disposed) return;
         // 自己的写入进行中不做冲突判定：revision 变化正是本次写入引起的。
-        if (!saving && (draft !== null || rolesDraft !== null)) {
+        if (!saving && (draft !== null || rolesDraft !== null || teamsDraft !== null)) {
           var snapshot = readScope();
           if (draft !== null && snapshot.revision !== draft.revision) conflicted = true;
           if (rolesDraft !== null && snapshot.revision !== rolesDraft.revision) conflicted = true;
           if (teamsDraft !== null && snapshot.revision !== teamsDraft.revision) conflicted = true;
         }
         publish();
+      }
+
+      /**
+       * 统一的草稿提交器：saving 互斥 + revision 预期 + 失败结算。
+       * configForms 把 settings/conflict 折叠成 false 并 recover 刷新快照；
+       * 落败后回读快照，revision 已变则判定冲突（保留草稿，提示冲突而非笼统失败）。
+       */
+      function commitDraft(path, value, expected, onAccepted, onFailed) {
+        saving = true;
+        publish();
+        var request;
+        try {
+          request = scope.mutate([{ op: "set", path: [path], value: value }], expected);
+        } catch (error) {
+          saving = false;
+          onFailed();
+          publish();
+          return Promise.resolve(false);
+        }
+        return Promise.resolve(request).then(function (accepted) {
+          if (disposed) return false;
+          saving = false;
+          if (accepted === true) {
+            onAccepted();
+          } else if (expected !== undefined && readScope().revision !== expected) {
+            conflicted = true;
+          } else {
+            onFailed();
+          }
+          publish();
+          return accepted === true;
+        }, function () {
+          if (disposed) return false;
+          saving = false;
+          onFailed();
+          publish();
+          return false;
+        });
       }
 
       function beginDraft() {
@@ -2373,41 +2666,17 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = draft.revision;
-        var next = rowsToSkills(draft.rows);
-        saving = true;
+        var current = draft;
         saved = false;
         failed = false;
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["skills"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          failed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            draft = null;
-            conflicted = false;
-            failed = false;
-            saved = true;
-            lastValue = undefined;
-          } else {
-            failed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("skills", rowsToSkills(current.rows), current.revision, function () {
+          draft = null;
+          conflicted = false;
+          failed = false;
+          saved = true;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           failed = true;
-          publish();
-          return false;
         });
       }
 
@@ -2730,41 +2999,17 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = rolesDraft.revision;
-        var next = rolesToCustomRoles(rolesDraft.rows);
-        saving = true;
+        var current = rolesDraft;
         rolesSaved = false;
         rolesFailed = false;
         roleErrors = [];
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["customRoles"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          rolesFailed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            rolesDraft = null;
-            rolesFailed = false;
-            rolesSaved = true;
-            lastValue = undefined;
-          } else {
-            rolesFailed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("customRoles", rolesToCustomRoles(current.rows), current.revision, function () {
+          rolesDraft = null;
+          rolesFailed = false;
+          rolesSaved = true;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           rolesFailed = true;
-          publish();
-          return false;
         });
       }
 
@@ -3223,43 +3468,19 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = teamsDraft.revision;
-        var next = teamsToConfig(teamsDraft.rows, rolesNow);
-        saving = true;
+        var current = teamsDraft;
         teamsSaved = false;
         teamsFailed = false;
         teamErrors = [];
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["teams"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          teamsFailed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            teamsDraft = null;
-            teamsFailed = false;
-            teamsSaved = true;
-            teamsNotice = "";
-            teamMemberNotice = null;
-            lastValue = undefined;
-          } else {
-            teamsFailed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("teams", teamsToConfig(current.rows, rolesNow), current.revision, function () {
+          teamsDraft = null;
+          teamsFailed = false;
+          teamsSaved = true;
+          teamsNotice = "";
+          teamMemberNotice = null;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           teamsFailed = true;
-          publish();
-          return false;
         });
       }
 
@@ -3273,10 +3494,16 @@ window.__ModuleLoader__.load({
         var remote = ctx && ctx.remote;
         var request;
         try {
-          if (!remote || !remote.session || typeof remote.session.modelCatalog !== "function") {
-            throw new Error("remote.session.modelCatalog is unavailable");
+          // 0.2.2-rc.1 没有 remote.models，列入 inject 会阻止整个插件启动。
+          // Cordis 的 ctx.get 允许按需读取未声明为必需依赖的服务。
+          var modelsRemote = ctx && typeof ctx.get === "function" ? ctx.get("remote.models") : remote && remote.models;
+          if (modelsRemote && typeof modelsRemote.catalog === "function") {
+            request = modelsRemote.catalog();
+          } else if (remote && remote.session && typeof remote.session.modelCatalog === "function") {
+            request = remote.session.modelCatalog();
+          } else {
+            throw new Error("remote.models.catalog and remote.session.modelCatalog are unavailable");
           }
-          request = remote.session.modelCatalog();
         } catch (error) {
           catalogStatus = "error";
           catalogError = messageOf(error);
@@ -3341,14 +3568,14 @@ window.__ModuleLoader__.load({
         }
         var remote = ctx && ctx.remote;
         if (remote && typeof remote.$on === "function") {
-          try {
-            var offCatalog = remote.$on("llm/adapters-updated", function () {
-              loadCatalog();
-            });
-            if (typeof offCatalog === "function") disposers.push(offCatalog);
-          } catch (error) {
-            /* 事件订阅失败只影响目录自动刷新，不阻断页面 */
-          }
+          ["llm/adapters-updated", "llm/models-updated"].forEach(function (event) {
+            try {
+              var offCatalog = remote.$on(event, loadCatalog);
+              if (typeof offCatalog === "function") disposers.push(offCatalog);
+            } catch (error) {
+              /* 旧版可能未转发全部事件，不影响其余订阅和首次加载。 */
+            }
+          });
         }
         publish();
         loadCatalog();
@@ -3559,7 +3786,7 @@ window.__ModuleLoader__.load({
         ".cohub-lead-picker{display:flex;flex-direction:column;gap:4px;min-width:0;}",
         ".cohub-preview{display:flex;flex-direction:column;gap:6px;}",
         ".cohub-preview-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}",
-        ".cohub-persona-preview{max-height:260px;overflow:auto;white-space:pre-wrap;margin:0;}"
+        ".cohub-persona-preview{max-height:260px;overflow:auto;white-space:pre-wrap;margin:0;}",
       ].join("\n");
       var tag = document.createElement("style");
       tag.dataset.plugin = "dsh-cohub";
@@ -5205,7 +5432,9 @@ window.__ModuleLoader__.load({
 
     /* ── 插件体 ───────────────────────────────────────────────────── */
 
-    function apply(ctx) {
+    function apply(ctx, integrations) {
+      installCompactConfirmation(ctx, require);
+      registerJobOutputView(ctx);
       ctx.effect(function () {
         return ctx.locale.register(NS, { zh: zh, en: en });
       }, "cohub: settings dictionaries");
@@ -5222,7 +5451,9 @@ window.__ModuleLoader__.load({
       }
 
       var controller = buildSkillsController(ctx, scope);
-
+      // T2：内核客户端不再内联办公室——不再创建办公室作用域（global / per-session）、不再接线
+      // 办公室 bridge / controller、不再注册办公室面板与右栏。办公室面板/右栏由 T3 的独立插件负责，
+      // 其数据通过内核公开服务 cohubLifecycle 订阅；本文件仅保留设置页（skills 控制器）与通用视图。
       ctx.effect(function () {
         return controller.start();
       }, "cohub: agent model settings wiring");
@@ -5349,6 +5580,10 @@ window.__ModuleLoader__.load({
         return ctx.locale.bind(NS)("nav");
       };
 
+      // T2：内核客户端不再注册办公室面板（main / sidebar.panellist）、右栏类型
+      // （sidebarRightTabs.register）、右栏内容 slot（sidebar.right.pane.tab）与关闭钩子
+      // （sidebarRight.registerCloseHandler）。相关组件与纯函数仍保留在本文件中供 T3 迁出；
+      // 这里只保留内核自己的设置页 settings.section 注册。
       ctx.slots.inject("settings.section", function () {
         return ctx.slots.register({
           name: "settings.section",
@@ -5365,6 +5600,16 @@ window.__ModuleLoader__.load({
     exports.inject = inject;
     // 纯函数契约（仅 test/client-runtime-0.2.ts 断言用；宿主不读）。
     exports.__internals = {
+      jobResultMarkdown: jobResultMarkdown,
+      // 以下三个仅为定向回归（test/job-output-contract.mjs）断言契约标签分层用；宿主不读。
+      jobResultSections: jobResultSections,
+      jobEscapeContractTags: jobEscapeContractTags,
+      jobContractMarkdown: jobContractMarkdown,
+      jobResultModel: jobResultModel,
+      JobOutputView: JobOutputView,
+      registerJobOutputView: registerJobOutputView,
+      JOB_OUTPUT_PRIORITY: JOB_OUTPUT_PRIORITY,
+      JOB_OUTPUT_CSS: JOB_OUTPUT_CSS,
       normalizeTab: normalizeTab,
       rowsFromSkills: rowsFromSkills,
       rowsToSkills: rowsToSkills,

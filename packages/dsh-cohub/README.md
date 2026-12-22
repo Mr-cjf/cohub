@@ -1,20 +1,40 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.25**；完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.13.38**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
+
+## 后台结果与等待方式
+
+`job_output` 的工具详情默认按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」。勾选「显示原文」可查看完整返回文本和状态。空结果、错误和其它后台任务也保留可读展示。
+
+后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮。完成通知和空闲唤醒由宿主及其配置决定；通知已带完整正文时直接使用，缺少正文才非阻塞读取一次 `job_output`。避免反复查询状态；用户要求进度、通知缺失恢复或明确阻塞依赖时仍可手动读取。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
+
+每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
+
+## 会话内上下文整理确认
+
+会话标题栏的「上下文整理」可随时重开专用弹窗。服务端返回 `offer` 时，同一会话同一 epoch 仅自动提示一次，claim/dismiss 由服务端持久化；切换会话不会中断任务。弹窗只显示最近一次真实压力 tokens（含缓存命中）和已配置阈值，未知数值隐去，不显示百分比或固定 272K。此提示与宿主原生 auto 压缩策略独立。
+
+原生 provider 的「压缩并继续」走 CoHub RPC 的真实压缩动作；Billion Context 的「请求 Billion Context 压缩」先准备并预览短请求，再提示「会增加一次模型调用，是否发送」。第二次点击「填入当前会话草稿」前重读并核验源会话、nonce、epoch、provider 指纹和 idle；切换会话或配置后旧请求失效。当前 SDK 的 `SessionInput.submit(mode?, source?)` 返回 `void`，无法可靠确认提交，因此使用 `conversation.input.requestDraftInitialization(binding, { prompt, whenDraftExists: "keep" })`，仅 `applied` 标记已填稿，由用户自行发送；已有草稿保留，失败保留请求，取消不调用模型。界面不会把待发送请求或模型文字回复标成已发送、已压缩；压缩结果须以实际 compress 工具结果或 ACP 状态核验。不可用 provider 禁止压缩并显示原因。
+
+「生成交接后新会话」仍先展示已完成交接稿，供预览、复制，第二次点击才创建会话并填入草稿。无可信稿件时可手动填写和复制。新会话保留源工作目录与源会话，预设由宿主默认策略决定。
 
 ## 快速开始
 
 ### 1. 前置条件
 
-宿主 DSH ≥ `0.2.2-rc.1`（`@deepseek-ai/dsh-*` peer 依赖声明为 `^0.2.2-rc.1`，等价于 `>=0.2.2-rc.1 <0.3.0-0`；低于此版本时 npm 会因 peer 冲突拒绝安装，属预期行为）。不支持 DSH 0.1，以及 0.2.0 / 0.2.1 系列。
+支持的 DSH 版本范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2`。`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖使用相同范围。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
-- `0.2.2-rc.1` 是 prerelease，版本走 npm dist-tag `next`（2026-11-04 发布）；宿主自身要求 **Node ≥ 24.9.0**（`engines.node`），本地构建/运行前请先对齐 Node 版本。本包不单独声明 `engines.node`，Node 门槛以宿主为准。
+- Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
 
 ### 2. 安装
+
+桌面版在插件管理中安装或更新 `dsh-cohub`。如果升级到 DSH `0.3.0-rc.2` 后只剩内置预设，请将插件更新到 `0.13.36` 或更高的兼容版本，按宿主提示重新加载。
+
+Web 版使用以下命令安装。
 
 ```bash
 dsh plugin --profile web add dsh-cohub
@@ -41,19 +61,21 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ### 3. 选择工作模式
 
-- **`co-orchestrator`**：纯调度，自己不动手，只委派子代理——适合长链调度、多模型共识。
-- **`cohub-cordis`**：标准模式全工具面 + 中文身份 + 组合创作技能——适合直接动手、插件开发。
-- preset 在会话首个 turn 后即锁定，切换需新建会话。
+- **开发团队**（`co-orchestrator`）由主代理调度专职子代理，适合软件开发、代码审查和多模型共识。
+- **写作团队**（`cohub-team-writing`）负责提纲、撰写和编辑。
+- 标为「内部」的预设由 CoHub 自动使用。会话首次发送消息后，切换预设需要新建会话。
+
+## 办公室视图（Office）
+
+办公室视图已拆成独立插件 [`packages/dsh-cohub-office`](../dsh-cohub-office/README.md)，随宿主另行安装
+（`cordis.patch.yml` 插入 `id: cohub-office`）。内核不依赖它，也不内联其素材与客户端代码：未安装时
+主视图与会话右侧栏都不出现办公室入口，其余功能不受影响。
 
 完整说明见下文「工作模式与 preset」。
 
 ### 4. 验证安装
 
-重启 DSH 后确认三点：
-
-1. 技能列表中能看到全部 `co-*` / cohub 相关技能；
-2. 设置页出现「CoHub 代理模型」区块；
-3. preset 选择器里能看到 `co-orchestrator` 与 `cohub-cordis`；若看不到，说明 preset 未安装，见下文「工作模式与 preset」的手动兜底步骤。
+插件加载后，打开「设置 → CoHub 代理」查看团队。在「设置 → Agent 预设 → 自定义」中，默认配置会显示两个团队和五个内部预设。新建会话即可选择「开发团队」或「写作团队」。如果只看到内置模式，请先在插件管理中检查 CoHub 是否启用，以及宿主是否报告版本不兼容。
 
 ### 5. 首次调用
 
@@ -69,11 +91,17 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ### co-orchestrator（纯调度）
 
-`presets/co-orchestrator/` 提供调度者主代理身份（persona + 调度工具面：subagent/fork/workflow/skill/todo/jobs/ask-user/goal + compaction）。
+`co-orchestrator` 负责拆分任务、委派、跟踪进度和验收。开发团队、写作团队和自定义团队的纯调度队长都可以维护任务面板。
 
-**自动安装**：本包在 `apply` 时会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset）。`dsh plugin --profile web add dsh-cohub` 装完重启后，即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
+- 查看附件、查证或改动文件时，队长用 `delegate` 派给一名队员，多项独立任务用 `delegate_batch` 并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
+- 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
+- 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
+- 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用，CoHub 的委派返回提醒与收尾闸门优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
+- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/todo-nudge.ts` 委派返回后提醒回写；`src/todo-gate.ts` turn-stopping 收尾门禁（仅 Todo 面板且残留 `in_progress` 时）；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化。
 
-若 preset 未出现（例如本地源码开发、或想手动摆放），可兜底执行：
+**自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
+
+若本地开发工具需要预设的目录副本，可用以下命令复制。此操作无法解决宿主拒绝加载插件的问题。
 
 ```bash
 mkdir -p ~/.dsh/.agent-presets/co-orchestrator
@@ -87,7 +115,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包 peer 要求的 `^0.2.2-rc.1` 已涵盖该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧「绝不亲自操作文件」继续由 co-orchestrator 技能在提示词层约束（与 OpenCode 原版一致）。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -123,6 +151,8 @@ DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate` / 
 因此「只读代理不写文件」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
 手动 `subagent` 委派时也可显式指定这两个 preset 之一，但常规链路无需关心。
 
+**档位独立、失败不降级（0.13.32）**：`delegate` / `delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、只读父、取不到 preset 身份的父，以及**只读任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让只读任务凭空多出写盘权限——两者都不做静默降级。
+
 ### 内部预设
 
 `cohub-subagent-*` 与 `cohub-cordis` 是 cohub 派发子代理时自动挂载的内部工具集，不是给用户手动选择的模式。它们出现在 Agent 预设列表中是因为 DSH 未提供 preset 隐藏机制；名称以「内部 ·」开头、`order: 900` 沉底。手动选中会让会话以子代理身份运行，失去编排能力。
@@ -142,6 +172,15 @@ co-editor（事实/逻辑/标点审校，只读）
 > `test/unit.ts` 断言的正是这份名单（逐个列出，不写死总数），改动技能清单需同步 `scripts/generate-skills.ts` 与测试。
 
 ## 使用
+
+### 后台批量派发（`delegate_batch` + `background: true`）
+
+`delegate_batch` 默认等整批结果返回。加顶层 `background: true` 后语义改为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
+
+- 结果用 `job_output` 取，取消用 `job_kill`；后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
+- 失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
+- 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
+- 前台批量行为不变（`background` 缺省 `false`，不传即旧行为）。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（并行 subagent）→ co-planner 方案 → 审核 → 执行 → 验证
@@ -297,6 +336,49 @@ skills:
 - 空串与纯空白视为「未配置」（官方设置页清空文本字段会写回 `""`）。
 - 本字段可选、无默认值：不配置时解析结果不含该键，官方表单也不会把默认档写回每条路由。
 
+### Graphify 代码图（可选，默认关闭）
+
+把代码库建成可查询的图，让子代理先按语义定位入口再读文件，而不是从头 grep。**默认关闭**（`enabled: false`）——关闭时不 spawn 子进程、不建图、不 watch、不装依赖，行为与未接入时逐字一致。
+
+**前置（本机自备，插件不代装）**：Python 包 `graphifyy==0.9.123`（已在 Python 3.12 上实测可用），装出来的可执行文件叫 `graphify`——它是 **Python CLI，不是 npm 包**。
+
+**启用**（profile 的 `cordis.patch.yml`，`cohub` 行内）：
+
+```yaml
+graphify:
+  enabled: true
+  cli: graphify        # 默认值；装在非 PATH 目录时填绝对路径
+```
+
+**工具与权限**（按子代理 preset 分发，主代理与 lead 两个工具都拿不到）：
+
+| 子代理档位 | `cohub_graph_query` | `cohub_graph_refresh` |
+|---|---|---|
+| `ro` / `ro-net`（readonly、readonly-net） | ✓ | — |
+| `rw` / `rw-shell` / `cordis`（write、write-shell、cohub-cordis） | ✓ | ✓ |
+
+- **缺图不必人工建**：`query` 发现确实没有图时，会在授权范围内自动跑一次 AST 首次建图（`extract --code-only --no-cluster --max-workers 1`：单 worker、不做 community 聚类），**同一 workspace 的并发请求共用这一次首建并一起等待**；首建失败 / 超时 / 查询无结果再回退 `grep` / `read`，不阻塞任务。
+- **已有图不会每次查询重建**：集成**不装 watch、不装 git hooks**，也**不跑文档多模态 LLM**，所以图不会自动跟着源码走——源码确实变化、需要新事实时由**写类角色显式 `refresh`**（有图走增量 `update`，无图才首建）。「图存在」不等于「内容最新」。
+- **查询默认不限制并发**：`query` 不设全局并发闸门，多个只读子代理可以同时查；只有建图/刷新受控——同一条 query 触发的首建合并等待，`refresh` 之间互斥（同工程串行、不同工程排队），避免把机器打满。
+- 查询带遍历预算与输出字符上限（`budget` 缺省 800、上限 100000，超出由 CLI 标 TRUNCATED）；查询失败一律回退 grep / read。
+- 图按 `git rev-parse --show-toplevel` 归一后的工程根共享，同一仓库的多个子代理/会话读同一份图（结果里 `coalesced=true` 表示复用了同一次建图）——**不要为每个子代理各建一次图**。
+
+**角色建议与使用策略**（仅 `enabled: true` 时注入；关闭时子代理 prompt 与未接入时逐字节一致）：
+
+| 角色 | 是否注入 | 能力与口径 |
+|---|---|---|
+| `co-explorer` / `co-oracle` / `co-planner`（只读） | ✓ 短提示 | 仅 `cohub_graph_query`；不手动 refresh，缺图首建由插件侧授权完成（query 可触发已授权初始化） |
+| `co-fixer` / `co-designer` / `co-cordis`（读写） | ✓ 短提示 | query + refresh；仅源码确实变化、需要新事实时才显式 refresh |
+| `co-orchestrator` / `co-team-lead` | — | 纯调度不查图（需要图事实请委派子代理） |
+| `co-rule-*` / `co-librarian` / `co-observer` | — | 读规则文件 / 外部研究 / 视觉观察，不查代码图 |
+
+- 上表是**内置默认档位**；若 `roleOverrides` / `customRoles` 改了某角色档位，提示按**委派实际最终档位**（`ResolvedRole.tier`）生成——把写类覆盖成 `ro` 后不会再提示 refresh。档位未知时宁可不注入。
+- 提示是**一段集中短文案**（当前实测写类 209 字符、只读 222 字符，都落在 180–260 字口径内），由 `src/graphify-guidance.ts` 生成；单发 `delegate` 与批发 `delegate_batch` 都经 `buildDelegatePrompt` 注入（同一拼接点），不存在按角色维护的第二份模板。
+- 策略口径是「**优先**用 query 拿小结果」，不是「所有任务都先查图 / 读整图」——后者反而更费 token：已知文件的精确行内容直接 `read`；图命中**不等于**源码最新或完整；索引缺失 / 未建图 / 过期 / 无结果时用 `grep` / `read` 回退。
+- 工具权限仍由子代理 preset 决定（见上表档位），提示本身不扩大任何权限。
+- 实测口径：本仓真实 887 个代码文件首次建图 107.6 秒——**只代表这一仓样本**，换仓库规模不同；**尚无 CPU 占用率与 token 节省的对照实测**，这两个数不要当性能宣传。
+- 交付验证在隔离构建里跑：全量 `npm run build` 会重新生成 `src/skills.ts`、`src/client/role-catalog.data.js` 等既有生成物，覆盖掉当前未入库的修改，因此不需要你为此执行额外命令。
+
 ## 升级与卸载
 
 ### 升级
@@ -317,11 +399,9 @@ skills:
 
 ## 兼容性
 
-宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/dsh-*` peer 声明为 `^0.2.2-rc.1`；`@deepseek-ai/cordis`
-peer `^4.0.1` / `schemastery` peer `^3.18.4` **保持不变**——这两个区间已覆盖宿主内置的 cordis 4.1.0 与
-schemastery 3.19.0（非 prerelease，无 prerelease 元组匹配问题，故不需要随宿主一起抬）。
-测试 devDependencies **精确固定** `4.1.0` / `3.19.0`（与宿主内置一致；`@deepseek-ai/dsh-*` 侧则精确固定
-`0.2.2-rc.1`，与 peer 下限同版）——lock 解析到最新不代表宿主实测，以宿主为准：
+宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0` 和 `^3.19.0`。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页。
+注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
 - **0.1 的 settings namespace 机制已移除**：`installSettingsSection` / `settingsNamespace` 在
   dsh-settings 0.2 已删除。本插件不再注册 `cohub` namespace，改为 Config 的三个动态字段标
@@ -391,7 +471,7 @@ npm run audit -- <sessionDir> [--rules <json>] [--rules-file <path>] [--json <ou
 | 12 个 agent 注册（双重注册 + config hook） | runtime skills（本插件 apply 时注册） |
 | 中文注入 experimental.chat.system.transform | ctx.systemPrompt.section |
 | task 工具 + 并行派发 | DSH 原生 subagent 工具（后台/续聊） |
-| todowrite | DSH 原生 todo_write |
+| todowrite | DSH 原生 Timeline 任务面板，兼容 `todo_write` |
 | Background Job Board（消息注入） | DSH 原生 job board（删除） |
 | ContextEngine 上下文提取 | subagent_fork 继承会话（删除） |
 | council_session 工具 | workflow 并行 + provider/model 覆盖 |
@@ -478,6 +558,7 @@ test/
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）
   preset-schema.ts      preset YAML schema 断言（persona.prefix / 无 text: / 不挂 tool-cordis / 无 tab 缩进）
+  preset-persona-prompt.ts  persona 模板真实插值回归（未知变量 {{cwd}} 必须抛错；修复后模板可装配）
   types/                strict 类型检查入口（runtime-0.2.ts）
 cordis.patch.yml     bundle patch（含 P1/P3 全部 profile 字段示例）
 CHANGELOG.md         变更历史

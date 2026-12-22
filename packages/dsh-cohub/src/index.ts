@@ -22,20 +22,34 @@ import { CUSTOM_ROLE_POLL_MS, createCustomSkillRegistry } from "./custom-skills.
 import { createCouncilTool } from "./council";
 import { createDelegateTool } from "./delegate";
 import { createDelegateBatchTool } from "./delegate_batch.ts";
+// 内核生命周期服务（T2）：版本化公开服务 cohubLifecycle —— 只发布委派生命周期事件与只读配置快照。
+// 内核不再内联办公室：办公室等可选功能由外部插件经 ctx.inject(["cohubLifecycle"], …) 订阅。
+import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
+// 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
+import { installLeadToolGuard } from "./lead-guard.ts";
+import { installCompactConfirmation } from "./compact-confirmation.ts";
+import { DEFAULT_DELEGATION_CONTEXT_CAP, DEFAULT_MAX_MODEL_REQUESTS, registerDelegationBudgetGate, resolveDelegationContextBudget } from "./delegation-context-budget.ts";
 import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   DEFAULT_BATCH_TASK_CHARS,
   DEFAULT_BATCH_TOTAL_CHARS,
   DEFAULT_CONTEXT_WARN_TOKENS,
+  DEFAULT_DIAGNOSTIC_TRAILER_CHARS,
   DEFAULT_DELEGATE_RESULT_CHARS,
   DEFAULT_PARTIAL_BUDGET_CHARS,
   resolveResultBudget,
 } from "./result-budget.ts";
 
 import { DEFAULT_ERROR_CATEGORIES } from "./env-signatures";
+// Graphify 集成（第二包）：只接线，不建图策略。默认 enabled=false，关闭时两个工具仅 when 隐藏。
+import { installGraphifyTools } from "./graphify-tools.ts";
+import {
+  resetGraphifyGuidanceEnabledSource,
+  setGraphifyGuidanceEnabledSource,
+} from "./graphify-guidance.ts";
 
 /**
  * 安全地标记为 volatile（配置热更新）。
@@ -352,13 +366,15 @@ const ResultBudgetConfig = z.object({
   batchTaskMaxChars: z.number().default(DEFAULT_BATCH_TASK_CHARS),
   /** delegate_batch 拼装后总串上限（字符） */
   batchTotalMaxChars: z.number().default(DEFAULT_BATCH_TOTAL_CHARS),
+  /** 回包尾部诊断/运行摘要段上限（字符）；默认 4000，覆盖正常最坏值 */
+  diagnosticTrailerMaxChars: z.number().default(DEFAULT_DIAGNOSTIC_TRAILER_CHARS),
   /** 预算守卫告警阈值（消息体量 tokens）；超过只 warn，绝不阻断 agent loop */
   warnMessageTokens: z.number().default(DEFAULT_CONTEXT_WARN_TOKENS),
 }).default({});
 
 /** delegate 后台 job 模式（background delegate）：默认关闭 = 完全保持前台同步行为。
  *  开启后 delegate spawn 完子代理即把这次运行注册为 DSH 后台 job 并**立即返回 jobId**，
- *  主代理用 job_output({ job_id, wait: true }) 取结果，或等完成时的自动唤醒；
+ *  主代理默认等完成通知，缺正文再非阻塞读一次 job_output；
  *  等待期间可以并行推进其他工作。jobs 服务不可用 / start() 拒绝时自动降级回前台同步，
  *  降级对该次调用完全透明（绝不因后台不可用而失败）。
  *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
@@ -386,8 +402,31 @@ const DelegateSubagentPresetConfig = z.object({
   enabled: z.boolean().default(true),
 }).default({});
 
+/** Graphify 图查询工具集成（第二包）：**默认关闭**，关闭时不 spawn、不建图、不 watch、不装依赖。
+ *  启用后只给「已知子代理 preset」两个工具（见 src/graphify-tools.ts 的权限矩阵）：
+ *    · cohub-subagent-readonly / readonly-net（ro / ro-net）→ 仅 cohub_graph_query；
+ *    · cohub-subagent-write / write-shell / cohub-cordis（rw / rw-shell / cordis）→ query + refresh；
+ *    · 主代理、lead、未知 preset → 一律不暴露（主代理纯调度，不加载图查询）。
+ *  权限判定走 `agentPresets.composedPreset(agent.ctx)` → roles.ts TIER_TO_PRESET 反查，
+ *  不用 role.kind（kind 只表示「能否当团队队长」，与写权限无关）。 */
+const GraphifyConfig = z.object({
+  /** 总开关；缺省 false（默认关闭 = 现有行为逐字不变） */
+  enabled: z.boolean().default(false),
+  /** CLI 名或绝对路径；缺省 graphify（npm 包 graphifyy 装出的可执行文件）。
+   *  仅在 Graphify 装在非 PATH 目录时才需要配；本插件不会自行下载或安装依赖。 */
+  cli: z.string().description("graphify 可执行文件（名或绝对路径）；留空 = 默认 graphify"),
+}).default({});
+
 export const name = "cohub";
 export const inject = ["systemPrompt", "skills", "tools", "sessionProjections", "llm", "subagents"];
+
+/** 250K 自动上下文预算 + 委派准入的配置（用户本轮显式授权；缺省即 250000）。 */
+const DelegationContextBudgetConfig = z.object({
+  enabled: z.boolean().default(true),
+  capTokens: z.number().default(DEFAULT_DELEGATION_CONTEXT_CAP),
+  autoCompact: z.boolean().default(true),
+  maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
+});
 
 export const Config = z.object({
   /** 多模型共识 councillors（M4：非空时注册 council_session 工具） */
@@ -428,7 +467,7 @@ export const Config = z.object({
   /** 子代理结果预算（P1-3）：单次/批单任务/批总量上限与总开关；默认值即生效。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   resultBudget: volatileSchema(ResultBudgetConfig),
-  /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理轮询 job_output。
+  /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理默认等待完成通知。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateBackground: volatileSchema(DelegateBackgroundConfig),
   /** 子代理工具表裁剪（P1-1）：按角色 deny 裁剪，默认开启，失败自动回退全量工具 */
@@ -436,6 +475,9 @@ export const Config = z.object({
   /** 子代理独立精简 preset：按 skill 映射 readonly / write preset，默认开启。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateSubagentPreset: volatileSchema(DelegateSubagentPresetConfig),
+  /** Graphify 图查询集成：默认关闭；启用后按子代理 preset 分权（见 GraphifyConfig 注释）。
+   *  volatile：设置页可改、热生效（when 每次 step 重读，故不需要重挂载）。 */
+  graphify: volatileSchema(GraphifyConfig),
   /** 是否把内置 agent preset 安装/升级到用户 preset root（~/.dsh/.agent-presets/）。
    *  默认 true。设为 false 后本插件不再动该目录（已安装的 preset 不会自动删除，
    *  需要时手动清理 ~/.dsh/.agent-presets/ 下对应目录）。 */
@@ -452,7 +494,10 @@ export const Config = z.object({
    *  该字段仅作旧配置兼容，不再参与派发判定。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。
    *  「该 id 必须存在于 teams」的检查在运行时（schema 只能表达 string）。 */
-  activeTeam: volatileSchema(z.string().default("")),
+  /** 250K 自动上下文预算（用户本轮授权）：父会话当前输入（含 cached / 投影）≥ cap 时 pre-step 自动压缩，
+   *  委派前统一准入（delegate / delegate_batch 单发、批发、前台、后台共用一个 assert）。
+   *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
+  delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
 });
 
 /** 团队的解析后类型（供外部 / 测试引用） */
@@ -613,19 +658,16 @@ export function apply(ctx: any, config: any) {
   //    · 事实源仍是包内 presets/<id>/（preset.yml + agent.cordis.yml），与 patch 声明同源；
   //    · 幂等：注册前先释放同 id 的旧注册（重复 apply / 热重载都不会撞 Duplicate）；
   //    · fail-soft：agentPresets 缺失或单个档位失败只 warn，绝不阻断插件启动；
-  //    · 卸载：effect 的 dispose 里调 unregisterCohubPresets，插件卸载时清干净。
+  //    · 卸载：effect 的 dispose 返回 unregisterCohubPresets 的 Promise，插件卸载时清干净，
+  //      且 cordis 会等待异步句柄（rc.4 的 async disposer）真正完成。
   //    注册是 async 且 apply 是同步的，故用 effect 承载 promise，不阻塞挂载。
   ctx.effect(() => {
     registerCohubPresets(ctx, ctx.logger).catch((error: unknown) => {
       ctx.logger?.warn?.("cohub: 运行时注册档位 preset 失败（忽略，回退到 profile patch 声明）", error);
     });
-    return () => {
-      try {
-        unregisterCohubPresets(ctx, ctx.logger);
-      } catch (error) {
+    return () => unregisterCohubPresets(ctx, ctx.logger).catch((error: unknown) => {
         ctx.logger?.warn?.("cohub: 卸载运行时 preset 失败（忽略）", error);
-      }
-    };
+    });
   }, "cohub.agentPresets()");
 
   // ②d 团队 preset 的**运行时注册**（Config.teams → DSH 原生「Agent 预设」选择器）
@@ -707,11 +749,43 @@ export function apply(ctx: any, config: any) {
     delegateBackground: config.delegateBackground.get(),
     delegateSubagentPreset: config.delegateSubagentPreset.get(),
     // 团队过滤（Config.teams / activeTeam）：派发层据此限定可派角色；activeTeam 为空 → 不限制。
-    // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效。
-    teams: config.teams.get(),
-    activeTeam: config.activeTeam.get(),
+    // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效；
+    // 用 readVolatile 读是为了兼容「旧 schemastery 的普通值」与「测试/嵌入式宿主的部分 config」
+    // （缺失字段返回 undefined，而不是在 .get() 上抛 TypeError 让整次 execute 崩掉）。
+    teams: readVolatile(config.teams),
+    activeTeam: readVolatile(config.activeTeam),
+    // T3：自定义角色表 / 内置角色字段级覆盖也要进派发侧快照——delegate / delegate_batch 的
+    // 父组合判定（classifyParentComposition）与 lead-guard 的 isDispatchOnlyPresetId 必须读
+    // 同一份 customRoles + roleOverrides，否则「自定义团队 + 自定义 lead 角色」会被判成
+    // 普通执行父而错误允许隐式继承。两者都是 volatile，故每次现取（与上面 teams 同一条通道）。
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
   });
   const currentSkills = () => config.skills.get();
+
+  // ③b 内核生命周期服务（T2）：版本化公开服务 `cohubLifecycle`（见 src/lifecycle.ts）。
+  //    · 事件：delegate/start → delegate/bind → delegate/end，以唯一 dispatchId 关联同一次 attempt
+  //      （重试各自独立）；observer 只搬运事件，绝不改变派发 / 取消 / 预算 / 权限 / 结果回执语义；
+  //      所有钩子与订阅者抛错都被吞掉（warn 级日志），不会影响主流程。
+  //    · 配置：只读的角色 / 团队 / 模型 / activeTeam 快照（revision 递增，订阅可感知变化）。
+  //    · 办公室等可选功能不再由内核内联：外部插件用 ctx.inject(["cohubLifecycle"], child => …) 订阅。
+  //    · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级：工具自身照常工作，只是不暴露服务。
+  const lifecycle = createLifecycleService({
+    logger: ctx.logger,
+    readConfig: () => ({
+      skills: currentSkills(),
+      customRoles: readVolatile(config.customRoles),
+      roleOverrides: readVolatile(config.roleOverrides),
+      teams: readVolatile(config.teams),
+      activeTeam: readVolatile(config.activeTeam),
+    }),
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub lifecycle] 服务提供失败（已忽略，订阅不可用）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => lifecycle.dispose(), "cohub: lifecycle");
 
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的
@@ -723,12 +797,27 @@ export function apply(ctx: any, config: any) {
   if (!subagentsService) {
     throw new Error("cohub: delegate tool requires the subagents service (@deepseek-ai/dsh-subagent)");
   }
+  // 注册段保持「配置对象直接内联在 register 调用里」的原形式（B 基线写法）：
+  // 抽成局部变量不会改变运行时语义，但会让源码级接线断言（配置必须与注册同段）失效，
+  // 且容易在后续改动中漏掉某个字段 —— observer 是内核生命周期服务（不再创建办公室 store）。
   ctx.tools.register(createDelegateTool(ctx, () => currentSkills(), {
     delegateEnvContract: config.delegateEnvContract,
     delegateRetry: config.delegateRetry,
     envSignatures: config.envSignatures,
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
+    // 角色池与字段级覆盖：不传这两项时 delegate 内部的 resolveSkillSnapshot /
+    // resolveSkillToolFilter / resolveSkillAgentPreset 永远看不到 customRoles 与 roleOverrides，
+    // 于是「co-fixer 覆盖成 ro」只改了提示词、preset 仍挂写类组合（权限错配的根因）。
+    // 与 currentSkills() 同源：注册时取一次快照，保持与既有 volatile 字段一致的读法。
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
+    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
+    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
+    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
+    delegationContextBudget: config.delegationContextBudget,
+    // 内核生命周期事件：只搬运事件，绝不改变派发 / 取消语义（观察者由外部插件订阅）。
+    observer: lifecycle.observer,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -740,7 +829,35 @@ export function apply(ctx: any, config: any) {
     envSignatures: config.envSignatures,
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
+    // 同 delegate：批量路径的 skill 快照 / toolFilter / agentPreset 读的也是这两项，
+    // 漏传会让同一角色在单发与批量之间得到两份不同的有效权限。
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
+    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
+    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
+    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
+    delegationContextBudget: config.delegationContextBudget,
+    // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
+    observer: lifecycle.observer,
   }, () => currentSettings()));
+
+  // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
+  //    · 0.3 通过 tools.include 按当前 scope 提供工具。旧版使用 register 的 when，
+  //      保留静态工具名，供旧版 tools.restrict 校验 deny 列表。
+  //    · 传入 getter：GraphifyConfig 是 volatile，设置页改 enabled 后下一次工具判定即生效。
+  //    · manager 懒创建、随插件 dispose 释放（kill 在途进程、清缓存）；关闭时永不创建。
+  //    · 不接收模型自报路径：workspace 由 workingDirectory 服务 / 会话 header 的可信 cwd 决定。
+  ctx.effect(() => {
+    // ⑤ Graphify「查代码优先」短提示的开关来源：与工具共用同一份 volatile 配置，
+    //   单发（delegate）与批发（delegate_batch）经 buildDelegatePrompt 共用同一条拼接路径，
+    //   故不需要在批发工具里再判定一次（见 src/graphify-guidance.ts）。
+    setGraphifyGuidanceEnabledSource(() => readVolatile(config.graphify).enabled === true);
+    const graphTools = installGraphifyTools(ctx, () => readVolatile(config.graphify));
+    return () => {
+      resetGraphifyGuidanceEnabledSource();
+      graphTools.dispose();
+    };
+  }, "cohub.graphifyTools()");
 
 // ④b 调度参数注入：已移除（2026-09-01）。
   //    之前通过 systemPrompt.section("cohub:schedule") 全局注入，但子代理不需要调度参数。
@@ -760,6 +877,8 @@ export function apply(ctx: any, config: any) {
         councillors: config.councillors,
         councilTimeoutMs: config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS,
         councilProvider: config.councilProvider ?? "spawn",
+        // T3：councillor 父组合判定与 delegate 共用同一份快照（否则团队型纯调度父被判成 exec）
+        parentSnapshot: () => currentSettings(),
       },
       ctx,
     ));
@@ -806,6 +925,42 @@ export function apply(ctx: any, config: any) {
   //    注册包在 effect 内并返回 off → 插件卸载时自动摘监听（todo-gate.ts 的 ⑧）。
   //    纯副作用增强：内部全程 try/catch 吞错，任何失败都不得影响 turn 关闭。
   ctx.effect(() => registerTodoGate(ctx), "cohub.todoGate()");
+  // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
+  //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
+  //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
+  //    注册**始终进行**（不能因挂载时的 enabled/autoCompact 就跳过注册）：否则设置页后续打开该功能
+  //    也永远不会生效。handler 每次 pre-step 都经 readBudget 读当前 volatile 快照——
+  //    enabled / cap / autoCompact / maxModelRequests 热改立即同步，且与 delegate 准入同一真值源。
+  ctx.effect(() => {
+    return registerDelegationBudgetGate(ctx, {
+      readBudget: () => resolveDelegationContextBudget(readVolatile(config.delegationContextBudget)),
+      logger: ctx.logger,
+    });
+  }, "cohub.contextBudget()");
+
+  // ⑩b 主代理工具面兜底（lead-guard.ts）：preset 的硬隔离只覆盖「preset 自己挂的行」，
+  //     若部署在 host 层挂了 tool-fs / tool-pwsh，或主代理收敛到带全套执行行的默认组合，
+  //     纯调度主代理就会**继承**到 read / write / edit / grep / glob / shell —— persona 那句
+  //     「禁止亲自操作文件」随之退化成劝告。这里在 agent 创建时对它自己的 scope 追加
+  //     `tools.restrict({ allow: LEAD_SCHEDULER_TOOL_ALLOW })` 白名单（不是黑名单：运行期才注册的
+  //     MCP / 侧栏 / 浏览器工具列不完），不在白名单里的工具直接不进 schema。
+  //     裁的范围是继承层（global + 祖先层），preset 插件注册的 generation scope 也在其中；
+  //     agent 自己那层注册的工具（own）不进 restrictableNames、无法隐藏 schema，由同文件
+  //     的 dispatch 守卫（tools.guard）在 checkGuards 阶段拒绝执行。子代理 scope 是独立根、零影响。
+  //     fail-closed：restrict 无法施加 → 抛错 → agent/created（serial）失败 → 该主代理建不出来。
+  //     配置快照每次现取（teams / customRoles / roleOverrides 都是 volatile），支持热改。
+  //     生命周期（lead-guard.ts 的 installLeadToolGuard）：除 agent/created 外还订阅 **session/event**，
+  //     按 event.type === "agent-preset/selected" 过滤（宿主换预设不重发 created）并扫描
+  //     agents.list() 补存量热挂；按实时 preset 决定 apply / revoke（纯调度 → 执行型会撤销旧限制）。
+  //     run_code 等 PTC 传输通道不在放行集合内（可用 await import 触达 node:fs /
+  //     node:child_process），主代理只能走原生 delegate / delegate_batch 委派。
+  //     另装**插件级** tools.guard，每次用 exec.agent 实时判定，覆盖 own 层与切换窗口的执行面；
+  //     该钩子在支持 guard 的宿主上安装失败会抛 LeadToolGuardError（不静默无钩子），卸载时统一撤销。
+  ctx.effect(() => installLeadToolGuard(ctx, () => ({
+    teams: readVolatile(config.teams),
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
+  })), "cohub.leadToolGuard()");
 
   // ⑨ `/cohub-review` 命令（零 turn、不经过模型）：立即返回，异步跑一次 LLM 分析生成 MD 报告。
   //    局部注入：commands + sessionQuery 两者都就绪时才挂命令；缺任一则不挂，
@@ -824,4 +979,15 @@ export function apply(ctx: any, config: any) {
     // review-command 内部对缺失服务的访问都有 try/catch 与可选链，不会抛。
     mountReviewCommand(ctx);
   }
+
+  // ⑪ 上下文压缩确认（DSH 专用，宿主侧最小接线）：只读真实压力 + 宿主已配阈值产生建议，
+  //    观测 compaction/* → 旧建议失效；不拦截原生 auto、不建 model request、
+  //    compact 走真实 ctx.compaction.compactNow。同一 effect 内注册真实 Typert Remote 服务
+  //    （CompactConfirmRemoteService：服务键/命名空间 cohub.compactConfirm，wire 端点
+  //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
+  //    effect 的 dispose 收尾，服务随插件卸载一同释放。
+  ctx.effect(() => {
+    const installed = installCompactConfirmation(ctx);
+    return () => installed.dispose();
+  }, "cohub.compactConfirm()");
 }

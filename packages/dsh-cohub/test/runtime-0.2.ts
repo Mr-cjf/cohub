@@ -168,7 +168,10 @@ function check(name: string, cond: boolean) {
     await tool.execute({ skill: "co-fixer", prompt: "任务 A" }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
   } catch (e) { err1 = e; }
   check("maxRetries=0 → 单次尝试后抛错", err1 && err1.cause?.retries === 0 && spawnCount === 1);
-  check("错误信息含 aborted", err1 && String(err1.message).includes("aborted"));
+  // 新契约：人话错误 = 子代理最后可见原文（本例是 partial 正文 "partial"）；
+  // 失败原因仍完整保留在 cause.stopReason（结构化 metadata 不丢）。
+  check("错误信息回传子代理最后可见原文（partial）", err1 && String(err1.message) === "partial");
+  check("aborted 保留在 cause.stopReason", err1 && err1.cause?.stopReason === "aborted");
 
   // ② volatile 更新（模拟 loader volatile-update 提交）：maxRetries 0→1 + schedule
   const next = Config({ schedule: { maxParallelBatch: 5 }, delegateRetry: { maxRetries: 1, retryDelayMs: 1 } });

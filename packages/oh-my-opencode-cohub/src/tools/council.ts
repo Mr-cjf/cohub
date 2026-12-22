@@ -676,12 +676,22 @@ export function createCouncilTool(
 
     async execute(
       args: { prompt: string; preset?: string },
-      toolContext: { sessionID: string; agent: string },
+      toolContext: { sessionID: string; agent?: string | undefined },
     ): Promise<string> {
       // ---- permission check: only co-council can call this ----
+      // 专属工具的调用身份必须**明确**是 co-council。宿主上下文缺 agent
+      // （旧宿主、事件形状变化、非模型直调）时不能当作"无限制"放行——那等于
+      // 让任意代理绕过 council 的专属契约。原契约（仅 co-council 允许）不变，
+      // 只是把身份缺失从"放行"改为"拒绝"。
       const allowedAgents = ['co-council'];
-      const callingAgent = toolContext.agent;
-      if (callingAgent && !allowedAgents.includes(callingAgent)) {
+      const callingAgent = typeof toolContext.agent === 'string' ? toolContext.agent.trim() : '';
+      if (callingAgent.length === 0) {
+        throw new Error(
+          '[oh-my-opencode-cohub] Council sessions can only be invoked by the co-council agent. ' +
+            'The calling agent identity is missing from the tool context, so this request is refused.',
+        );
+      }
+      if (!allowedAgents.includes(callingAgent)) {
         throw new Error(
           `[oh-my-opencode-cohub] Council sessions can only be invoked by the co-council agent. Current agent: ${callingAgent}`,
         );

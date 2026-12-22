@@ -17,9 +17,10 @@
 //
 // fail-soft：没有 agentPresets 服务、单个团队注册失败 → 只 warn，绝不抛（不阻断插件启动）。
 
+import { isSkillName } from "@deepseek-ai/dsh-skill";
 import { BUILTIN_TEAMS } from "./builtin-teams.ts";
-import { resolveSkillSnapshot, resolveTeamLead } from "./roles.ts";
-import type { RoleOverride, RoleSpec } from "./roles.ts";
+import { isDispatchOnlyPresetId, resolveRoleKind, resolveSkillSnapshot, resolveTeamLead } from "./roles.ts";
+import type { RoleOverride, RoleSpec, SkillSnapshot } from "./roles.ts";
 import type { CohubPresetDef } from "./preset-runtime";
 
 /** 最小日志接口（cordis logger 与测试 mock 都能满足） */
@@ -149,9 +150,11 @@ const EMPTY_DUTY = "（未填写职责）";
  * `[cohub/team-preset] persona skip unknown member=<name>`，不抛错——脏配置不该阻断注册。
  */
 export function buildTeamPersona(team: TeamPresetSource, members: readonly string[], lead: string, customRoles: readonly TeamPresetCustomRole[], roleOverrides: readonly RoleOverride[] = []): string {
-  // description / brief 一律取**合并后**的同一份快照（内置 + roleOverrides + customRoles），与运行时
-  // 派发层同源：否则 override 改了成员职责或队长 brief，preset persona 里仍是内置文案。
-  const snapshot = resolveSkillSnapshot({ customRoles, roleOverrides });
+  return renderTeamPersona(team, members, lead, resolveSkillSnapshot({ customRoles, roleOverrides }));
+}
+
+// 队长说明、成员职责和角色技能排除名单共用派发层的角色快照。
+function renderTeamPersona(team: TeamPresetSource, members: readonly string[], lead: string, snapshot: SkillSnapshot): string {
   const lookup = snapshot.resolve(lead);
   const brief = (lookup.ok ? (lookup.role.skill.brief ?? "") : "").trim();
 
@@ -177,52 +180,135 @@ export function buildTeamPersona(team: TeamPresetSource, members: readonly strin
   return [head, body, roster].join("\n\n");
 }
 
+/** {@link buildTeamPresetPlugins} 的分流开关（缺省 = 旧行为，向后兼容） */
+export interface BuildTeamPresetPluginsOptions {
+  /**
+   * true = 纯调度队长（`kind: "lead"`，即 co-orchestrator / co-team-lead）的预设：
+   * **不挂**文件 / 文件搜索 / Shell 执行工具行。缺省 false（执行型队长的行为一字不变）。
+   */
+  readonly leadOnly?: boolean;
+  /** 纯调度角色不能用 skill 加载队员指令。保留自己的手册及非角色技能。 */
+  readonly excludedSkills?: readonly string[];
+  /**
+   * true = 纯调度队长：**不挂** tool-web（外部检索一律派 co-librarian，走 cohub-subagent-readonly-net，
+   * 该档位独立挂 tool-web 且 fetch:true）。缺省 false（保留，向后兼容）。
+   */
+  readonly dispatchOnly?: boolean;
+}
+
+/** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长一律不挂 */
+const EXEC_TOOL_LINES: readonly unknown[] = [
+  { id: "tool-bash", name: "@deepseek-ai/dsh-tool-bash", disabled: process.platform === "win32" },
+  { id: "tool-pwsh", name: "@deepseek-ai/dsh-tool-pwsh", disabled: process.platform !== "win32" },
+  { id: "tool-fs", name: "@deepseek-ai/dsh-tool-fs" },
+  { id: "tool-fs-search", name: "@deepseek-ai/dsh-tool-fs-search", config: { sampleOverCapGlobResults: false } },
+];
+
 /**
  * 团队预设的 plugins 行。
  *
- * 抄自 `presets/co-orchestrator/agent.cordis.yml` 的主代理工具面：
+ * 与 `presets/co-orchestrator/agent.cordis.yml` 的主代理工具面同源：
  *   persona / 委派（subagent + fork + control）/ 待办 / 后台任务 / 追问用户 / 目标 / 技能，
- *   外加文件、Shell、外网、文件系统技能行——它们不是给主代理自用的（persona 禁止），
- *   而是**给子代理继承**的：宿主 rc.6 里子代理继承父 preset 的工具表且只能收窄，
- *   父 preset 不挂则子代理无从放宽（与 co-orchestrator 的既有注释同因）。
+ *   外加外网、文件系统技能行。
+ *
+ * **执行工具行按队长类型分流**（`options.leadOnly`）：宿主 preset 的 Config 只有
+ * `id / name / description / order / plugins` 五个键，**没有** tools / allow / deny / permissions——
+ * 工具面 100% 由 plugins 里挂了哪些行决定。因此「不挂 dsh-tool-fs」就是真的没有 read / write /
+ * edit，而不是靠 persona 软约束：纯调度队长在长会话里再也无法绕过委派自己改代码 / 跑测试 / 发版。
+ *   · 队长是纯调度角色（`resolveRoleKind(lead) === "lead"`）→ 只返回调度工具行；
+ *   · 队长是执行型队员（成员回退 / 用户显式写 `lead: co-fixer` 之类）→ 保留执行工具行，
+ *     否则这个「队长」自己就干不了活。
+ *
+ * **为什么不再为「子代理继承」保留执行行**：那条理由基于旧宿主行为（rc.6 的子代理继承父 preset
+ * 工具表、per-child toolFilter 只能收窄）。现网 0.2.2+ 的 `applyChildComposition` 先看
+ * `composition.agentPreset`：显式给了子代理 preset 就走 `presets.mount(childCtx, id)` **独立组合**，
+ * 只有省略 preset 时才复制父组合。cohub 的派发层默认开启独立子代理 preset（按档位挂
+ * `cohub-subagent-*`，见 delegate.ts 的 resolveSkillAgentPreset），所以裁掉主代理的执行行
+ * 不会伤到任何正常派出的子代理。
  *
  * **不挂 tool-cordis**：它是全进程单例（改 Cordis 组合本身），团队主代理不该持有。
  */
-export function buildTeamPresetPlugins(persona: string): unknown[] {
-  return [
-    { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix: persona } },
+export function buildTeamPresetPlugins(persona: string, options: BuildTeamPresetPluginsOptions = {}): unknown[] {
+  const leadOnly = options.leadOnly === true;
+  const dispatchOnly = options.dispatchOnly === true;
+  // 团队通常只加载队长 brief，入口和参数约束不能只写在完整技能里。
+  const prefix = leadOnly
+    ? persona + "\n\n需要查看附件、查证、修改或验证时，直接把任务派给上面列出的队员。"
+      + "单项用 delegate({skill:队员名,prompt:自包含任务书})，多项独立任务用 delegate_batch({tasks:[{id,skill,prompt},…]})。"
+      + "不要用 skill 加载队员指令，它不会启动子代理。验收每项回执，失败项单独处理，不重复派发已完成项。"
+      + "\n多步任务由你维护面板，队员只汇报。Timeline 可用时，按系统提供的 Timeline 任务规划指引使用原生 timeline_* 工具并按其要求收尾，本处不重复其用法；"
+      + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。面板参数有误时不要重复同一调用，继续派发或验收。只使用当前可见工具。"
+    : persona;
+  const plugins: unknown[] = [
+    { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix } },
     {
       id: "delegation-subagents",
       name: "cordis:group",
       group: true,
       isolate: { workflowEngine: true },
       config: [
+        // 子代理**管理**控制（list_agents / send_message / wait_agent / interrupt_agent）：
+        // 纯调度队长同样需要，故无条件保留。
         { id: "tool-subagent-control", name: "@deepseek-ai/dsh-tool-subagent-control" },
-        { id: "tool-subagent", name: "@deepseek-ai/dsh-tool-subagent", config: { provider: "spawn", toolName: "subagent" } },
-        { id: "tool-subagent-fork", name: "@deepseek-ai/dsh-tool-subagent", config: { provider: "fork", toolName: "subagent_fork" } },
+        // T3 包B：原生创建入口（subagent / subagent_fork）只给执行型队长。
+        // 宿主 dsh-tool-subagent 的模型参数 agent_preset 仅在 preset 行配置 allowedAgentPresets
+        // 时启用；纯调度队长的组合里没有它，模型省略 → 宿主按「Omit to inherit the parent
+        // agent's current preset」复制父组合，而纯调度父没有执行工具 → 空壳子代理。
+        // 因此纯调度队长不注册这两个精确入口，派活统一走 cohub 的 delegate / delegate_batch。
+        ...(leadOnly
+          ? []
+          : [
+              { id: "tool-subagent", name: "@deepseek-ai/dsh-tool-subagent", config: { provider: "spawn", toolName: "subagent" } },
+              { id: "tool-subagent-fork", name: "@deepseek-ai/dsh-tool-subagent", config: { provider: "fork", toolName: "subagent_fork" } },
+            ]),
       ],
     },
     { id: "tool-todo", name: "@deepseek-ai/dsh-tool-todo", config: { allowParallelInProgress: true } },
     { id: "tool-jobs", name: "@deepseek-ai/dsh-tool-jobs" },
     { id: "tool-ask-user", name: "@deepseek-ai/dsh-tool-ask-user" },
     { id: "tool-goal", name: "@deepseek-ai/dsh-tool-goal" },
-    { id: "tool-skill", name: "@deepseek-ai/dsh-tool-skill" },
-    // ── 子代理继承使用（主代理 persona 禁止自用）────────────────────────────
-    { id: "tool-bash", name: "@deepseek-ai/dsh-tool-bash", disabled: process.platform === "win32" },
-    { id: "tool-pwsh", name: "@deepseek-ai/dsh-tool-pwsh", disabled: process.platform !== "win32" },
-    { id: "tool-fs", name: "@deepseek-ai/dsh-tool-fs" },
-    { id: "tool-fs-search", name: "@deepseek-ai/dsh-tool-fs-search", config: { sampleOverCapGlobResults: false } },
-    { id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } },
-    { id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem" },
+    { id: "tool-skill", name: "@deepseek-ai/dsh-tool-skill",
+      ...(leadOnly && options.excludedSkills ? { config: { excludedSkills: options.excludedSkills } } : {}) },
   ];
+  if (leadOnly) plugins.push({ id: "cohub-lead-tools", name: "dsh-cohub/lead-tools" });
+  // ── 执行工具行：只有执行型队长才挂（纯调度队长拿不到 read / write / edit / shell）──
+  if (!leadOnly) plugins.push(...EXEC_TOOL_LINES);
+  // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（只读+Web 档位 cohub-subagent-readonly-net
+  // 独立挂 tool-web 且 fetch:true），主代理自己不需要联网工具；执行型队长仍保留。
+  if (!dispatchOnly) plugins.push({ id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } });
+  plugins.push({ id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem" });
+  return plugins;
 }
 
 /** 单个团队 → 预设定义（内置团队与用户团队共用同一组装逻辑，避免两套分支漂移） */
-function buildTeamDef(team: TeamPresetSource, order: number, customRoles: readonly TeamPresetCustomRole[], roleOverrides: readonly RoleOverride[] = []): CohubPresetDef {
+/**
+ * 单个团队 → 预设定义（内置团队与用户团队共用同一组装逻辑，避免两套分支漂移）。
+ *
+ * @param allTeams 全量团队快照（用户团队 ∪ 内置团队）：纯调度判定要能按 preset id 反查团队，
+ *   只传当前团队会漏掉「用户用 presetId 接管内置团队」的场景。
+ */
+function buildTeamDef(
+  team: TeamPresetSource,
+  order: number,
+  customRoles: readonly TeamPresetCustomRole[],
+  roleOverrides: readonly RoleOverride[] = [],
+  allTeams: readonly TeamPresetSource[] = [],
+): CohubPresetDef {
   const teamId = typeof team.id === "string" ? team.id.trim() : "";
   const members = cleanMembers(team);
   // 队长判定与运行时同源（roles.ts 的 resolveTeamLead）：lead 指向队员类型时同样回退
   const lead = resolveTeamLead(team, members, customRoles);
+  // 是否纯调度队长：与 lead-guard 共用 roles.ts 的同一判定（团队占用 preset id 时以真实 lead 为准），
+  // 避免「运行时拦、preset 放」两套标准。
+  const dispatchOnly = isDispatchOnlyPresetId(teamPresetId(team), {
+    teams: allTeams.length > 0 ? allTeams : [team],
+    customRoles,
+    roleOverrides,
+  });
+  // 纯调度队长（co-orchestrator / co-team-lead，kind=lead）→ 不挂执行工具行；
+  // 执行型队长（回退到成员，如 co-fixer 当 lead）→ 保留执行行，否则队长自己干不了活。
+  const leadOnly = resolveRoleKind(lead, customRoles, roleOverrides) === "lead";
+  const snapshot = resolveSkillSnapshot({ customRoles, roleOverrides });
   const name = (typeof team.name === "string" && team.name.trim().length > 0 ? team.name.trim() : teamId);
   const description =
     `cohub 团队「${name}」：队长 ${lead || "（未指定）"}，成员 ${members.length > 0 ? members.join(", ") : "（无）"}`;
@@ -231,7 +317,11 @@ function buildTeamDef(team: TeamPresetSource, order: number, customRoles: readon
     name,
     description,
     order,
-    plugins: buildTeamPresetPlugins(buildTeamPersona(team, members, lead, customRoles, roleOverrides)),
+    plugins: buildTeamPresetPlugins(renderTeamPersona(team, members, lead, snapshot), {
+      leadOnly, dispatchOnly,
+      // dsh-tool-skill 会拒绝包含无效名称的配置，不能让旧角色名阻断整个预设。
+      excludedSkills: leadOnly ? snapshot.names.filter(name => name !== lead && isSkillName(name)) : undefined,
+    }),
   };
 }
 
@@ -252,6 +342,8 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
   const teams = readList<TeamPresetSource>(config?.teams as never);
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);
   const roleOverrides = readList<RoleOverride>(config?.roleOverrides as never);
+  // 纯调度判定的全量团队快照（用户 ∪ 内置）：判定要按 preset id 反查团队，缺一条就会误判
+  const allTeams: readonly TeamPresetSource[] = [...teams, ...BUILTIN_TEAMS];
 
   // ① 用户团队（先算出 id 集合，供 ② 判冲突）
   const userDefs: CohubPresetDef[] = [];
@@ -268,7 +360,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       continue;
     }
     used.add(id);
-    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides));
+    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
   }
 
   // ② 内置团队（用户优先：id 已被用户占用 → 跳过该条内置团队）
@@ -279,7 +371,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       logger?.info?.(`cohub: 团队 ${team.id} 已被用户配置的同名团队覆盖（预设 id ${id}），跳过内置版本`);
       continue;
     }
-    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides));
+    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
   }
 
   return [...builtinDefs, ...userDefs];

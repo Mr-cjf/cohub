@@ -1,0 +1,79 @@
+# dsh-cohub-office
+
+CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可交互的办公室场景，挂到 DeepSeek Harness
+的全局主视图与每个会话的右侧栏。内核 `dsh-cohub` 不依赖本包，本包只消费内核公开的服务与公共 API。
+
+## 与内核的关系
+
+- 依赖方向单向：`dsh-cohub-office` → `dsh-cohub`（公共 API / 服务），反向 import 由测试约束禁止。
+- 委派状态来自内核的版本化服务 `cohubLifecycle`（协议 `cohub.lifecycle/1`）。本包通过
+  `ctx.inject(["cohubLifecycle"], child => child.effect(() => observer.attach(lifecycle)))` 订阅
+  `delegate/start` / `delegate/bind` / `delegate/end`，分别写入 `OfficeStore.start` / `bind` / `finish`；
+  返回幂等退订。内核不提供该服务或版本不兼容时，素材、日志与状态桥照常注册，只是快照为空。
+- 首期只支持 CoHub 委派事件。`dispatchId` 未知的 `delegate/end`（例如 start 之前就失败，
+  或服务重启后迟到的 end）：事件带根会话（或配置了兜底根会话）时补一条终态记录，不抛错；
+  拿不到根会话时安静忽略（不虚构会话）。
+
+## 装到宿主
+
+`cordis.patch.yml` 提供唯一一行补丁：
+
+```yaml
+- insert:
+    - id: cohub-office
+      name: "dsh-cohub-office"
+```
+
+插件清单（`package.json` 的 `dsh` 字段）声明 `bundle.patch` 与 `client.inject`：
+`dsh-client-locale`、`dsh-client-ui-settings`、`dsh-client-ui-sidebar-right`、`dsh-api-remotes`，
+平台 `web`。服务端入口 `lib/index.js`，客户端入口 `lib/client.js`（`exports["./client"]`）。
+
+## 客户端注册项
+
+客户端自行向内核 UI 声明并注册（这些注册已从内核客户端删除）：
+
+- `inject`：`sidebarRightTabs`、`sidebarRight`。
+- `main` 视图页：`key = office`。
+- `sidebar.panellist`、`sidebar.right.pane.tab`：类型 `cohub-office`、ID `@lian/cohub-office`，
+  并注册 `sidebarRight.registerCloseHandler` 关闭处理器。
+
+## 办公室场景
+
+基于上游 [Claude-Office](https://github.com/W17ant/Claude-Office)（MIT，固定 commit `ff2b52f5`，
+v1.3.0），以原生闭包内联进客户端，复用宿主那一份 React，不引入第二份 React。
+
+- **入口与缩放**：全局办公室与会话右侧栏两处入口共用同一份控制器状态；支持世界坐标缩放。
+- **按真实状态显示**：角色与动作由 CoHub 的 roles / runs 投影而来，反映真实模型归属与任务状态，
+  不是静态装饰图。
+- **外置本地素材（可选）**：把素材放在 `$DSH_HOME/cohub/office-assets/community/`（社区图集）与
+  `$DSH_HOME/cohub/office-assets/character-animation/`（角色 idle 片段），两个目录各自带
+  `manifest.json` 供校验。目录缺失或校验不通过时，对应路由返回受控 404「暂无资源」，
+  办公室其余功能照常运行，也不会发出多余请求。
+- **许可边界**：公开 npm 包里只有 `vendor/claude-office/public` 的 MIT 原生素材；私绘立绘、
+  衍生生成的图片与视频永不随包、**不进 npm 包、不进 git**。社区图集原画许可 unknown，仅作本地试用；
+  衍生视频与社区图不随包发布，你自己已有的私用资源仍可放在上面的外置目录里继续使用。
+- **当前支持范围**：可加载已有的三家社区图集，以及 **DeepSeek 与 GPT 的本地正面站定待机素材**——
+  两者本版都已接入可用。Gemini 与其他角色本版无新增待机素材；AI 娘行走 / 工作仍按三视图切换，
+  不是独立动作；默认原生角色保留其既有的步行动作。
+- **导入素材**：`scripts/save-office-local-assets.mjs` 把候选目录里的素材写入上面固定的 canonical
+  位置（`$DSH_HOME/cohub/office-assets/community/` 与 `.../character-animation/`）；
+  `--source <候选包根目录>` 必填，可选 `--gpt-source <GPT 最终媒体目录>`（来源目录没有 GPT 素材只记
+  skipped，不算失败）。用法见脚本头部注释。
+
+## 开发
+
+```bash
+cd packages/dsh-cohub-office
+bun run build          # lib/index.js + lib/office-upstream.js + lib/client.js
+bun run typecheck      # typecheck:src + typecheck:test
+bun run test:all       # test/ 顶层 + test/office-port/**
+bun run test:e2e       # 真实 HTTP 传输端到端验证（隔离、127.0.0.1:0）
+```
+
+客户端产物由 `scripts/build-client.js` 组装：把 `src/client/index.js` 与 `role-catalog.data.js`
+快照合并，并内联 `lib/office-upstream.js`。`lib/` 是构建产物，不入库（见 `.gitignore`）；
+生成清单 `assets.generated.json` 则随源码入库，是素材 allowlist 的事实来源。
+
+两个渲染测试需要 React：宿主环境缺少 React 时会报明确错误而不是伪造 SKIP；
+设置 `COHUB_TEST_REACT=<react 入口路径>` 可让 `office-zoom` 在本机跑通，`office-idle-clip-mode`
+还需要 `react-dom/server`。

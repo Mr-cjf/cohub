@@ -32,3 +32,7 @@ description: "Use for engineering repository, deployment, service-status, debugg
 按需委派 `co-explorer` 定位、`co-rule-*` 规范分析、`co-planner` 制定任务图、`co-fixer` 修改、`co-designer` 界面工作、`co-oracle` 审查；仅在适用时使用 `co-librarian`、`co-observer`、`co-council`。
 
 可逆判断与代码审查通常用 `co-oracle`；不可逆或需要多模型背书的方案才用 `co-council`。Council 配置和工具用法见 `skills/co-council/SKILL.md` 及 `config/cohub.example.json`。
+
+## 代码图（Graphify）
+
+符号、引用、调用链、改动影响范围优先用 MCP 工具 cohub_graph_query：缺图会自动做一次本地 AST 初建并全工程共享，不必每个代理各建一次。完整短规则见 [references/graphify.md](references/graphify.md)。

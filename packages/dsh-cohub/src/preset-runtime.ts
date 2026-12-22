@@ -542,12 +542,14 @@ function isDuplicateError(error: unknown): boolean {
  *   ① 本模块自己注册时拿到的 unregister 句柄；
  *   ② registry.get(id) 返回的条目上的 unregister（或 registry.delete(id)）。
  */
-function releaseExisting(registry: any, id: string): boolean {
+async function releaseExisting(registry: any, id: string): Promise<boolean> {
   const owned = handlesOf(registry).get(id);
   if (typeof owned === "function") {
     handlesOf(registry).delete(id);
     try {
-      owned();
+      // 0.3.0-rc.4 的 unregister 是 async：先同步删 definitions，再 await 旧 record.ready。
+      // 这里必须 await，否则热重载时旧档位的插件可能还没 unmount 就重挂同名行。
+      await owned();
       return true;
     } catch {
       /* 句柄失效就继续走 ② */
@@ -561,7 +563,7 @@ function releaseExisting(registry: any, id: string): boolean {
   }
   if (existing !== undefined && existing !== null) {
     if (typeof existing.unregister === "function") {
-      existing.unregister();
+      await existing.unregister();
       return true;
     }
     if (typeof registry.delete === "function") {
@@ -573,13 +575,13 @@ function releaseExisting(registry: any, id: string): boolean {
 }
 
 /** 兜底释放：只在 register 抛 Duplicate 后使用（说明宿主另有登记，试遍已知卸载入口） */
-function forceRelease(registry: any, id: string): boolean {
-  if (releaseExisting(registry, id)) return true;
+async function forceRelease(registry: any, id: string): Promise<boolean> {
+  if (await releaseExisting(registry, id)) return true;
   for (const method of ["unregister", "remove", "delete"] as const) {
     const fn = registry?.[method];
     if (typeof fn !== "function") continue;
     try {
-      fn.call(registry, id);
+      await fn.call(registry, id);
       return true;
     } catch {
       /* 换下一个入口 */
@@ -615,12 +617,12 @@ export async function registerCohubPresets(
     try {
       // 注册前最后一道闸：customSkillDirs 里只要有一个非 string，宿主就会让整个 preset 挂载失败
       assertCustomSkillDirs(def.plugins, logger);
-      releaseExisting(registry, def.id);
+      await releaseExisting(registry, def.id);
       let handle: unknown;
       try {
         handle = await registry.register(def);
       } catch (error) {
-        if (!isDuplicateError(error) || !forceRelease(registry, def.id)) throw error;
+        if (!isDuplicateError(error) || !(await forceRelease(registry, def.id))) throw error;
         // 已被外部登记：卸载后再注册一次（仅此处重试，且只重试一次）
         handle = await registry.register(def);
       }
@@ -640,23 +642,39 @@ export async function registerCohubPresets(
 /**
  * 卸载本模块注册的全部档位 preset（插件 dispose 时调用）。
  *
- * 幂等：没有注册过的 registry 直接返回；单个 unregister 抛错只 warn。
+ * 幂等：没有注册过的 registry 直接返回；单个 unregister 抛错（同步或异步）只 warn。
+ * 异步：rc.4 的 disposer 可能返回 Promise；本函数等待全部句柄完成后再返回，
+ * 让插件 disposer 返回该 Promise 时宿主（cordis）能真正等到旧实例卸载完成。
  */
-export function unregisterCohubPresets(ctx: any, logger?: Logger): string[] {
+export async function unregisterCohubPresets(ctx: any, logger?: Logger): Promise<string[]> {
   const registry = resolveRegistry(ctx);
   if (!registry || typeof registry !== "object") return [];
   const handles = handlesByRegistry.get(registry);
   if (handles === undefined || handles.size === 0) return [];
   const removed: string[] = [];
+  const pending: Array<Promise<unknown>> = [];
   for (const [id, handle] of [...handles.entries()]) {
     handles.delete(id);
     try {
-      handle();
+      // rc.4 的 disposer 是 async：同步删除 definitions，再 await 旧 record.ready。
+      // 收集每个句柄的 Promise 统一等待；单个失败只 warn，不阻塞其余卸载、不 reject。
+      const result = handle();
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        pending.push(
+          Promise.resolve(result).then(
+            () => undefined,
+            (error) => {
+              logger?.warn?.(`cohub: 卸载 preset ${id} 失败（忽略）`, error);
+            },
+          ),
+        );
+      }
       removed.push(id);
     } catch (error) {
       logger?.warn?.(`cohub: 卸载 preset ${id} 失败（忽略）`, error);
     }
   }
+  await Promise.all(pending);
   if (removed.length > 0) logger?.info?.(`cohub: 已卸载 ${removed.length} 个运行时 preset（${removed.join(", ")}）`);
   return removed;
 }

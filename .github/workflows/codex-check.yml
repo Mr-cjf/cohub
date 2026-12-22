@@ -5,12 +5,16 @@ on:
     paths:
       - 'packages/oh-my-codex-cohub/**'
       - '.agents/plugins/marketplace.json'
+      # mcp/graphify-core.mjs 由 DSH 源生成并入库，build（validate.mjs）对其做 sha256 drift 检测
+      - 'packages/dsh-cohub/src/graphify.ts'
       - 'package.json'
       - '.github/workflows/codex-check.yml'
   pull_request:
     paths:
       - 'packages/oh-my-codex-cohub/**'
       - '.agents/plugins/marketplace.json'
+      # mcp/graphify-core.mjs 由 DSH 源生成并入库，build（validate.mjs）对其做 sha256 drift 检测
+      - 'packages/dsh-cohub/src/graphify.ts'
       - 'package.json'
       - '.github/workflows/codex-check.yml'
 

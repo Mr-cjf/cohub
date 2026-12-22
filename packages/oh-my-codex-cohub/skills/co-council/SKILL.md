@@ -31,6 +31,8 @@ description: "Use for multi-model consensus analysis (多模型共识) on a ques
 
 ## 规则
 
+- 查符号/引用/调用/影响范围优先 MCP 工具 cohub_graph_query（缺图自动做一次本地 AST 初建，不必自己建）；已知文件直接 read；图旧/失败/无命中就 grep/read 回退。索引维护是有 shell 写权限者的显式动作，不要每次查询重建。详见 [Graphify 短规则](../cohub/references/graphify.md)。
+
 - 未配置 council 时：先创建 `~/.codex/oh-my-codex-cohub/config.json`（参考插件内 `config/cohub.example.json`），或在环境变量 `COHUB_CONFIG` 指向该文件。兼容读取旧版 `~/.config/oh-my-codex-cohub/config.json`。
 - 若 Council MCP 工具不可用或未配置，说明无法形成多模型共识并报告阻断；如用户仍需要，可另行给出明确标注为单模型的分析，不得将模拟观点表述为 councillor 回复或共识。
 - 按共享结果字段短报状态、来源/决定、证据、阻断和产物路径；不回传完整模型日志。

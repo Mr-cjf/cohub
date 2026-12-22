@@ -87,11 +87,22 @@ if (endMatch.index < beginMatch.index) {
 }
 
 const block = `    const ROLE_CATALOG = ${jsonText};`;
-const outputText =
+let outputText =
   `${source.slice(0, beginMatch.index + beginMatch[0].length)}\n${block}\n    ${source.slice(endMatch.index)}`;
 if (outputText.includes("const ROLE_CATALOG = { tiers: {}, roles: {}, builtinTeams: [] };")) {
   throw new Error("构建失败：占位块未被替换，产物会呈现空目录");
 }
+
+// ── 2b. 内联压缩确认弹窗脚本（COMPACT_CONFIRMATION）─────────────────────────
+const compactPath = resolve(root, "src/client/compact-confirmation.js");
+const compactMarker = /\/\/ BEGIN COMPACT_CONFIRMATION[\s\S]*?\/\/ END COMPACT_CONFIRMATION/;
+if (!existsSync(compactPath)) throw new Error(`构建失败：缺少压缩确认脚本 ${compactPath}`);
+if (!compactMarker.test(outputText)) throw new Error("缺少 COMPACT_CONFIRMATION 拼装标记");
+outputText = outputText.replace(compactMarker, () => readFileSync(compactPath, "utf8"));
+
+// ── 3. 办公室闭包（OfficeUpstream）已在 T3 迁出 ─────────────────────────────
+// 办公室面板 / 右栏 tab / 原生动画闭包由独立插件 dsh-cohub-office 自带，
+// 内核客户端不再内联 OfficeUpstream（那个包自己的 build-client.js 负责）。
 
 mkdirSync(dirname(output), { recursive: true });
 writeFileSync(output, outputText, "utf8");

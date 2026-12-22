@@ -294,7 +294,9 @@ function check(name: string, cond: boolean) {
   const ctx = makeCtx(start, [{ id: "ghost" }], { ghost: new Error("listModels boom") });
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "ghost" }]);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
-  check("listModels 抛错时委派仍成功", out === "OK");
+  // 路由回执（0.13.34）会在正文后追加 `\n\n[路由回执 …]` 尾段：正文语义不变，断言行首即可。
+  check("listModels 抛错时委派仍成功",
+    out === "OK" || (typeof out === "string" && out.startsWith("OK\n\n[路由回执")));
   check("降级为不传 model（provider 仍覆盖）", captured?.agentOptions?.provider === "ghost" && captured?.agentOptions?.model === undefined);
 }
 
@@ -350,7 +352,9 @@ function check(name: string, cond: boolean) {
   tool = createDelegateTool(ctx, () => [{ name: "co-planner", provider: "p1", model: "m2", reasoningEffort: "low" }]);
   const outUnsupported = await tool.execute({ skill: "co-planner", prompt: "任务" }, makeExec());
   check("模型无 reasoning 元数据 → 丢弃强度但保留 provider/model",
-    outUnsupported === "OK" && captured?.agentOptions?.provider === "p1"
+    (outUnsupported === "OK"
+      || (typeof outUnsupported === "string" && outUnsupported.startsWith("OK\n\n[路由回执")))
+    && captured?.agentOptions?.provider === "p1"
     && captured?.agentOptions?.model === "m2" && captured?.agentOptions?.reasoningEffort === undefined);
   check("丢弃强度时记录告警", warns.some(w => w.includes("不支持推理强度")));
 
@@ -387,6 +391,26 @@ function check(name: string, cond: boolean) {
   await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
   check("maxTokens 与 reasoningEffort 同时保留",
     captured?.agentOptions?.maxTokens === 900 && captured?.agentOptions?.reasoningEffort === "high");
+
+  // 没配路由时，探索者的默认 low 也会在 DSH 0.3 启动子会话前被校验。
+  const exec = makeExec();
+  let currentModel = "m2";
+  Object.assign(exec.agent!, {
+    options: { provider: "p1", model: "m1" },
+    model: { current: () => ({ provider: "p1", model: currentModel }) },
+  });
+  tool = createDelegateTool(ctx, () => []);
+  captured = null;
+  await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  check("父模型不支持 low 时探索者仍然被派发，不沿用创建时的模型",
+    captured !== null && captured.agentOptions === undefined);
+  currentModel = "m1";
+  await tool.execute({ skill: "co-explorer", prompt: "再次查证" }, exec);
+  check("切回支持 low 的父模型时保留探索档位", captured?.agentOptions?.reasoningEffort === "low");
+  tool = createDelegateTool(ctx, () => [{ name: "co-explorer", reasoningEffort: "ultra" }]);
+  const unsupported = await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  check("显式指定了父模型不支持的强度时，委派继续且回执说明原因",
+    captured?.agentOptions === undefined && String(unsupported).includes("不支持推理强度 ultra"));
 }
 
 // ---- 用例 12：DSH 0.2.1 —— fake ctx 只提供 startActivation，不提供 start ----
@@ -414,7 +438,8 @@ function check(name: string, cond: boolean) {
 
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "deepseek-official", model: "m1" }]);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
-  check("delegate 正常返回结果", out === "0.2.1 完成");
+  check("delegate 正常返回结果",
+    out === "0.2.1 完成" || (typeof out === "string" && out.startsWith("0.2.1 完成\n\n[路由回执")));
   check("spawn 次数 = 1", spawnCount === 1);
 
   const spec = rawSpecs[0];
@@ -489,9 +514,14 @@ function check(name: string, cond: boolean) {
   try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
   const msg = String(err?.message ?? "");
   check("抛错", !!err);
-  check("错误消息含 diagnostic 原文", msg.includes(DIAG));
-  check("错误消息含 diagnostic: 标签", msg.includes("diagnostic: " + DIAG));
-  check("错误消息仍保留 stopReason 原文", msg.includes('stopped with reason "error"'));
+  // 新契约：人话错误 = 公开原文本身（本例宿主诊断原文 DIAG）；不再套 generic 模板。
+  // helper 的取值优先级（delegate-failure.ts，会话 → 诊断 → 残留载荷 → 输出）是已锁定基线：
+  // partial 正文排在诊断之后（旧 partial 可能过期，不得遮掉真正终止原因），
+  // 但它仍逐字保留在 cause.partial 里（结构化 metadata 不丢）。
+  check("错误消息回传宿主诊断原文", msg === DIAG);
+  check("错误消息不再拼 diagnostic: 标签", !msg.includes("; diagnostic: "));
+  check("错误消息不再套 stopped with reason 模板", !msg.includes("stopped with reason"));
+  check("partial 正文保留在 cause.partial", err?.cause?.partial === "半成品");
   check("err.cause.diagnostic === 原文", err?.cause?.diagnostic === DIAG);
   check("err.cause.stopReason 未被 diagnostic 污染", err?.cause?.stopReason === "error");
 

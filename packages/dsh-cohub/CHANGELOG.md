@@ -2,6 +2,192 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.13.38] - 2026-12-15
+
+### 修复
+
+- 在 DSH 0.3 上，纯调度队长只看到调度工具和适用的技能。查看附件、查证和修改由队长通过 `delegate` 或 `delegate_batch` 直接派给队员，避免加载队员技能后误调 `cua_run_code`。执行型队长和子代理保留原有工具。
+- 修复模型给 Timeline 可选字段填入空字符串时，主代理反复查询失败、无法更新任务的问题。必填字段和互斥查询仍由宿主校验。
+- 子代理继承父会话模型时，先核对当前模型支持的推理档位。若模型不支持探索角色默认的 `low`，子代理沿用父会话设置，避免在启动前失败。
+
+## [0.13.37] - 2026-12-15
+
+### 修复
+
+- 修复纯调度主代理无法使用 DSH 任务面板的问题。开发团队、写作团队和自定义团队的纯调度队长现在可以创建或切换任务树、更新进度、读取任务、核对剩余工作和回复讨论。重启后可继续使用原任务树。
+- 委派后的进度提醒优先使用 Timeline。仅有 `todo_write` 时继续使用旧版待办。两者同时可用时不重复催办，子代理也不会收到更新主面板的提醒。宿主的 `allowTodo` 设置保持不变。
+
+## [0.13.36] - 2026-12-15
+
+### 修复
+
+- 修复升级到 DSH `0.3.0-rc.2` 后 CoHub 无法加载、Agent 预设只剩内置模式的问题。更新插件后，「开发团队」和「写作团队」会重新出现在新会话的预设选择器中，无需手动复制预设。
+- 兼容新版 `tools.restrict()` 返回的继承工具清单，修复两个团队在部分工具未安装时无法启动的问题。主代理仍只能使用白名单内的工具。
+- 修复新版 DSH 上「CoHub 代理」设置页无法读取模型目录的问题。
+
+### 变更
+
+- DSH 兼容范围调整为 `^0.2.2-rc.1 || ^0.3.0-rc.2`。Graphify 在新版使用 `tools.include` 按代理提供工具，在旧版保留原有的可见性检查。
+
+## [0.13.35] - 2026-12-15
+
+### 新增
+
+- **委派回执给出「实际路由」的实测证据**：`delegate` / `delegate_batch` 的成功、失败、reject 与后台四个出口统一附一段路由回执——从子会话自身的请求头读出真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后给 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）三态。后台任务在 `job_output` 读回的结果正文里同样带着这段回执；文本契约生效时回执改走 logger，不污染交付物正文。对使用者的影响：模型换商、推理强度被改写这类「配的和跑的不一样」现在有据可查；未捕获证据时只写「实际路由未确认」，不编造「请求未发出」之类的因果结论。
+
+### 修复
+
+- **并发子任务不再互相挤掉路由观察窗口**：观察窗口改为 `expect()` 预登记 + 满窗优先淘汰未登记 id，预分配的 per-child 窗口不会被无关事件冲掉；对未绑定窗口内忽略 `childId` 的外部 backend 也兼容，回执给出真实 id 后再收敛。
+
+### 变更
+
+- **纯调度主代理与队长不再持有历史会话检索工具**：`session_search` / `session_event_search` / `session_event_read` / `session_event_trace` / `session_trace` 从主代理与 lead 的放行集移除，并登记为显式拒绝（dispatch 守卫同样拒，继承层与运行期注册的同名工具一并裁掉）。理由是历史会话同样属于证据源——只读排查统一委派 `co-explorer`，确认需要写入才升级 `co-fixer`。对使用者的影响：主代理不会再自己去翻旧会话下结论；已装的团队与预设无需改配置，子代理侧不受影响。
+
+## [0.13.34] - 2026-12-09
+
+### 变更
+
+- **网页检索统一委派给 `co-librarian`**：纯调度队长（`co-orchestrator` / `co-team-lead`）不再直接调用 `web_search` / `web_fetch` 两件联网检索工具，改为把检索委派给 `co-librarian`，由它取回带链接的来源后再汇总进方案；调度队长的工具面里不再有联网入口，「绝不亲自操作」由此覆盖到联网检索。
+- **普通 Agent 与执行型队长保留网页工具**：普通角色（`co-explorer` / `co-oracle` / `co-fixer` / `co-librarian` 等）与带执行工具的队长继续保留网页检索能力，可直接联网核对文档与 API，不受本次收窄影响。
+- 对使用者的影响：纯调度队长在需要外部资料时会先起一个 `co-librarian` 子任务，拿到的是带引用链接的检索结论而不是原始网页；执行型角色行为不变，无需改配置。
+
+## [0.13.33] - 2026-12-02
+
+### 新增
+
+- **办公室视图（Office）前端接线**：客户端接入全局办公室与世界坐标缩放，`apply(ctx, integrations)` 取得宿主集成，设置页 hooks 暴露 `cohubOffice` 与 `openOffice` / `closeOffice` / `refreshOffice` / `selectOfficeRoot` / `selectOfficeTeam` / `selectOfficeRole`；`dsh.client.inject` 追加 `@deepseek-ai/dsh-client-ui-sidebar-right`，会话右侧栏与全局两处入口共用同一控制器状态。
+- **上游原生闭包 `src/client/office-upstream/`**：`OfficeRoot`（上游 Claude-Office 冻结契约）+ `run-adapter` / `dispatch-adapter` 把 CoHub 的 roles / runs 投影成办公室角色与动作帧，`model-skins` 负责皮肤包映射，`animated-idle-skin` 在资格规则放行时播放 idle 片段、否则回退原生静态帧。整个闭包以 CJS 工厂形式由 `scripts/build-office-upstream.js` 产出 `lib/office-upstream.js`，再由 `scripts/build-client.js` 在 `var React = require("react");` 之后内联进客户端 factory——`react` / `react-dom` 一律 external，**只有宿主那一份 React**，不新增全局变量，也不打进第二份 React。
+- **原生 Claude-Office vendor（MIT）**：`vendor/claude-office/` 收录上游源码、127 项位图素材（59 PNG + 68 WebP，19,168,048 B）与 `LICENSE` / `NOTICE.md` / `UPSTREAM.md` / `PATCHES.md`。上游为 https://github.com/W17ant/Claude-Office，固定 commit `ff2b52f530ebaa30ca8a48445ec7384d1fbf43a6`（v1.3.0），素材许可 MIT，版权 `Copyright (c) 2026 W17ANT`。`NOTICE.md` 明确排除 Dunder Mifflin 粉丝皮、`public/sprites/office/**` 与主题台词，这些均未被收录。
+- **素材白名单 `assets.generated.json`**：由 `scripts/gen-office-assets.mjs` 扫描 `vendor/claude-office/public/` 生成，127 条，字段 `{path,mime,bytes,sha256,source:"upstream"}`，是 host 侧逐条精确 allowlist 路由的唯一事实来源（`src/office-upstream-assets.ts`）。清单与磁盘字节数、sha256 逐条一致，无未列入的多余文件。
+- **Office 皮肤与待机动作的支持范围**：本版可加载 DeepSeek 与 GPT 的本地正面站定待机素材（GPT 皮肤前后端均已接入）。Gemini 及其他角色本版无新增待机素材；AI 娘行走 / 工作仍按三视图切换，不是独立动作；默认原生角色保留既有步行动作。此条只说明已实现的支持范围，不构成包级真实 Web 环境的验收结论。
+- **`build:office` 脚本**：`bun run build:office` 单独产出原生闭包；`build` 链在 `build-client.js` 之前接入它，`build-client.js` 在闭包缺失、缺 `require("react")`、含 ESM 语法或锚点不存在时直接抛错，不产出会白屏的客户端。
+
+### 修复
+
+- **job 行标签解析与跨行 code mask**：后台结果文本的 `<summary>` / `<changes>` / `<verification>` 行标签改走 `jobContractMarkdown`，按行遮罩代码块后再判定，围栏内的标签不再被当作段落边界；`jobCodeMask` 同时服务整篇遮罩与逐行放行，跨行代码块内外口径一致，行内反引号与缩进代码同样不再泄漏标签。
+
+### 变更
+
+- **分发边界收紧**：`files` 只追加 `assets.generated.json` 与 `vendor/claude-office/{LICENSE,NOTICE.md,UPSTREAM.md,PATCHES.md,public}`。社区绘制的立绘图集与角色 idle 动画（`assets/office-community/`、`assets/office-character-animation/`）原画许可 unknown，**不进 npm 包、不进 git**，仅作为本地试用素材由 host 侧固定路由可选加载：目录缺失时三张图集与两条动画路由返回受控 404「暂无资源」，办公室其余功能照常运行，客户端也不发多余请求。
+- **设置与既有界面保持完整**：设置页、角色库、结果分区（摘要 / 变更 / 验证）、Markdown / 原始文本切换、compact 与会话内上下文整理、toolview 详情等既有能力不变；新增样式追加在既有样式之后，不覆盖原有规则。
+
+### 可验证性
+
+- 新增 `scripts/build-office-upstream.js`、`scripts/gen-office-assets.mjs` 与 `build:office` 脚本，均为可复现构建步骤（`bun run build` 全链：生成技能 → 生成角色目录 → schema 校验 → host/co-cordis 打包 → 原生闭包 → 客户端内联）。
+- 办公室前端的 TypeScript 类型检查入口（`typecheck:office` + `test/tsconfig.typecheck.office.json`，以及 `tsconfig.typecheck.json` 的 `lib` / `jsx` / `include` 调整）随 `test/office-port/*` 用例一起，由后端改动方统一落地；本版不声明会指向缺失配置的脚本。
+
+## [0.13.32] - 2026-12-01
+
+### 新增
+
+- **主代理工具面硬边界（`src/lead-guard.ts`）**：纯调度主代理（`co-orchestrator` 与队长角色种类为 `lead` 的团队预设）在 agent 创建时对自己的 scope 下发工具**白名单**（`tools.restrict({ allow })`），不在名单里的工具直接不进 schema。裁掉的是继承层——host 层挂载、部署默认组合、旧安装残留以及运行期才注册的 MCP / 侧栏 / 浏览器工具；这类工具列举不完，所以用「白名单减法」而不是黑名单。「绝不亲自操作文件」由此从 persona 劝告升级为工具面事实，长会话里不会再退化成模型自己读一次、跑一次命令。
+- **`LEAD_SCHEDULER_TOOL_ALLOW` 精确名单**：只放行委派、子代理控制、任务/目标、后台作业、用户交互、只读检索与上下文整理；全部是精确工具名，不用 `cohub_*` / `mcp__*` 这类前缀通配（那样等于把执行面又放回来）。原生 `subagent` / `subagent_fork` 显式**不放行**——纯调度父没有执行工具可继承，这两个入口只会派出空壳子代理。
+- **调度能力与待办保留**：`delegate` / `delegate_batch` / `workflow` / `council_session`、`todo_write`、`create_goal` / `get_goal` / `update_goal`、`job_list` / `job_output` / `job_kill`、`present`、`skill`、`ask_user_question` 与只读检索类均在白名单内，委派链路与收尾 todo 闸门照常工作。
+- **own 层兜底守卫**：注册在主代理**自己那层**的工具无法被 restrict 隐藏 schema，改用 `tools.guard` 在 dispatch 前拒绝执行；钩子安装失败会抛 `LeadToolGuardError`，不静默留空。
+
+### 修复
+
+- **子代理档位独立性**：`council_session` 的 councillor 一律显式挂独立只读档位（tier `ro`），不再从父组合继承——继承纯调度父会让 councillor 拿到没有 `read` / `grep` / `glob` 的空壳组合，council 连只读代码检查都做不了。councillor 的父组合判定与 `delegate` 共用同一份配置快照（`customRoles` / `roleOverrides` 参与），避免团队型纯调度父被判成 `exec`。
+- **不安全的隐式回退改为明确报错**：子代理 preset 不可用时，只有**可证明的执行型父**（`parentComposition === "exec"`）才允许「去掉 preset 继承父组合」重试，且恰好一次；纯调度父、只读档位父、取不到 preset 身份的父，以及**只读任务**（`ro` / `ro-net`）一律 fail-closed 终止派发并抛 `PresetUnavailableError`。错误正文写清真实 preset id 与拒绝原因，调用方不再看到裸的宿主错误。
+- **只读任务绝不继承执行型父**：只读子任务即使父组合可证明是执行型也不得继承——继承会让它凭空多出写盘与 shell（权限升级）。判定只看真实 resolved tier 与确切只读 preset id，不看 prompt。
+- **自定义角色/覆盖进派发快照**：`customRoles` 与 `roleOverrides` 进入派发侧快照，与设置页读同一份配置；「自定义团队 + 自定义 lead 角色」不再被误判为普通执行父而错误允许隐式继承。
+- **纯调度判定下沉为唯一源**：`isDispatchOnlyPresetId` 等判定移入 `src/roles.ts`，`lead-guard` 与 `delegate` 共用，`lead-guard.ts` → `delegate.ts` 的依赖不再成环。
+
+### 变更
+
+- 纯调度主代理的工具面由「preset 不挂执行行 + persona 软约束」升级为「preset 不挂 + 运行期白名单兜底」。除 `agent/created` 外还按 `agent-preset/selected` 事件与 `agents.list()` 补齐存量热挂，按**实时** preset 决定施加或撤销限制（切到执行型 preset 会撤销旧限制）。子代理 scope 是独立根，restrict / guard 对其零影响。
+
+### 可验证性
+
+- 新增 `test/lead-guard.ts`（白名单裁剪、dispatch 守卫、子代理与 fork 绕开、身份判定、热切换与撤销）、`test/preset-inherit.ts`（父组合分流与 fail-closed 文案）、`test/council-preset.ts`（councillor 独立只读档位）；扩展 `test/roles-dispatch.ts`、`test/team-presets.ts`、`test/preset-schema.ts`。
+
+## [0.13.31] - 2026-11-30
+
+### 变更
+
+- **`job_output` 结果卡分区阅读**：默认按「摘要 / 变更 / 验证」分区展示，摘要置顶，其它正文（包括风险说明）保持可见；支持代码围栏、行内代码和表格中的契约标签不误解析。
+- **保留完整证据**：结果卡提供「完整正文」「完整原文」折叠阅读，以及调用参数、状态和字符数；错误正文始终可见并以错误样式提示。安全 Markdown 组件不可用时回退为完整原文，不改变工具返回给模型的正文。
+- **通知边界明确**：结果卡只负责显示 `job_output` 返回内容，不覆盖宿主的自动完成通知或空闲唤醒机制。
+
+### 可验证性
+
+- 新增/扩展 `test/job-output-view.mjs`，覆盖分区顺序、风险与错误可见、完整原文折叠、Markdown 回退、代码中的契约标签和状态展示。
+
+
+### 修复
+
+- **`cohub-cordis` preset 首步 `unknown prompt variable "{{cwd}}"` 导致会话无法启动**：该 preset 的 persona 行此前把工作目录写进模板（`suffix: Your working directory is {{cwd}}.`，prefix 里还有「工作目录 {{cwd}}」）。`cwd` **从来不是** `@deepseek-ai/dsh-system-prompt` 的提示词变量——宿主只为 `provider` / `model` 注册变量，工作目录由 `dsh-working-directory` 以 **required runtime context**（`interpolate: false`）每步按 agent/session 注入。strict 插值遇到未注册的 `{{cwd}}` 直接抛错，于是选中该 preset 的会话在首步组装系统提示词时就失败。现已从 `presets/cohub-cordis/agent.cordis.yml` 的 prefix / suffix 移除全部 `{{cwd}}`（保留 `{{model}}`）；工作目录仍由宿主 runtime context 照常注入，不依赖 persona 占位符。
+- **改动应落在包内 `presets/`，不是用户目录副本**：生效的预设由 `src/preset-runtime.ts` 在 `apply` 时用**包内** `presets/<id>/` 运行时注册（当场生效，不需重启）；复制到 `~/.dsh/.agent-presets/<id>/` 只是兼容依赖该目录的外部工具/部署脚本，改那份副本**不会**改变实际加载的 persona。排查本问题时不要再去编辑 `~/.dsh/.agent-presets/cohub-cordis/agent.cordis.yml`。
+
+### 可验证性
+
+- 新增 `test/preset-persona-prompt.ts`：从真实 preset 文件读出 persona 模板，喂给**真实的** `@deepseek-ai/dsh-system-prompt` 跑 `assemble()` + `renderPrompt()`——修复前的模板必须抛 `unknown prompt variable "{{cwd}}"`（回归锚点），修复后的模板必须成功且 `{{model}}` 被真实替换；再注册一条 required + `interpolate: false` 的 runtime context（正文含字面 `{{cwd}}`，等价 `dsh-working-directory`），证明工作目录本就由宿主 runtime 承载。
+
+> 0.13.29 已在 npm 公开且**不含**本修复，请勿把 0.13.29 当作修复版本。
+
+## [0.13.29] - 2026-11-30
+
+### 新增
+
+- **后台任务结果卡**：`job_output` 文本结果按 Markdown 展示，契约段落显示中文标题，支持完整原文切换；代码中的标签、未闭合标签、空结果和其它任务结果均保留可见内容。展示层不修改工具返回给模型的正文。
+- **上下文整理确认**：会话标题栏提供整理入口，按会话和 epoch 持久化提示状态；原生 provider 支持真实压缩动作，外部 provider 先预览请求并经确认填入草稿，保留已有草稿；交接稿可预览后创建新会话。
+- **委派上下文预算**：默认 250000 tokens 的自动预算与委派准入检查，包含缓存和投影压力；未实际降到阈值内时拒绝继续派发，设置变更在下一次检查生效。
+
+### 修复
+
+- **预算日志回调的接收者绑定**：保留 logger 方法的接收者，避免日志路径抛出 `TypeError: this is not a function` 中断会话。
+- **委派失败原文回传**：前台、批量和后台统一读取子会话最后可见错误原文；缺失时按诊断降级，取消保持原有失败状态并保留结构化调试字段。
+- 测试入口同时执行 `.ts` 与 `.mjs` 测试，结果卡测试纳入发布门禁。
+
+### 变更
+
+- **后台事件等待**：提交提示、调度技能和预设默认等待真实完成通知；通知已带完整正文时不重复读取，缺少正文时仅非阻塞读取一次。保留进度查询、通知恢复和显式阻塞依赖，不再承诺固定自动唤醒次数。
+
+## [0.13.28] - 2026-11-30
+
+### 修复
+
+- **POSIX 超时/取消真正终止整棵进程树**：`createDefaultRunner` 在非 Windows 上用 `detached` 建立独立进程组，终止时改走 `process.kill(-pid)`（SIGTERM，2 秒后 SIGKILL），组不存在再回退单进程 kill。此前只 kill 直接子进程，父进程退出后 graphify 派生的 AST 孙进程仍存活——Linux CI 的 `FAIL 真实 default runner：timeout 终止整棵进程树` 就是这条的实证，孙进程既泄漏又会拖住管道。
+- **Windows 行为不变**：仍走 `taskkill /PID <pid> /T /F`，不启用 detached（避免改变已验证的强杀路径）。
+
+## [0.13.27] - 2026-11-30
+
+### 新增
+
+- **Graphify 代码图查询**：新增 `cohub_graph_query`（查询符号/关系）与 `cohub_graph_refresh`（刷新索引）两个工具，核心 `src/graphify.ts`（GraphifyManager + 纯函数）、工具注册 `src/graphify-tools.ts`、角色引导文案 `src/graphify-guidance.ts`。
+- **首次缺图自动建图**：目标工程还没有图时，宿主自动跑一次本地 AST 派生索引（`--code-only`，不含语义 LLM），单 worker、`--no-cluster`；只写工程内 `graphify-out/`，不碰源码。同一 workspace 的并发首查合并为一次建图。
+- **查询不限并发，但仍有遍历预算与字符上限**：`cohub_graph_query` 按符号/关系输出**小结果**（`budget` 控制节点/边遍历量，超出返回 TRUNCATED 诊断；输出另有字符上限），不读整图；同一 workspace 的并发查询不设全局闸门，只有建图/刷新受控。`mode=status` 只报索引状态与新鲜度、不建图。
+- 图不保证最新或完整：初建失败 / 过期 / 无结果时回退 `grep` / `read`，不阻塞任务。
+
+### 变更
+
+- **角色引导**：按「写类角色 / 只读角色」分别注入一段集中短文案，同一工程共享一份索引、不重复建图。
+- **刷新权限分档**：`cohub_graph_refresh` 仅写类 / Cordis 子代理可调用，主代理与只读代理无权调用；同一工程并发刷新被合并且不同工程串行。
+
+### 可验证性
+
+- 新增 `test/graphify.ts`、`test/graphify-tools.ts`、`test/graphify-guidance.ts`（`test:all` 覆盖）。
+
+## [0.13.26] - 2026-11-29
+
+### 新增
+
+- **`delegate_batch` 支持后台批量（`background: true`）**：顶层加 `background: true` 后由「等整批结果」改为「只提交、立即返回」——每个合法 task 各自注册 1 个独立后台 job，返回每项自己的 `jobId`；结果用 `job_output` 取，取消用 `job_kill`。前台批量行为完全不变（缺省 `false`）。
+- 后台批量**只认显式 `background: true`**，不读 `config.delegateBackground`，不会把普通批量自动转成后台。
+
+### 变更
+
+- 后台批量下 todo 提醒只在结果成型时注入一次（前台路径）；后台分支在注入点之前 `return`，不再对后台任务注入「立刻回写 todo」提醒。
+- `skills/orchestrator.md`、`skills/co-team-lead.md` 补充后台批量用法与取消纪律（`job_kill` 前先用 `job_output` 取已得进度；每项都要有 `submitted` 记录；batch 与单发后台兼容）。
+
+### 修复
+
+- **失败隔离**：单项准备失败（skill 解析 / 路由 / 模型）只把该项标为 error 并在输出里写明原因，其余项照常提交；不再因一项失败让整批静默少项。
+- **取消与超时**：单项 job 的截止 / 取消 / strict 契约重写都在自己的生命周期内闭环，迟到结算被幂等挡住，不覆盖首次终态。
+
+### 可验证性
+
+- 新增 `test/batch-background.ts`（130 条断言）：后台提交、每项独立 jobId、失败隔离、取消、超时、strict 重写、前台兼容；`test/todo-nudge.ts` 同步更新断言。
 ## [0.13.25] - 2026-11-28
 
 ### 新增

@@ -4,6 +4,21 @@
   "title": "CoHub config",
   "type": "object",
   "properties": {
+    "graphify": {
+      "type": "object",
+      "description": "Graphify 代码图（MCP 只读查询通道 + 显式维护 CLI 的共享配置）",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "缺省 true；false 时 MCP 工具统一返回「未启用」并提示改用 grep/read"
+        },
+        "cli": {
+          "type": "string",
+          "description": "graphify 可执行文件（缺省 PATH 里的 graphify；Windows 可填绝对 .exe 路径）"
+        }
+      },
+      "additionalProperties": false
+    },
     "council": {
       "type": "object",
       "properties": {

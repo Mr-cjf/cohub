@@ -28,6 +28,8 @@ description: "Use for architecture review, code review, security audit, or desig
 
 ## 规则
 
+- 查符号/引用/调用/影响范围优先 MCP 工具 cohub_graph_query（缺图自动做一次本地 AST 初建，不必自己建）；已知文件直接 read；图旧/失败/无命中就 grep/read 回退。索引维护是有 shell 写权限者的显式动作，不要每次查询重建。详见 [Graphify 短规则](../cohub/references/graphify.md)。
+
 - 只审查相关写入结束后的稳定 diff、契约和检查证据。仅审查与本任务相关的变更；输入 diff 未变化且审查范围不变时不重复审查，新增修复或变更再复核受影响部分。
 
 - 使用可用的审查类 skills（如安全审查）与安全指南。

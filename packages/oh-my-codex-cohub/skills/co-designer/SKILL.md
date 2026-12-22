@@ -16,6 +16,8 @@ description: "Use for UI/UX design and implementation: pages, components, HTML/C
 
 ## 规则
 
+- 查符号/引用/调用/影响范围优先 MCP 工具 cohub_graph_query（缺图自动做一次本地 AST 初建，不必自己建）；已知文件直接 read；图旧/失败/无命中就 grep/read 回退。索引维护是有 shell 写权限者的显式动作，不要每次查询重建。详见 [Graphify 短规则](../cohub/references/graphify.md)。
+
 - 仅修改独占写入范围；与 co-fixer 共享的文件由同一所有者处理。
 - 只读检查的输入、范围和环境证据完全匹配时才复用；视觉状态或外部状态不满足该条件时重新检查。`implementation-only` 由指定负责人统一验证。
 

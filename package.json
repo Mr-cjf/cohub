@@ -5,8 +5,12 @@
   "scripts": {
     "build:opencode": "cd packages/oh-my-opencode-cohub && npm run build",
     "build:dsh": "cd packages/dsh-cohub && npm run build",
+    "build:office": "cd packages/dsh-cohub-office && npm run build",
+    "test:office": "cd packages/dsh-cohub-office && npm run test:all",
     "build:codex": "npm --prefix packages/oh-my-codex-cohub run build",
     "test:codex": "npm --prefix packages/oh-my-codex-cohub test",
-    "install:codex": "npm --prefix packages/oh-my-codex-cohub run install:local"
+    "install:codex": "npm --prefix packages/oh-my-codex-cohub run install:local",
+    "config:web": "node packages/cohub-settings/src/cli.mjs",
+    "test:settings": "node --test packages/cohub-settings/test/*.test.mjs"
   }
 }

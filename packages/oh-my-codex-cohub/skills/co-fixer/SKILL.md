@@ -31,3 +31,7 @@ description: "Use to implement code changes per plan or review findings, includi
 - 不静默吞掉失败；测试不通过不能宣称完成。
 - 涉及界面改动时与 co-designer 产出保持一致。
 - 始终中文输出。
+
+## Graphify
+
+- 查符号/引用/调用/影响范围优先 MCP 工具 cohub_graph_query（缺图自动做一次本地 AST 初建，不必自己建）；已知文件直接 read；图旧/失败/无命中就 grep/read 回退。索引维护是有 shell 写权限者的显式动作，不要每次查询重建。详见 [Graphify 短规则](../cohub/references/graphify.md)。
