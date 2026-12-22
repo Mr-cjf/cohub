@@ -70,8 +70,10 @@ import {
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
 import { assertDualActivationSpec, describeActivationContractError } from "./contract-probe.ts";
 import { resolveRootSessionId } from "./review-collector.ts";
-import type { OfficeRunModel } from "./office-store.ts";
-import { cleanModelToken } from "./office-store.ts";
+import type { OfficeRunModel } from "./run-model.ts";
+import { cleanModelToken } from "./run-model.ts";
+// 内核生命周期服务（T2）：dispatchId 生成器与事件服务同源；delegate 不再依赖办公室模块。
+import { nextDispatchId } from "./lifecycle.ts";
 import {
   resolveOutputContract,
   describeContractForPrompt,
@@ -253,14 +255,11 @@ export interface DelegateObserver {
 }
 
 /**
- * 本次派发的唯一 dispatchId（模块级单调序号 + 时间戳）：observer 用它精确定位记录，
- * 不依赖用户 task.id，也不依赖 (skill, attempt) 的队列顺序。
+ * 本次派发的唯一 dispatchId 生成器已迁至内核生命周期服务模块（./lifecycle.ts，T2）：
+ * 模块级单调序号 + 时间戳，observer 用它精确定位记录，不依赖用户 task.id 或 (skill, attempt) 顺序。
+ * 保留旧名 nextOfficeDispatchId 的再导出，既有调用方（delegate_batch.ts / 测试）零变化。
  */
-let officeDispatchSeq = 0;
-export function nextOfficeDispatchId(prefix: string): string {
-  officeDispatchSeq += 1;
-  return prefix + "-" + Date.now().toString(36) + "-" + officeDispatchSeq.toString(36);
-}
+export { nextDispatchId, nextOfficeDispatchId } from "./lifecycle.ts";
 
 /**
  * 根会话判定：有 header.parentSession 血缘证据时上溯到真根（复用 review-collector 的共用判定），
@@ -2996,7 +2995,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           // 统一经 reportAttempt 上报，observer 缺省时该函数立即 return（零行为变化）。
           const attemptStartedAt = Date.now();
           const attemptNo = attempt + 1;
-          const dispatchId = nextOfficeDispatchId("delegate");
+          const dispatchId = nextDispatchId("delegate");
           const officeRootId = resolveOfficeRootSessionId(parent);
           const officeTeamId = teamScope.team?.id;
           const reportAttempt = (

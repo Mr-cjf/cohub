@@ -1,4 +1,4 @@
-import { isSubagentSession } from "./graphify-tools.ts";
+import { isSubagentSession } from "./agent-scope.ts";
 
 /** 按当前代理实际可见的写入工具选择面板。宿主可能只对某个会话隐藏 Todo。 */
 export function taskPanelFor(agent: any): "timeline" | "todo" | undefined {

@@ -305,9 +305,10 @@ var defaultOfficePanel = Object.freeze({
 
     // uiSession 不在宿主 0.2.2-rc.5 的 client 服务表里：把它列进 inject 会让整个客户端插件
     // 因依赖缺失而不实例化（设置页与「上下文整理」入口一起消失）。本模块不使用它的任何能力。
+    // T2：内核客户端不再内联办公室——已移除 sidebarRightTabs / sidebarRight 两个仅办公室使用的
+    // 可选宿主服务依赖；办公室面板 / 右栏类型 / slot / 关闭钩子由 T3 迁到独立办公室插件后在那里注入。
     var inject = [
       "slots", "locale", "remote", "remote.session", "remote.agentPresets", "configForms", "sessions",
-      "sidebarRightTabs", "sidebarRight",
     ];
 
     /** src/skills.ts 中 COHUB_SKILLS 的真实清单与顺序。 */
@@ -8053,95 +8054,16 @@ function createOfficeBridge(ctx, integrations) {
       }
 
       var controller = buildSkillsController(ctx, scope);
-      // ── 两个办公室作用域（同一个 factory，不是两份实现）────────────────
-      // global：左侧栏面板 / 设置页的**默认**办公室（不选会话、跨全部会话）。
-      var globalScope = createOfficeScope(ctx, "global", null, integrations);
-      var officeController = globalScope.controller;
-      var officeBridge = globalScope.bridge;
-      var officeLoadSnapshot = officeBridge.loadSnapshot;
-
-      // 右栏 per-session 作用域注册表：引用计数。A / B 各自独立，关掉一个不影响另一个；
-      // 绑定只来自 slot 注入的受信任 sessionId，**全局会话选择改不了它**。
-      var sessionScopes = new Map();
-      /**
-       * 取得某会话的 per-session scope。`sessionId` 是注入的会话（动作键），
-       * `rootSessionId` 是**已授权根**（取证键）：二者不同（子会话）时数据只按授权根取。
-       */
-      function acquireSessionScope(sessionId, rootSessionId) {
-        var rootOfScope = normalizeRootSessionId(rootSessionId);
-        var key = normalizeRootSessionId(sessionId);
-        if (key === null) return null;
-        var record = sessionScopes.get(key);
-        if (!record) {
-          record = { refs: 0, rootSessionId: rootOfScope || key, scope: createOfficeScope(ctx, "session", rootOfScope || key, null, key) };
-          sessionScopes.set(key, record);
-        }
-        record.refs += 1;
-        // 每个 tab 的 controller 自己计进入/离开（panelOpened 在各自实例里）。
-        record.scope.controller.enterPanel();
-        return record.scope.controller;
-      }
-      function releaseSessionScope(sessionId) {
-        var key = normalizeRootSessionId(sessionId);
-        if (key === null) return;
-        var record = sessionScopes.get(key);
-        if (!record) return;
-        try { record.scope.controller.leavePanel(); } catch (error) { /* 已销毁 */ }
-        record.refs -= 1;
-        if (record.refs > 0) return;
-        sessionScopes.delete(key);
-        record.scope.dispose();
-      }
-      var officeScopeActions = {
-        refresh: function (sessionId) {
-          var record = sessionScopes.get(normalizeRootSessionId(sessionId));
-          return record ? record.scope.controller.refresh(true) : null;
-        },
-        selectTeam: function (sessionId, teamId) {
-          var record = sessionScopes.get(normalizeRootSessionId(sessionId));
-          if (record) record.scope.controller.selectTeam(teamId);
-        },
-        selectRole: function (sessionId, roleId) {
-          var record = sessionScopes.get(normalizeRootSessionId(sessionId));
-          if (record) record.scope.controller.selectRole(roleId);
-        }
-      };
-
-      ctx.effect(function () {
-        return function () {
-          // 卸载：先停全局作用域，再逐个释放还活着的 session 作用域（互不依赖）。
-          try { globalScope.dispose(); } catch (error) { /* 已销毁 */ }
-          var records = [];
-          sessionScopes.forEach(function (record) { records.push(record); });
-          sessionScopes.clear();
-          for (var i = 0; i < records.length; i += 1) {
-            try { records[i].scope.dispose(); } catch (error) { /* 已销毁 */ }
-          }
-        };
-      }, "cohub: office scope wiring");
-
+      // T2：内核客户端不再内联办公室——不再创建办公室作用域（global / per-session）、不再接线
+      // 办公室 bridge / controller、不再注册办公室面板与右栏。办公室面板/右栏由 T3 的独立插件负责，
+      // 其数据通过内核公开服务 cohubLifecycle 订阅；本文件仅保留设置页（skills 控制器）与通用视图。
       ctx.effect(function () {
         return controller.start();
       }, "cohub: agent model settings wiring");
 
       var injected = function () {
         return {
-          hooks: { cohubSkills: controller.store, cohubOffice: officeController.store },
-          canRefreshOffice: typeof officeLoadSnapshot === "function",
-          openOffice: function () { officeController.open(); },
-          closeOffice: function () { officeController.close(); },
-          // 用户点刷新：连同会话列表一起重载（401/暂时失败、会话增删都能自愈）。
-          refreshOffice: function () { return officeController.refresh(true); },
-          selectOfficeRoot: function (rootSessionId) {
-            // 只接受授权列表里的会话；切换后旧快照/团队选择立即作废（controller.syncRoot 负责）。
-            var accepted = typeof officeBridge.selectRoot === "function" ? officeBridge.selectRoot(rootSessionId) === true : false;
-            if (!accepted) return false;
-            officeController.syncRoot();
-            officeController.refresh();
-            return true;
-          },
-          selectOfficeTeam: function (teamId) { officeController.selectTeam(teamId); },
-          selectOfficeRole: function (roleId) { officeController.selectRole(roleId); },
+          hooks: { cohubSkills: controller.store },
           editRow: function (name, field, value) {
             controller.editRow(name, field, value);
           },
@@ -8261,98 +8183,10 @@ function createOfficeBridge(ctx, integrations) {
         return ctx.locale.bind(NS)("nav");
       };
 
-
-
-      // 左侧栏「办公室」：sidebar.panellist 提供导航条目，main 提供同 id 的主内容视图。
-      // 打开 / 切到其他面板完全交给宿主（ctx.layout.selectPanel），不注入 DOM、不猜路由。
-      var officePanelLabel = function () {
-        return ctx.locale.bind(NS)("officePanelNav");
-      };
-      var exitOfficePanel = function () {
-        // 返回对话：null 是宿主 ctx.layout.selectPanel 的「回到会话」语义（见 LayoutController）。
-        if (ctx.layout && typeof ctx.layout.selectPanel === "function") {
-          try { ctx.layout.selectPanel(null); } catch (error) { /* 宿主未提供 main 面板 */ }
-        }
-      };
-      var officePanelInjected = function () {
-        var props = injected();
-        props.enterOfficePanel = function () { officeController.enterPanel(); };
-        props.leaveOfficePanel = function () { officeController.leavePanel(); };
-        props.exitOfficePanel = exitOfficePanel;
-        return props;
-      };
-
-      ctx.slots.inject("main", function () {
-        return ctx.slots.register({
-          name: "main",
-          key: OFFICE_PANEL_ID,
-          locale: NS,
-          inject: officePanelInjected
-        }, OfficePanel);
-      });
-
-      ctx.slots.inject("sidebar.panellist", function () {
-        return ctx.slots.register({
-          name: "sidebar.panellist",
-          id: OFFICE_PANEL_ID,
-          order: OFFICE_PANEL_ORDER,
-          label: officePanelLabel,
-          locale: NS
-        }, OfficePanelIcon);
-      });
-
-      // ── 官方右侧栏：办公室 tab 类型 + tab 内容 ──────────────────────────────
-      // 依据 0.13.31 真实客户端源码（dsh-client-ui-sidebar-right/lib/client.js）核对：
-      //  - ctx.sidebarRightTabs.register({id,kind,multiple,priority,title,guide[]})：只注册 tab 类型 + guide 元数据；
-      //  - 「开始」卡片由宿主 GuideBody 用默认 EntryBox 渲染：该 slot 无插件注册时走 fallback，
-      //    onPick → tab.actions.openTab(kind,{replaceTab:true}) + tab.actions.close()；
-      //    插件不注册 sidebar.right.tab.guide.entry —— 注册会顶掉默认卡片并丢掉打开动作；
-      //  - ctx.slots.inject("sidebar.right.pane.tab", ...)：keyed per-session，tab 内容 seat；
-      //  - 展开/全屏复用宿主自己的控件，不新建。
-      var officeTabTitle = function () { return ctx.locale.bind(NS)("officeTabTitle"); };
-      var officeTabDescription = function () { return ctx.locale.bind(NS)("officeTabDescription"); };
-      if (ctx.sidebarRightTabs && typeof ctx.sidebarRightTabs.register === "function") {
-        ctx.effect(function () {
-          var stopTabType = ctx.sidebarRightTabs.register({
-            id: OFFICE_TAB_ID,
-            kind: OFFICE_TAB_KIND,
-            multiple: true,
-            priority: "extension",
-            title: officeTabTitle,
-            guide: [{ id: "open", order: 30, title: officeTabTitle, description: officeTabDescription, icon: OfficePanelIcon }]
-          });
-          return function () { if (typeof stopTabType === "function") stopTabType(); };
-        }, "cohub: office sidebar tab type");
-
-        ctx.slots.inject("sidebar.right.pane.tab", function () {
-          return ctx.slots.register({
-            name: "sidebar.right.pane.tab",
-            key: OFFICE_TAB_ID,
-            locale: NS,
-            inject: function (sessionId) {
-              return {
-                officeSessionId: normalizeRootSessionId(sessionId),
-                hooks: { cohubSkills: controller.store },
-                acquireOfficeScope: acquireSessionScope,
-                releaseOfficeScope: releaseSessionScope,
-                officeScopeActions: officeScopeActions
-              };
-            }
-          }, OfficeTabBody);
-        });
-
-        if (ctx.sidebarRight && typeof ctx.sidebarRight.registerCloseHandler === "function") {
-          ctx.effect(function () {
-            var stopCloseHandler = ctx.sidebarRight.registerCloseHandler(OFFICE_TAB_KIND, function (sessionId) {
-              // tab 关闭：内容组件卸载时按引用计数释放。这里**只留诊断**——
-              // 同一会话可能有多个 tab，直接 dispose 会误杀另一个还开着的视图。
-              // stage 只用服务端 OFFICE_LOG_STAGES 里的枚举（close 不在白名单）。
-              officeClientLog("office-tab-close", { path: "lifecycle", stage: "request", status: null });
-            });
-            return function () { if (typeof stopCloseHandler === "function") stopCloseHandler(); };
-          }, "cohub: office tab close handler");
-        }
-      }
+      // T2：内核客户端不再注册办公室面板（main / sidebar.panellist）、右栏类型
+      // （sidebarRightTabs.register）、右栏内容 slot（sidebar.right.pane.tab）与关闭钩子
+      // （sidebarRight.registerCloseHandler）。相关组件与纯函数仍保留在本文件中供 T3 迁出；
+      // 这里只保留内核自己的设置页 settings.section 注册。
       ctx.slots.inject("settings.section", function () {
         return ctx.slots.register({
           name: "settings.section",

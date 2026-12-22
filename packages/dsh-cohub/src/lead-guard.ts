@@ -43,7 +43,7 @@
 import { LEAD_SCHEDULER_TOOL_ALLOW } from "./lead-tool-names.ts";
 export { LEAD_SCHEDULER_TOOL_ALLOW };
 import { parseRestrictableNames } from "./delegate.ts";
-import { isSubagentSession, readComposedPresetId } from "./graphify-tools.ts";
+import { isSubagentSession, readComposedPresetId } from "./agent-scope.ts";
 import type { CustomRoleConfig, RoleOverride, TeamConfig } from "./roles.ts";
 import { isDispatchOnlyPresetId, PRIMARY_AGENT_ROLE } from "./roles.ts";
 

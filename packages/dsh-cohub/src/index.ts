@@ -21,11 +21,10 @@ import { renderLeadSection } from "./roles.ts";
 import { CUSTOM_ROLE_POLL_MS, createCustomSkillRegistry } from "./custom-skills.ts";
 import { createCouncilTool } from "./council";
 import { createDelegateTool } from "./delegate";
-import { OfficeStore } from "./office-store.ts";
-import { createOfficeObserver } from "./office-observer.ts";
 import { createDelegateBatchTool } from "./delegate_batch.ts";
-// ⑥b/⑥c 办公室只读运行面：连接/会话的**生命周期就绪**（`ctx.inject`）+ 持久 JSONL 诊断日志。
-import { installOfficeRuntime } from "./office-runtime.ts";
+// 内核生命周期服务（T2）：版本化公开服务 cohubLifecycle —— 只发布委派生命周期事件与只读配置快照。
+// 内核不再内联办公室：办公室等可选功能由外部插件经 ctx.inject(["cohubLifecycle"], …) 订阅。
+import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
@@ -51,53 +50,6 @@ import {
   resetGraphifyGuidanceEnabledSource,
   setGraphifyGuidanceEnabledSource,
 } from "./graphify-guidance.ts";
-
-/**
- * 读宿主真实工作区（只读探测，拿不到返回 null）。
- *
- * 只在真实服务上尝试公开形状：字符串服务本身、`path/cwd/current/root` 等只读字段，
- * 以及 `get()/getPath()/currentPath()` 等无参读法。**不读**会话/客户端自报的值，
- * 也不用 `process.cwd()` 冒充（用户在 GUI 里切换工作区后它不再等于当前工作区）。
- */
-function readHostWorkspaceRoot(ctx: any): string | null {
-  for (const name of ["workingDirectory", "workspace", "launchEnvironment"]) {
-    const service = ctx?.reflect?.get?.(name, false);
-    if (service === null || service === undefined) continue;
-    if (typeof service === "string") {
-      if (service.trim() !== "") return service.trim();
-      continue;
-    }
-    if (typeof service !== "object") continue;
-    // `workingDirectory.defaultDirectory` 是宿主真实部署级工作区字段
-    // （dsh-working-directory/lib/index.js:18-29 `Config.defaultDirectory ?? process.cwd()`，绝对路径）。
-    for (const key of ["defaultDirectory", "path", "cwd", "current", "root", "workspacePath", "directory"]) {
-      const value = (service as Record<string, unknown>)[key];
-      if (typeof value === "string" && value.trim() !== "") return value.trim();
-    }
-    for (const method of ["get", "getPath", "currentPath"]) {
-      const fn = (service as Record<string, unknown>)[method];
-      if (typeof fn !== "function") continue;
-      try {
-        const value = (fn as () => unknown).call(service);
-        if (typeof value === "string" && value.trim() !== "") return value.trim();
-      } catch { /* 探测失败继续 */ }
-    }
-  }
-  return null;
-}
-
-/** 授权来源缺失时的可诊断原因（fail-closed，不影响 delegate）。 */
-function describeMissingOfficeAuth(state: {
-  hasSessions: boolean;
-  hasReadSession: boolean;
-  hasListSessions: boolean;
-}): string {
-  const missing: string[] = [];
-  if (!state.hasSessions) missing.push("sessions 服务");
-  if (!state.hasReadSession) missing.push("sessions.get");
-  if (!state.hasListSessions) missing.push("sessions.list");
-  return "缺少 " + missing.join("、");
-}
 
 /**
  * 安全地标记为 volatile（配置热更新）。
@@ -644,12 +596,6 @@ function readVolatile<T>(value: T | { get(): T }): T {
   return typeof holder?.get === "function" ? holder.get() : (value as T);
 }
 
-/** 插件 ctx → 办公室 store：bridge（office-remote）只读快照的入口，不接管 store 生命周期。 */
-const officeStores = new WeakMap<object, OfficeStore>();
-export function officeStoreOf(ctx: any): OfficeStore | undefined {
-  return officeStores.get(ctx);
-}
-
 export function apply(ctx: any, config: any) {
   // ① 中文语言指令 —— 注入到系统提示词（对应 OpenCode 的 experimental.chat.system.transform）
   ctx.effect(() => ctx.systemPrompt.section({
@@ -820,6 +766,30 @@ export function apply(ctx: any, config: any) {
   });
   const currentSkills = () => config.skills.get();
 
+  // ③b 内核生命周期服务（T2）：版本化公开服务 `cohubLifecycle`（见 src/lifecycle.ts）。
+  //    · 事件：delegate/start → delegate/bind → delegate/end，以唯一 dispatchId 关联同一次 attempt
+  //      （重试各自独立）；observer 只搬运事件，绝不改变派发 / 取消 / 预算 / 权限 / 结果回执语义；
+  //      所有钩子与订阅者抛错都被吞掉（warn 级日志），不会影响主流程。
+  //    · 配置：只读的角色 / 团队 / 模型 / activeTeam 快照（revision 递增，订阅可感知变化）。
+  //    · 办公室等可选功能不再由内核内联：外部插件用 ctx.inject(["cohubLifecycle"], child => …) 订阅。
+  //    · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级：工具自身照常工作，只是不暴露服务。
+  const lifecycle = createLifecycleService({
+    logger: ctx.logger,
+    readConfig: () => ({
+      skills: currentSkills(),
+      customRoles: readVolatile(config.customRoles),
+      roleOverrides: readVolatile(config.roleOverrides),
+      teams: readVolatile(config.teams),
+      activeTeam: readVolatile(config.activeTeam),
+    }),
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub lifecycle] 服务提供失败（已忽略，订阅不可用）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => lifecycle.dispose(), "cohub: lifecycle");
+
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的
   // plugin 对象，导致 cordis 仅以包装层的 inject 解析依赖；若包装层未声明 subagents，
@@ -830,40 +800,9 @@ export function apply(ctx: any, config: any) {
   if (!subagentsService) {
     throw new Error("cohub: delegate tool requires the subagents service (@deepseek-ai/dsh-subagent)");
   }
-  // ⑥ 办公室运行状态（P6）：真实 delegate/delegate_batch 生命周期 → 内存 store。
-  //    observer 只搬运事件，绝不改变派发/取消语义；store 随插件 dispose 清空。
-  const officeStore = new OfficeStore();
-  ctx.effect(() => () => officeStore.dispose(), "cohub: office store");
-  // bridge（office-remote）取快照的最小入口：按插件 ctx 查 store，不额外暴露可变状态。
-  officeStores.set(ctx, officeStore);
-
-  // ⑥b/⑥c 办公室只读运行面：**Cordis 生命周期就绪** + 持久诊断日志（P1 重写）。
-  //    · 旧实现：`ctx.effect(...)` 在挂载那一刻同步读一次 `ctx.reflect.get('connection', false)`，
-  //      结果缓存进闭包，既不订阅也不重试。宿主 `connection` 在 apply 里 await BrowserAuth 之后
-  //      才 provide，启动时序一变，三条立绘路由 + roots/snapshot 就永久缺失，authorizer 还会被
-  //      固化成 unavailable。`reflect.get(name, false)` 只表示「允许返回提供者尚未 ACTIVE 的实现」，
-  //      **不等待服务就绪**（cordis 4.1.0 实测）——旧注释的这层含义是误述，已移除。
-  //    · 现在：`ctx.inject(['connection'], child => …)` 等 connection 就绪后，在子作用域挂
-  //      立绘素材 3 条 + `POST /api/cohub/office/client-log`；`child.inject(['sessions'], …)` 再等
-  //      会话就绪后挂 roots/snapshot，并显式把子作用域的 connection 传下去。
-  //      服务 remove/provide 时 cordis 会 unload 旧 fiber 并重跑回调 → 旧路由 dispose、重新注册，
-  //      不会重复注册冲突；workspaceRegistry 按请求读取，缺失不会把端点整体判成 unavailable。
-  //    · 根 inject 不变（不含 connection）：无 Web 的 headless 宿主里 delegate / delegate_batch
-  //      照常可用，connection 不是全局硬依赖。
-  //    · 认证不可绕：所有路由只走 `connection.fetch.register`，匿名 401 / 非 owner 403 由宿主
-  //      `/api` admission 完成；素材 allowlist、原 owner 门禁、roots/snapshot 权限一律保留。
-  //    · 诊断：默认写 `<dshHome>/logs/dsh-cohub/office.jsonl`（JSONL，2MB×2 轮转，状态去重），
-  //      waiting/ready/removed/rebind 各阶段与 register/http 状态码都留证据；写失败降级 console。
-  const officeRuntime = installOfficeRuntime(ctx, {
-    store: officeStore,
-    readHostWorkspaceRoot: () => readHostWorkspaceRoot(ctx),
-    describeMissingAuth: describeMissingOfficeAuth,
-  });
-  ctx.logger?.info?.("[cohub office] 诊断日志：" + officeRuntime.logFilePath);
-  ctx.effect(() => () => officeRuntime.dispose(), "cohub: office runtime");
   // 注册段保持「配置对象直接内联在 register 调用里」的原形式（B 基线写法）：
   // 抽成局部变量不会改变运行时语义，但会让源码级接线断言（配置必须与注册同段）失效，
-  // 且容易在后续改动中漏掉某个字段 —— 这里只在原位置**并集** observer（P6 办公室）。
+  // 且容易在后续改动中漏掉某个字段 —— observer 是内核生命周期服务（不再创建办公室 store）。
   ctx.tools.register(createDelegateTool(ctx, () => currentSkills(), {
     delegateEnvContract: config.delegateEnvContract,
     delegateRetry: config.delegateRetry,
@@ -880,8 +819,8 @@ export function apply(ctx: any, config: any) {
     // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
     // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
     delegationContextBudget: config.delegationContextBudget,
-    // P6（办公室）：只搬运生命周期事件，绝不改变派发 / 取消语义。
-    observer: createOfficeObserver(officeStore),
+    // 内核生命周期事件：只搬运事件，绝不改变派发 / 取消语义（观察者由外部插件订阅）。
+    observer: lifecycle.observer,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -901,8 +840,8 @@ export function apply(ctx: any, config: any) {
     // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
     // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
     delegationContextBudget: config.delegationContextBudget,
-    // P6（办公室）：同上，仅观测。
-    observer: createOfficeObserver(officeStore),
+    // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
+    observer: lifecycle.observer,
   }, () => currentSettings()));
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）

@@ -26,46 +26,15 @@ export type OfficeRunStatus =
 
 export type OfficeTerminalStatus = "completed" | "failed" | "timeout" | "aborted";
 
-/**
- * 模型身份来源（run.model.source 的共享枚举，UI 侧复用同一形状）：
- * - `activation`：本次派发的 startActivation spec.agentOptions 里真实生效的模型；
- * - `inherited-unresolved`：本次没有给出可用模型 id，模型继承父会话且具体 id 未解析；
- * - `configuration`：**仅 UI 侧**表示「配置里写的是这个模型」——不得进入 run.model。
- */
-export type OfficeModelSource = "activation" | "inherited-unresolved" | "configuration";
-
-/**
- * `run.model` 的唯一形状（严格白名单，五个字段封顶）。
- *
- * `inference` 恒为 `"unknown"`：插件只能证实「交给 startActivation 的是什么」，
- * 宿主最终是否再降级 / 别名转接到别的模型，本包无从证实，绝不写成实证。
- * `fallback: "catalog"` 只有在确实发生了「目录首选模型回退」时才标，绝不无依据猜测。
- */
-export interface OfficeRunModel {
-  provider?: string;
-  id?: string;
-  source: OfficeModelSource;
-  fallback?: "catalog";
-  inference: "unknown";
-}
+// 模型身份形状（OfficeModelSource / OfficeRunModel）与 cleanModelToken 是内核通用定义：
+// T2 起定义在 ./run-model.ts（派发层与生命周期服务只依赖它，不再由内核反向依赖办公室）。
+// 这里原样 re-export，既有从 office-store 导入的调用方（办公室 UI / 测试）零变化。
+import { cleanModelToken, type OfficeModelSource, type OfficeRunModel } from "./run-model.ts";
+export { cleanModelToken };
+export type { OfficeModelSource, OfficeRunModel };
 
 /** 只有这两种来源允许进 run.model（configuration 属于 UI 配置态，不进运行态）。 */
 const RUN_MODEL_SOURCES = new Set<string>(["activation", "inherited-unresolved"]);
-
-const MODEL_FIELD_MAX = 120;
-
-/**
- * 单个模型身份字段的可接受形态：单行、非空、无 URL / endpoint 痕迹。
- * 不合格时该字段整体省略（绝不把可疑字符串塞进快照）。
- */
-export function cleanModelToken(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const text = value.trim();
-  if (text === "" || text.length > MODEL_FIELD_MAX) return undefined;
-  if (/[\r\n\t]/.test(text)) return undefined;
-  if (text.includes("://") || text.includes("=")) return undefined;
-  return text;
-}
 
 /**
  * `run.model` 的只读白名单校验：只保留 provider / id / source / fallback / inference。

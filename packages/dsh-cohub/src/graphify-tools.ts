@@ -29,8 +29,11 @@
 // 唯一的额外进程是**只读** `git rev-parse --show-toplevel`（同 worktree 归一到同一项目根，
 // 不同 worktree 各自成根，绝不合并），失败保守回退可信 cwd 并缓存结论。
 
-import { isSubagentSession } from "./agent-scope.ts";
-export { isSubagentSession };
+// 会话身份辅助（isSubagentSession / readComposedPresetId）已移回内核通用模块 ./agent-scope.ts（T2）：
+// task-panel / todo-gate / lead-guard 等内核模块不再经由本文件（Graphify 可选功能）间接取用；
+// 这里保留再导出，既有从 graphify-tools 导入的调用方（含 graphify 测试）零变化。
+import { isSubagentSession, readComposedPresetId } from "./agent-scope.ts";
+export { isSubagentSession, readComposedPresetId };
 import { execFile } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve as resolvePath } from "node:path";
@@ -99,50 +102,6 @@ export interface GraphifyToolDeps {
   createManager?: (options: GraphifyManagerOptions) => GraphifyManager;
   /** 缺图自动首建的等待上限（毫秒；缺省 {@link AUTO_BUILD_WAIT_MS_DEFAULT}，测试用于验证超时收敛）。 */
   autoBuildWaitMs?: number;
-}
-
-/** 取当前 agent 的 preset id：`agentPresets.composedPreset(agent.ctx)`，兜底 `presetForSession`。 */
-export function readComposedPresetId(ctx: any, agent: any): string {
-  const readService = (): any => {
-    try {
-      const viaReflect = ctx?.reflect?.get?.("agentPresets", false);
-      if (viaReflect) return viaReflect;
-    } catch {
-      /* 非 cordis 上下文（测试 stub）：继续走下面的 get */
-    }
-    try {
-      const viaGet = typeof ctx?.get === "function" ? ctx.get("agentPresets") : undefined;
-      if (viaGet) return viaGet;
-    } catch {
-      /* 服务缺失：视为不可用 */
-    }
-    try {
-      const viaAgent = typeof agent?.ctx?.get === "function" ? agent.ctx.get("agentPresets") : undefined;
-      if (viaAgent) return viaAgent;
-    } catch {
-      /* 同上 */
-    }
-    return undefined;
-  };
-  const presets = readService();
-  if (!presets) return "";
-  try {
-    if (agent?.ctx !== undefined && typeof presets.composedPreset === "function") {
-      const composed = presets.composedPreset(agent.ctx);
-      if (typeof composed === "string" && composed.trim().length > 0) return composed.trim();
-    }
-  } catch {
-    /* 取不到就落下一档 */
-  }
-  try {
-    if (agent?.session !== undefined && typeof presets.presetForSession === "function") {
-      const stored = presets.presetForSession(agent.session);
-      if (typeof stored === "string" && stored.trim().length > 0) return stored.trim();
-    }
-  } catch {
-    /* 兜底失败 → 空串，调用方按未知处理 */
-  }
-  return "";
 }
 
 /**

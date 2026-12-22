@@ -606,7 +606,7 @@ export function createDelegateBatchTool(
       let childId = "";
       let finished = false;
       /** 本次派发实际交给 startSubagentRun 的模型身份（只读元数据；解析出来再补一次 start 记录）。 */
-      let officeAttemptModel: import("./office-store.ts").OfficeRunModel | undefined;
+      let officeAttemptModel: import("./run-model.ts").OfficeRunModel | undefined;
       const finish: OfficeFinish = (outcome, reason) => {
         if (finished) return;
         // fireInterrupt 先记录归因再 abort；result 可能在 abort 时同步拒绝，
