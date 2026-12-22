@@ -36,6 +36,7 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   // cohub 委派面（host 层注册，对本 agent 是 global 层，可裁可留）
   "delegate",
   "delegate_batch",
+  "delegate_control",
   "council_session",
   // 宿主原生编排（preset 已挂 workflow）
   //

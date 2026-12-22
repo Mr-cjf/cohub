@@ -28,6 +28,8 @@ import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts"
 // 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
 import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
 import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
+// 批5：delegate_control 工具面（后台任务发现 / 查询 / 控制）+ M2 开关 delegateControl.enabled。
+import { DelegateControlConfig, installDelegateControlTool, isDelegateControlEnabled } from "./delegate-control.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
@@ -487,6 +489,15 @@ export const Config = z.object({
   /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理默认等待完成通知。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateBackground: volatileSchema(DelegateBackgroundConfig),
+  /** delegate_control 控制面开关（批5 / M2「开关试用」）：默认关闭。
+   *  关闭：工具定义仍全局常驻注册（保证 lead-guard 白名单名校验通过），但 when 恒为 false →
+   *  对模型不可见、不进 schema、不可执行；现有默认工具面与行为逐字不变（仍前台、仍按既有配置）。
+   *  开启：对非子代理会话（主代理 / 纯调度队长）暴露 delegate_control（list/status/steer/pause/resume/cancel），
+   *  由 cohubBackgroundTasks 服务执行；pause/resume 仍集中由 native-capabilities 门控（rc.4 恒返
+   *  CAPABILITY_UNAVAILABLE）。本开关不改变 delegate / delegate_batch 的委派与后台提交判定
+   *  （仍由 delegateBackground 与显式 background 参数决定）。
+   *  volatile：设置页可改、热生效（when / include 每次读取开关快照）。 */
+  delegateControl: volatileSchema(DelegateControlConfig),
   /** 子代理工具表裁剪（P1-1）：按角色 deny 裁剪，默认开启，失败自动回退全量工具 */
   toolFilter: ToolFilterConfig,
   /** 子代理独立精简 preset：按 skill 映射 readonly / write preset，默认开启。
@@ -521,7 +532,7 @@ export const Config = z.object({
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverConfig };
+export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, DelegateControlConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverConfig };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -572,6 +583,7 @@ const CohubSettingsSchema = z.object({
   delegateRetry: DelegateRetry,
   resultBudget: ResultBudgetConfig,
   delegateBackground: DelegateBackgroundConfig,
+  delegateControl: DelegateControlConfig,
 });
 
 /** 本包内置的 agent preset 目录（随 files 字段打包进 npm 包） */
@@ -766,6 +778,8 @@ export function apply(ctx: any, config: any) {
     delegateRetry: config.delegateRetry.get(),
     resultBudget: config.resultBudget.get(),
     delegateBackground: config.delegateBackground.get(),
+    // 批5：delegate_control 可见性开关（默认 false）。每次读取现取 volatile 当前值 → 设置页热改即生效。
+    delegateControl: readVolatile(config.delegateControl),
     delegateSubagentPreset: config.delegateSubagentPreset.get(),
     // 团队过滤（Config.teams / activeTeam）：派发层据此限定可派角色；activeTeam 为空 → 不限制。
     // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效；
@@ -901,6 +915,20 @@ export function apply(ctx: any, config: any) {
     // 批2：后台任务控制表（同上；delegate_batch 缺省按 delegateBackground 配置，须全部角色命中 defaultFor 才后台）。
     backgroundTasks,
   }, () => currentSettings()));
+
+  // ④c2 delegate_control 控制面（批5）：后台任务的发现 / 查询 / 控制工具。
+  //    · 始终注册定义（静态工具名在目录中，lead-guard 的 tools.restrict 白名单校验不会报未知名字）；
+  //      开关关闭时 when 恒为 false → 不进模型 schema / 不可执行，默认工具面与行为逐字不变。
+  //    · 开关开启后只对非子代理会话可见（roles.ts 的 deny 表同时裁掉子代理侧同名工具）。
+  //    · 身份/授权取自 exec.agent（owner 或真实存活祖先），pause/resume 等能力门控统一在服务层。
+  //    · 用 getter 读 volatile 开关：设置页热改后下一次工具判定即生效，无需重挂载。
+  ctx.effect(() => {
+    const control = installDelegateControlTool(ctx, {
+      backgroundTasks,
+      readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl)),
+    });
+    return () => control.dispose();
+  }, "cohub.delegateControl()");
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）
   //    · 0.3 通过 tools.include 按当前 scope 提供工具。旧版使用 register 的 when，

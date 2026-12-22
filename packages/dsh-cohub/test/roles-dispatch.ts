@@ -37,12 +37,14 @@ function group(title: string): void {
 }
 
 // ── 接线前的旧值（逐字抄自 git HEAD=4eca559 的 src/delegate.ts:206-247 / :332-342） ──────────
+// 批 5 追加：delegate_control 与控制面同属「再委派/调度」工具，同时进入 READ_ONLY_DENY 与 WRITE_DENY
+// （位于 delegate_batch 之后、subagent 之前），非 lead 一律不可见。其余项仍逐字对齐接线前旧值。
 const OLD_READ_ONLY_DENY: readonly string[] = [
   "write", "edit", SHELL_TOOL, "create_worktree", "workflow",
-  "delegate", "delegate_batch", "subagent", "subagent_fork",
+  "delegate", "delegate_batch", "delegate_control", "subagent", "subagent_fork",
 ];
 const OLD_WRITE_DENY: readonly string[] = [
-  "create_worktree", "workflow", "delegate", "delegate_batch", "subagent", "subagent_fork",
+  "create_worktree", "workflow", "delegate", "delegate_batch", "delegate_control", "subagent", "subagent_fork",
 ];
 const OLD_UNIVERSAL_DENY: readonly string[] = [
   "ask_user_question", "create_goal", "update_goal", "get_goal", "weather", "video_search",
