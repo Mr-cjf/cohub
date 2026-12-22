@@ -10,6 +10,7 @@ on:
     tags:
       - opencode-v*
       - dsh-v*
+      - office-v*
   workflow_dispatch:
     inputs:
       package:
@@ -19,6 +20,7 @@ on:
         options:
           - oh-my-opencode-cohub
           - dsh-cohub
+          - dsh-cohub-office
 
 permissions:
   contents: read
@@ -62,6 +64,61 @@ jobs:
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
           echo "⚠️ 手动触发：即将发布 oh-my-opencode-cohub@$PKG_VERSION，请确认版本号正确"
+      - name: 发布到 npm
+        run: npm publish --provenance --access public
+
+  publish-office:
+    if: startsWith(github.ref, 'refs/tags/office-v') || (github.event_name == 'workflow_dispatch' && inputs.package == 'dsh-cohub-office')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-office
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: packages/dsh-cohub-office
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      # office 的测试会导入内核源码，先装并构建内核
+      - name: 安装并构建内核 dsh-cohub
+        working-directory: packages/dsh-cohub
+        run: |
+          npm ci
+          npm run build
+      - run: npm ci
+      - run: npm run build
+      - name: 运行完整测试（发布门禁）
+        run: npm run test:all
+      - name: 版本一致性校验
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#office-v}"
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "❌ 版本不一致: tag=$TAG_VERSION, package.json=$PKG_VERSION"
+            exit 1
+          fi
+          echo "✅ 版本一致: $TAG_VERSION"
+      - name: 手动触发版本提示
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          echo "⚠️ 手动触发：即将发布 dsh-cohub-office@$PKG_VERSION，请确认版本号正确"
+      - name: 校验 README 版本锚点
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          ANCHOR=$(head -20 README.md | grep -E "本文对应.*v${VERSION}\b" | head -1)
+          if [ -z "$ANCHOR" ]; then
+            echo "::error::README.md 前 20 行未找到版本锚点「本文对应 v${VERSION}」，请先更新文档再发版（见发版规范）"
+            exit 1
+          fi
+          echo "README 版本锚点校验通过：$ANCHOR"
       - name: 发布到 npm
         run: npm publish --provenance --access public
 

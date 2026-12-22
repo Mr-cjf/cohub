@@ -8,6 +8,7 @@ on:
   push:
     tags:
       - dsh-v*
+      - office-v*
       - opencode-v*
       - codex-v*
   workflow_dispatch:
@@ -73,6 +74,13 @@ jobs:
               INSTALL_TPL="dsh plugin --profile web add dsh-cohub@%VER%"
               IS_PRIVATE=false
               ;;
+            office-v*)
+              PKG="dsh-cohub-office"
+              MANIFEST="packages/dsh-cohub-office/package.json"
+              PLATFORM="DSH"
+              INSTALL_TPL="dsh plugin --profile web add dsh-cohub-office@%VER%"
+              IS_PRIVATE=false
+              ;;
             opencode-v*)
               PKG="oh-my-opencode-cohub"
               MANIFEST="packages/oh-my-opencode-cohub/package.json"
@@ -89,7 +97,7 @@ jobs:
               IS_PRIVATE=true
               ;;
             *)
-              echo "::error::无法识别的 tag 前缀: $TAG（期望 dsh-v* / opencode-v* / codex-v*）"
+              echo "::error::无法识别的 tag 前缀: $TAG（期望 dsh-v* / office-v* / opencode-v* / codex-v*）"
               exit 1
               ;;
           esac
