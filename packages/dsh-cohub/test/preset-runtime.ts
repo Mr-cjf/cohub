@@ -287,6 +287,45 @@ check("registered 为空", result5.registered.length === 0);
 check("failed 为空（不算失败，走 patch 兜底）", result5.failed.length === 0);
 check("info 提示回退 patch", logger5.infos.some((line) => line.includes("agentPresets")));
 
+// ── ⑥ DSH 0.3.0-rc.4 注册表形状：无 get/delete，unregister 是 async ─────────
+// rc.4 的 AgentPresetRegistry.register() 返回 async disposer：先同步 definitions.delete(id)，
+// 再 await 旧 record.ready。本仓不能依赖 public get/delete（rc.4 没有这两个方法），
+// 只能靠 register 返回的句柄；重复注册时还必须 await 句柄，避免旧插件未 unmount 就重挂。
+console.log("===== ⑥ rc.4 注册表（无 get/delete，async unregister） =====");
+function makeRc4Registry() {
+  const calls: string[] = [];
+  const registered = new Map<string, () => Promise<void>>();
+  return {
+    calls,
+    registered,
+    async register(def: any) {
+      calls.push(`register:${def.id}`);
+      const handle = async () => {
+        calls.push(`unregister:${def.id}`);
+        registered.delete(def.id);
+        await Promise.resolve();
+      };
+      registered.set(def.id, handle);
+      return handle;
+    },
+  };
+}
+const r6 = makeRc4Registry();
+const logger6 = makeLogger();
+const ctx6 = makeCtx(r6);
+ctx6.logger = logger6;
+check("rc.4 形状没有 get/delete", typeof (r6 as any).get === "undefined" && typeof (r6 as any).delete === "undefined");
+const result6 = await registerCohubPresets(ctx6, logger6);
+check("rc.4 注册 5 个档位", result6.registered.length === 5 && result6.failed.length === 0);
+const result6b = await registerCohubPresets(ctx6, logger6);
+check("rc.4 重复注册仍 5 个、无失败", result6b.registered.length === 5 && result6b.failed.length === 0);
+check(
+  "rc.4 重复注册先 await 旧 unregister 再 register",
+  r6.calls.indexOf("unregister:cohub-cordis") < r6.calls.lastIndexOf("register:cohub-cordis") &&
+    r6.calls.filter((c) => c === "unregister:cohub-cordis").length === 1,
+);
+check("rc.4 卸载后注册表为空", unregisterCohubPresets(ctx6, logger6).length === 5 && r6.registered.size === 0);
+
 console.log("");
 console.log(`=== preset-runtime：PASS ${pass}，FAIL ${fail} ===`);
 if (fail > 0) process.exit(1);
