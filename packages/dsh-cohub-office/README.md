@@ -1,5 +1,7 @@
 # dsh-cohub-office
 
+> 本文对应 **v0.1.0**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+
 CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可交互的办公室场景，挂到 DeepSeek Harness
 的全局主视图与每个会话的右侧栏。内核 `dsh-cohub` 不依赖本包，本包只消费内核公开的服务与公共 API。
 
