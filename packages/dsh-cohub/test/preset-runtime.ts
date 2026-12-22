@@ -273,11 +273,11 @@ check("失败不抛（fail-soft）", true);
 
 // ── ④ dispose → 全部 unregister ───────────────────────────────────────────
 console.log("===== ④ 插件卸载 → 全部 unregister =====");
-const removed4 = unregisterCohubPresets(ctx1, logger1);
+const removed4 = await unregisterCohubPresets(ctx1, logger1);
 check("卸载数量 = 已注册数量（5）", removed4.length === 5);
 check("每个已注册 id 都被 unregister", result1.registered.every((id: string) => r1.calls.includes(`unregister:${id}`)));
 check("注册表回到空", r1.registered.size === 0);
-check("重复卸载是幂等的（第二次为空）", unregisterCohubPresets(ctx1, logger1).length === 0);
+check("重复卸载是幂等的（第二次为空）", (await unregisterCohubPresets(ctx1, logger1)).length === 0);
 
 // ── ⑤ 缺少 agentPresets 服务 → 不抛（fail-soft，回退 patch 声明）───────────
 console.log("===== ⑤ 无 agentPresets 服务 → 不抛 =====");
@@ -324,7 +324,77 @@ check(
   r6.calls.indexOf("unregister:cohub-cordis") < r6.calls.lastIndexOf("register:cohub-cordis") &&
     r6.calls.filter((c) => c === "unregister:cohub-cordis").length === 1,
 );
-check("rc.4 卸载后注册表为空", unregisterCohubPresets(ctx6, logger6).length === 5 && r6.registered.size === 0);
+check("rc.4 卸载后注册表为空", (await unregisterCohubPresets(ctx6, logger6)).length === 5 && r6.registered.size === 0);
+
+// ── ⑦ 异步卸载：等待全部 async disposer 完成（disposer 返回 Promise）──────────
+console.log("===== ⑦ 异步卸载：unregisterCohubPresets 返回 Promise 并等待全部句柄 =====");
+{
+  const slowCalls: string[] = [];
+  const releases: Array<() => void> = [];
+  const slowRegistered = new Map<string, () => Promise<void>>();
+  const r7 = {
+    async register(def: any) {
+      const handle = (): Promise<void> => new Promise<void>((resolve) => {
+        slowCalls.push("start:" + def.id);
+        slowRegistered.delete(def.id);
+        releases.push(() => { slowCalls.push("end:" + def.id); resolve(); });
+      });
+      slowRegistered.set(def.id, handle);
+      return handle;
+    },
+  };
+  const logger7 = makeLogger();
+  const ctx7 = makeCtx(r7);
+  ctx7.logger = logger7;
+  const result7 = await registerCohubPresets(ctx7, logger7);
+  check("异步场景先注册 5 个档位", result7.registered.length === 5);
+  const unloading = unregisterCohubPresets(ctx7, logger7);
+  check("卸载返回 Promise（可被 cordis disposer 等待）", unloading instanceof Promise);
+  let settledEarly = false;
+  void unloading.then(() => { settledEarly = true; });
+  await Promise.resolve();
+  check("异步句柄未完成前不提前返回（5 个已开始、0 个已结束、未 settle）",
+    slowCalls.filter((c) => c.startsWith("start:")).length === 5
+    && slowCalls.filter((c) => c.startsWith("end:")).length === 0
+    && !settledEarly);
+  for (const release of releases.splice(0)) release();
+  const removed7 = await unloading;
+  check("全部异步句柄完成后返回 5 个 id、注册表清空", removed7.length === 5
+    && slowCalls.filter((c) => c.startsWith("end:")).length === 5 && slowRegistered.size === 0);
+}
+
+// ── ⑧ 异步卸载失败：单个句柄 reject 只 warn，不阻塞其余卸载、不 reject ─────────
+console.log("===== ⑧ 异步卸载：单个句柄失败只 warn，不阻塞其余句柄 =====");
+{
+  const failureCalls: string[] = [];
+  const failingRegistered = new Map<string, () => Promise<void>>();
+  const r8 = {
+    async register(def: any) {
+      const handle = async (): Promise<void> => {
+        failureCalls.push("unregister:" + def.id);
+        failingRegistered.delete(def.id);
+        if (def.id === "cohub-cordis") throw new Error("mock async unregister failure");
+        await Promise.resolve();
+      };
+      failingRegistered.set(def.id, handle);
+      return handle;
+    },
+  };
+  const logger8 = makeLogger();
+  const ctx8 = makeCtx(r8);
+  ctx8.logger = logger8;
+  const result8 = await registerCohubPresets(ctx8, logger8);
+  let removed8: string[] = [];
+  let rejected = false;
+  try {
+    removed8 = await unregisterCohubPresets(ctx8, logger8);
+  } catch {
+    rejected = true;
+  }
+  check("单个 async 句柄 reject 不使卸载 reject", !rejected);
+  check("仍返回全部 5 个 id 且全部句柄都被调用", removed8.length === 5 && failureCalls.length === 5);
+  check("失败只产生 warn（含失败 id 与原因）", logger8.warns.some((line) => line.includes("cohub-cordis") && line.includes("卸载 preset")));
+}
 
 console.log("");
 console.log(`=== preset-runtime：PASS ${pass}，FAIL ${fail} ===`);

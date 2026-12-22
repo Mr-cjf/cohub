@@ -658,19 +658,16 @@ export function apply(ctx: any, config: any) {
   //    · 事实源仍是包内 presets/<id>/（preset.yml + agent.cordis.yml），与 patch 声明同源；
   //    · 幂等：注册前先释放同 id 的旧注册（重复 apply / 热重载都不会撞 Duplicate）；
   //    · fail-soft：agentPresets 缺失或单个档位失败只 warn，绝不阻断插件启动；
-  //    · 卸载：effect 的 dispose 里调 unregisterCohubPresets，插件卸载时清干净。
+  //    · 卸载：effect 的 dispose 返回 unregisterCohubPresets 的 Promise，插件卸载时清干净，
+  //      且 cordis 会等待异步句柄（rc.4 的 async disposer）真正完成。
   //    注册是 async 且 apply 是同步的，故用 effect 承载 promise，不阻塞挂载。
   ctx.effect(() => {
     registerCohubPresets(ctx, ctx.logger).catch((error: unknown) => {
       ctx.logger?.warn?.("cohub: 运行时注册档位 preset 失败（忽略，回退到 profile patch 声明）", error);
     });
-    return () => {
-      try {
-        unregisterCohubPresets(ctx, ctx.logger);
-      } catch (error) {
+    return () => unregisterCohubPresets(ctx, ctx.logger).catch((error: unknown) => {
         ctx.logger?.warn?.("cohub: 卸载运行时 preset 失败（忽略）", error);
-      }
-    };
+    });
   }, "cohub.agentPresets()");
 
   // ②d 团队 preset 的**运行时注册**（Config.teams → DSH 原生「Agent 预设」选择器）

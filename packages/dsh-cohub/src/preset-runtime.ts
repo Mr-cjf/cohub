@@ -642,30 +642,39 @@ export async function registerCohubPresets(
 /**
  * 卸载本模块注册的全部档位 preset（插件 dispose 时调用）。
  *
- * 幂等：没有注册过的 registry 直接返回；单个 unregister 抛错只 warn。
+ * 幂等：没有注册过的 registry 直接返回；单个 unregister 抛错（同步或异步）只 warn。
+ * 异步：rc.4 的 disposer 可能返回 Promise；本函数等待全部句柄完成后再返回，
+ * 让插件 disposer 返回该 Promise 时宿主（cordis）能真正等到旧实例卸载完成。
  */
-export function unregisterCohubPresets(ctx: any, logger?: Logger): string[] {
+export async function unregisterCohubPresets(ctx: any, logger?: Logger): Promise<string[]> {
   const registry = resolveRegistry(ctx);
   if (!registry || typeof registry !== "object") return [];
   const handles = handlesByRegistry.get(registry);
   if (handles === undefined || handles.size === 0) return [];
   const removed: string[] = [];
+  const pending: Array<Promise<unknown>> = [];
   for (const [id, handle] of [...handles.entries()]) {
     handles.delete(id);
     try {
       // rc.4 的 disposer 是 async：同步删除 definitions，再 await 旧 record.ready。
-      // dispose 同步返回，因此这里只接住异步失败，避免 unhandledRejection。
-      const pending = handle();
-      if (pending && typeof (pending as PromiseLike<unknown>).then === "function") {
-        (pending as Promise<unknown>).catch((error) => {
-          logger?.warn?.(`cohub: 卸载 preset ${id} 失败（忽略）`, error);
-        });
+      // 收集每个句柄的 Promise 统一等待；单个失败只 warn，不阻塞其余卸载、不 reject。
+      const result = handle();
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        pending.push(
+          Promise.resolve(result).then(
+            () => undefined,
+            (error) => {
+              logger?.warn?.(`cohub: 卸载 preset ${id} 失败（忽略）`, error);
+            },
+          ),
+        );
       }
       removed.push(id);
     } catch (error) {
       logger?.warn?.(`cohub: 卸载 preset ${id} 失败（忽略）`, error);
     }
   }
+  await Promise.all(pending);
   if (removed.length > 0) logger?.info?.(`cohub: 已卸载 ${removed.length} 个运行时 preset（${removed.join(", ")}）`);
   return removed;
 }
