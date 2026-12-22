@@ -100,40 +100,14 @@ if (!existsSync(compactPath)) throw new Error(`构建失败：缺少压缩确认
 if (!compactMarker.test(outputText)) throw new Error("缺少 COMPACT_CONFIRMATION 拼装标记");
 outputText = outputText.replace(compactMarker, () => readFileSync(compactPath, "utf8"));
 
-// ── 3. 内联上游办公室闭包（OfficeUpstream）─────────────────────────────────
-// 拼接点：factory 内 `var React = require("react");` 之后。这样 IIFE 里的
-// require("react") 落到宿主 require 上，只有一份 React，生产无新全局。
-// 默认入口依赖原生闭包；缺失时必须阻止产出白屏客户端。
-const officeBundlePath = resolve(root, "lib/office-upstream.js");
-let finalText = outputText;
-let withOffice = false;
-if (!existsSync(officeBundlePath)) throw new Error("构建失败：缺少原生闭包，请先 bun run build:office");
-if (existsSync(officeBundlePath)) {
-  const reactAnchor = '    var React = require("react");';
-  const anchorAt = finalText.indexOf(reactAnchor);
-  if (anchorAt < 0) {
-    throw new Error(`构建失败：客户端源缺少 \`${reactAnchor}\`，无法内联 OfficeUpstream`);
-  }
-  const officeBundle = readFileSync(officeBundlePath, "utf8");
-  if (!officeBundle.includes("var OfficeUpstream = (function () {")) {
-    throw new Error("构建失败：lib/office-upstream.js 不是预期的 CJS 包装（请重跑 bun run build:office）");
-  }
-  if (!/require\(["']react["']\)/.test(officeBundle)) {
-    throw new Error("构建失败：办公室闭包没有 require('react')，疑似打进了第二份 React");
-  }
-  if (/^\s*(?:import|export)\s/m.test(officeBundle)) {
-    throw new Error("构建失败：办公室闭包含 ESM 语法，无法内联进 factory");
-  }
-  const insertAt = anchorAt + reactAnchor.length;
-  finalText = `${finalText.slice(0, insertAt)}\n${officeBundle}${finalText.slice(insertAt)}`;
-  withOffice = true;
-}
+// ── 3. 办公室闭包（OfficeUpstream）已在 T3 迁出 ─────────────────────────────
+// 办公室面板 / 右栏 tab / 原生动画闭包由独立插件 dsh-cohub-office 自带，
+// 内核客户端不再内联 OfficeUpstream（那个包自己的 build-client.js 负责）。
 
 mkdirSync(dirname(output), { recursive: true });
-writeFileSync(output, finalText, "utf8");
+writeFileSync(output, outputText, "utf8");
 
 console.log(
-  `✅ built ${output}（${Buffer.byteLength(finalText, "utf8")} 字节；` +
-    `${roleNames.length} 角色包含 content 全文；generatedAt=${generatedAt}；` +
-    `${withOffice ? "已内联 OfficeUpstream 上游原生闭包" : "未内联 OfficeUpstream（先跑 bun run build:office）"}）`,
+  `✅ built ${output}（${Buffer.byteLength(outputText, "utf8")} 字节；` +
+    `${roleNames.length} 角色包含 content 全文；generatedAt=${generatedAt}）`,
 );
