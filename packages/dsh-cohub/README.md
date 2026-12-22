@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.13.38**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.14.0**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -70,6 +70,15 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 办公室视图已拆成独立插件 [`packages/dsh-cohub-office`](../dsh-cohub-office/README.md)，随宿主另行安装
 （`cordis.patch.yml` 插入 `id: cohub-office`）。内核不依赖它，也不内联其素材与客户端代码：未安装时
 主视图与会话右侧栏都不出现办公室入口，其余功能不受影响。
+
+安装办公室插件：
+
+```bash
+dsh plugin --profile web add dsh-cohub-office@0.1.0
+```
+
+办公室包通过内核公开的 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）订阅委派事件，因此需要内核
+`>=0.14.0`；从 0.13.x 升级后办公室入口会消失，属预期，装上本包即恢复。首期只支持 CoHub 委派事件。
 
 完整说明见下文「工作模式与 preset」。
 
