@@ -136,7 +136,9 @@ export function apply(ctx: any, _config: any = {}): void {
       return;
     }
     const version = lifecycle.version;
-    if (version !== undefined && version !== SUPPORTED_LIFECYCLE_VERSION) {
+    // 协议版本必须显式匹配：缺 version（undefined）同样视为不兼容并拒绝订阅，
+    // 绝不把「没说版本」当成「版本一致」而盲目接收未知形状的事件。
+    if (version !== SUPPORTED_LIFECYCLE_VERSION) {
       try {
         child?.logger?.warn?.(
           "[cohub office] cohubLifecycle 版本不兼容（期望 " + SUPPORTED_LIFECYCLE_VERSION + "，实际 " + String(version) + "），跳过委派事件订阅",

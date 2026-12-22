@@ -168,6 +168,20 @@ export class OfficeStore {
     if (this.disposed) return "";
     const rootSessionId = clip(input.rootSessionId, 200);
     if (rootSessionId === "") return "";
+    const attemptKey = typeof input.attemptKey === "string" && input.attemptKey !== ""
+      ? input.attemptKey
+      : undefined;
+    // attemptKey upsert 兜底：同一 attempt 的重复 start 复用已有记录（返回原 run id，
+    // 不覆盖首次的 task/startedAt/终态），不会留下第二条永远停在 starting 的 run。
+    if (attemptKey !== undefined) {
+      // 先清理过期终态：避免复用一条本应被淘汰的记录。
+      this.prune();
+      const existingId = this.byAttempt.get(attemptKey);
+      if (existingId !== undefined) {
+        if (this.runs.has(existingId)) return existingId;
+        this.byAttempt.delete(attemptKey);
+      }
+    }
     this.seq += 1;
     const startedAt = typeof input.startedAt === "number" && Number.isFinite(input.startedAt)
       ? input.startedAt
@@ -188,8 +202,8 @@ export class OfficeStore {
       ...(model === undefined ? {} : { model }),
     };
     this.runs.set(id, run);
-    if (input.attemptKey !== undefined && input.attemptKey !== "") {
-      this.byAttempt.set(input.attemptKey, id);
+    if (attemptKey !== undefined) {
+      this.byAttempt.set(attemptKey, id);
     }
     this.prune();
     return id;

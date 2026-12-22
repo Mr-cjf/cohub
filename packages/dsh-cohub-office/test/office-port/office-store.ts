@@ -190,6 +190,53 @@ await test("全局聚合：dispose 后为空，不残留", () => {
   assert.deepEqual(after.runs, []);
 });
 
+// ── attemptKey upsert：重复 start 复用既有记录，不制造第二条 starting 泄漏 ──────
+await test("同 attemptKey 重复 start 幂等：返回同一 run id、保留首次记录、终态后也不新建", () => {
+  let clock = 30_000;
+  const store = new OfficeStore({ now: () => clock });
+  const first = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "原任务", attemptKey: "dispatch-1" });
+  assert.notEqual(first, "");
+  clock += 100;
+  const again = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "重复事件", attemptKey: "dispatch-1", startedAt: 999 });
+  assert.equal(again, first, "重复 start 复用已有 run");
+  assert.equal(store.size(), 1, "不新增第二条记录");
+  assert.equal(store.runIdFor("dispatch-1"), first);
+  const snap = store.snapshot("root-1");
+  assert.equal(snap.runs.length, 1);
+  assert.equal(snap.runs[0].id, first);
+  assert.equal(snap.runs[0].task, "原任务", "不覆盖首次的 task");
+  assert.equal(snap.runs[0].startedAt, 30_000, "不覆盖首次的 startedAt");
+  store.bind(first, "child-1");
+  store.finish(first, "completed");
+  const afterEnd = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "结束后重复", attemptKey: "dispatch-1" });
+  assert.equal(afterEnd, first, "终态后同 attemptKey 仍复用原记录");
+  assert.equal(store.size(), 1);
+  const completed = store.snapshot("root-1").runs[0];
+  assert.equal(completed.status, "completed", "不把终态记录重置为 starting");
+  assert.equal(completed.childSessionId, "child-1");
+});
+
+await test("不同 attemptKey 各自独立；被淘汰后同 attemptKey 可重新建记录", () => {
+  let clock = 40_000;
+  const store = new OfficeStore({ maxRuns: 1, now: () => clock, historyRetentionMs: 0 });
+  const a = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "A", attemptKey: "k-a" });
+  const b = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "B", attemptKey: "k-b" });
+  assert.notEqual(a, b);
+  assert.equal(store.runIdFor("k-a"), a);
+  assert.equal(store.runIdFor("k-b"), b);
+  store.finish(a, "completed");
+  clock += 10;
+  // 超过 maxRuns=1：最旧终态 a 被淘汰
+  const c = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "C", attemptKey: "k-c" });
+  assert.equal(store.runIdFor("k-a"), undefined, "旧终态被淘汰后映射清理");
+  assert.notEqual(c, a);
+  // 同一 key 的旧映射已随淘汰删除 → 可重新建一条新记录（不会复用不存在的 run）
+  clock += 10;
+  const a2 = store.start({ rootSessionId: "root-1", role: "co-fixer", task: "A2", attemptKey: "k-a" });
+  assert.notEqual(a2, a);
+  assert.equal(a2, store.runIdFor("k-a"));
+});
+
 if (failures > 0) {
   console.error("\noffice-store: " + failures + " 个测试失败");
   process.exit(1);

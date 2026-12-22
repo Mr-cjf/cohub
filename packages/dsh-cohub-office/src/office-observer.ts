@@ -141,6 +141,9 @@ export function createOfficeObserver(
       const key = keyOf(event.skill, event.attempt, event.dispatchId);
       const teamId = teamOf(event);
       const model = modelOf(event);
+      // 同一 attemptKey 的重复 start（服务重放 / 重复通知）幂等跳过：复用已有活跃关联，
+      // 不再新建第二条 run。否则旧 run 会永远停在 starting（end 只会结算最新那条）。
+      if (active.has(key)) return;
       const runId = store.start({
         rootSessionId: root,
         role: String(event.skill ?? ""),
@@ -152,6 +155,8 @@ export function createOfficeObserver(
         ...(model === undefined ? {} : { model: model as any }),
       });
       if (runId === "") return;
+      // store.start 按 attemptKey upsert：若已有记录（含活跃关联外的终态记录）则返回同一个
+      // run id；这里只登记关联，不覆盖既有记录。
       active.set(key, { runId, bound: false });
       evictOverflow();
     } catch {
