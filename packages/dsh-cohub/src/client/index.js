@@ -372,6 +372,7 @@ window.__ModuleLoader__.load({
       saving: "保存中…",
       saved: "已保存。",
       discard: "放弃修改",
+      teamDiscard: "放弃团队修改",
       loadProvidersFailed: "模型供应商列表加载失败",
       emptyModel: "该供应商未提供模型目录",
       "skill.co-orchestrator": "调度编排",
@@ -526,7 +527,7 @@ window.__ModuleLoader__.load({
       roleOverrideReset: "还原内置默认",
       roleOverrideSave: "保存覆盖",
       roleOverrideCancel: "放弃覆盖修改",
-      roleOverrideEmptyPrompt: "提示词留空视为恢复默认，不会写入覆盖。",
+      roleOverrideEmptyPrompt: "提示词留空视为还原内置默认，不会写入覆盖。",
       roleOverrideTierInvalid: "档位不合法：请选择一个档位。",
       roleOverrideSaved: "覆盖已保存。",
       roleOverrideFailed: "覆盖保存失败，请重试。",
@@ -622,6 +623,7 @@ window.__ModuleLoader__.load({
       saving: "Saving…",
       saved: "Saved.",
       discard: "Discard",
+      teamDiscard: "Discard team changes",
       loadProvidersFailed: "Failed to load the provider catalog",
       emptyModel: "This provider publishes no model catalog",
       "skill.co-orchestrator": "Orchestrator",
@@ -5270,7 +5272,7 @@ window.__ModuleLoader__.load({
             onClick: function () {
               props.discardTeams();
             }
-          }, t("discard")),
+          }, t("teamDiscard")),
           React.createElement("button", {
             type: "button",
             className: "cohub-button cohub-button-primary",

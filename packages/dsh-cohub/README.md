@@ -356,6 +356,8 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 三个键在 CoHub 设置页与官方表单中均不渲染；请在 profile 的 `cordis.patch.yml`（或等价的 volatile 配置源）的 `cohub.config.nativeTakeover` 下显式配置，模板与逐项说明见本包 [`cordis.patch.yml`](./cordis.patch.yml)。
 
+> 只有 volatile 推送、未重载插件行时的表现可能「半新半旧」：客户端入口（`jobOutputView`、`compactConfirm` 的标题栏按钮）随 `configForms` 快照先出现，而服务端能力（压缩确认闸门、`todo` 提醒）仍是 `apply` 时的旧值——看到入口可用但行为没变，先重载 CoHub 插件行并刷新页面再判定。
+
 **后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
 
 ### 按代理配置推理强度（reasoningEffort）

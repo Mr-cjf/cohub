@@ -33,10 +33,11 @@
         #   - { name: co-oracle,   provider: deepseek-official, model: deepseek-v4-pro, reasoningEffort: high }
         #   - { name: co-explorer, reasoningEffort: low }   # 只降档，模型仍用父会话的
         skills: []
-        # customRoles：用户自定义团队角色（内置 13 个角色之外）。默认 []，即只用内置角色。
+        # customRoles：用户自定义团队角色（内置 18 个角色之外：co-orchestrator + 17 个专职代理）。
+        # 默认 []，即只用内置角色。
         # DSH 0.2 起本字段同样是 volatile（设置页可改、热生效），此处为组合层初始值。
         # 每项字段（schema 层校验，缺必填字段即拒绝挂载）：
-        #   name         kebab-case（^[a-z0-9]+(-[a-z0-9]+)*$），必填，不得与内置 13 个角色重名
+        #   name         kebab-case（^[a-z0-9]+(-[a-z0-9]+)*$），必填，不得与内置 18 个角色重名
         #   description  非空，必填，一句话职责（什么时候该派给它）
         #   prompt       非空，必填，该角色的任务指令（未来映射为子代理 brief）
         #   tools        可选，工具插件 id 数组（如 tool-fs / tool-web / tool-pwsh），默认 []；
