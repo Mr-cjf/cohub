@@ -30,6 +30,18 @@
 //     绝不把预选值当实际值。
 //   · **request/context 不是证据**：它只是「将要使用的上下文」，不是已确认的请求配置；
 //     只有 request/header 才算。
+//   · **投影 lastUsed 只认「最近一次 request/header」**（批 3）：宿主 modelSelection 投影的
+//     `lastUsed` 口径是最近一次请求的配置（非首次、非唯一；宿主只保留最后一条）；`pending` / `next`
+//     只是提案，绝不拿来冒充实际值。
+//   · **直视证据半份就停，不用投影补全**（批次审查 S2 决策）：观察器快照与活会话 `requestHeader()`
+//     都是「子会话自身 request/header」这一路直视证据；只要拿到半份（缺 provider 或 model），
+//     就保留半份 actual + `unconfirmed` + 原因返回，**不再**让 `modelSelection.lastUsed` 投影
+//     来补齐或覆盖。理由：投影只记最近一次请求，可能是更早请求的旧值；两条直视通道若一条短路、
+//     一条让位给投影，会出现同一份半份证据得到相反结论。宁可如实 unconfirmed，也不混入旧投影。
+//   · **fork 继承前缀下不采信活会话 requestHeader() 与投影 lastUsed**（批次审查 B1）：
+//     两者都从整份 log（含 fork 继承前缀）折叠而来，没有 seq 可归因；子会话
+//     `inheritedEventCount > 0` 时，尚未发出自己的请求前它们就是父会话最后一条 header。
+//     同步零 IO 无法证明来源 → 一律返回带原因的 unconfirmed（不采信、不拿投影补）。
 //   · **无路由继承同样上报**：预选为空但有实际值时照样生成回执（父会话继承 / 目录回退是常态，
 //     漏报等于看不见真实路由）。反之，既无预选又无实际 = 没有任何可展示的路由事实，不占正文。
 // 测试：test/route-receipt.ts。
@@ -57,8 +69,8 @@ export interface RouteEpochView extends RouteProposalView {
 /**
  * 实际路由的证据来源（批 3）：
  * - `request/header`：子会话自身提交的 request/header 快照（观察器捕获或活会话 requestHeader()）；
- * - `modelSelection.lastUsed`：宿主 modelSelection 投影里**最近一次请求头**的 lastUsed
- *   （绝不读 pending / next —— 那只是提案，不是实际值）。
+ * - `modelSelection.lastUsed`：宿主 modelSelection 投影里**最近一次 request/header** 的 lastUsed
+ *   （口径是「最近一次」，不是首次 / 唯一；绝不读 pending / next —— 那只是提案，不是实际值）。
  */
 export type RouteEvidenceSource = "request/header" | "modelSelection.lastUsed";
 export const ROUTE_EVIDENCE_REQUEST_HEADER = "request/header" as const;
@@ -72,8 +84,7 @@ export interface RouteCapture {
   evidence?: RouteEvidenceSource;
 }
 
-/** 一条路由回执（结构化；渲染见 {@link formatRouteReceipt}）。 */
-export interface RouteReceipt {
+interface RouteReceiptBase {
   phase: RouteReceiptPhase;
   /** 本次派发提案（路由配置）。未指定路由时省略。 */
   selected?: RouteProposalView;
@@ -89,13 +100,29 @@ export interface RouteReceipt {
   mismatch?: RouteField[];
   /** 实际值的证据来源（有 actual 时给出；缺省按 request/header 兼容旧捕获）。 */
   evidence?: RouteEvidenceSource;
-  /** 关联的后台任务 id（后台任务回执才有；只做关联，不参与路由判定）。 */
-  taskId?: string;
   /** 关联的 attempt dispatchId（与 delegate/start|bind|end 同一个 dispatchId）。 */
   dispatchId?: string;
-  /** 关联的尝试序号（1-based）。 */
-  attempt?: number;
 }
+
+/**
+ * 一条路由回执（结构化；渲染见 {@link formatRouteReceipt}）。
+ *
+ * 关联键类型约束（批次审查 S4）：带 `taskId` 的回执**必须**同时带合法 `attempt`（≥1 整数）；
+ * 仅 dispatch 关联或旧 v1 形状可省略 `taskId` / `attempt`。台账对缺失 attempt 的 taskId 回执
+ * 一律 `INVALID_ATTEMPT` 拒收，不再默认 1 或沿用旧 attempt。
+ */
+export type RouteReceipt =
+  | (RouteReceiptBase & {
+    /** 关联的后台任务 id（后台任务回执才有；只做关联，不参与路由判定）。 */
+    taskId: string;
+    /** 关联的尝试序号（1-based；带 taskId 时必填）。 */
+    attempt: number;
+  })
+  | (RouteReceiptBase & {
+    taskId?: undefined;
+    /** 仅 dispatch 关联：attempt 可选；旧 v1 形状可省。 */
+    attempt?: number;
+  });
 
 /** 渲染行的字符上限（回执不进 result-budget 裁剪，自己必须有界）。 */
 const RECEIPT_MAX_CHARS = 400;
@@ -189,6 +216,20 @@ function epochFromModelSelection(lastUsed: unknown): RouteEpochView | undefined 
     ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
   };
 }
+
+/**
+ * fork 继承的事件前缀长度（宿主 `Session.inheritedEventCount`）。
+ * 缺失 / 非数字 / ≤0（旧宿主或测试桩）视为无继承前缀。
+ */
+function inheritedCountOf(session: any): number {
+  const value = session?.inheritedEventCount;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+/** B1：fork 子会话带继承前缀时，活会话 requestHeader() 可能只是继承的父请求 → 不采信。 */
+const FORK_INHERITED_REQUEST_HEADER_DETAIL = "子会话带 fork 继承前缀，requestHeader() 可能来自继承的父请求，实际路由未确认";
+/** B1：fork 子会话带继承前缀时，投影 modelSelection.lastUsed 可能只是继承的父请求 → 不采信。 */
+const FORK_INHERITED_MODEL_SELECTION_DETAIL = "子会话带 fork 继承前缀，modelSelection.lastUsed 不能证明是自身请求，实际路由未确认";
 
 /** 服务解析：先 `scope.get(name)`，再 `scope.reflect.get(name, false)`（与 delegate-failure.ts 同纪律）。 */
 function pickService(name: string, scope: any): any {
@@ -346,7 +387,7 @@ export class RouteEpochObserver {
     // 归属守卫①：绑定之后只收自己那一个 child（含派发前登记的预分配 id）。
     if (this.bound !== undefined && id !== this.bound && !this.expected.has(id)) return;
     // 归属守卫②：fork 继承前缀不得当成「自己的首个请求」。
-    const inherited = typeof session?.inheritedEventCount === "number" ? session.inheritedEventCount : 0;
+    const inherited = inheritedCountOf(session);
     const seq = typeof event.seq === "number" ? event.seq : undefined;
     if (seq !== undefined && inherited > 0 && seq < inherited) return;
     // 宿主事件形状：event.data.header = EpochHeader（兼容直接给 header 的版本）。
@@ -376,26 +417,32 @@ export class RouteEpochObserver {
  *
  * 只认 lastUsed：pending / next 只是还没落地的提案，拿它当 actual 等于把预选洗成事实。
  * 投影服务不存在 / 抛错 / 没有 lastUsed → 没有证据，返回 undefined（调用方如实 unconfirmed）。
+ *
+ * 批次审查 S1：只走宿主当前投影接口 `getProjections(session, keys)`（同形 `{asOfSeq, values, meta}`），
+ * 不再调用 `@deprecated` 的 `snapshot` / `stateOf`（后者还会打宿主弃用告警）；旧宿主缺该方法即无投影证据。
+ * 批次审查 B1：`lastUsed` 由整份 log（含 fork 继承前缀）折叠而来、无 seq 归因，子会话
+ * `inheritedEventCount > 0` 时不采信，返回带原因的 unconfirmed 捕获（不冒充 actual）。
  */
 function projectionCapture(ctx: any, owner: any, session: any): RouteCapture | undefined {
+  const inherited = inheritedCountOf(session);
   for (const scope of [owner?.ctx, owner, ctx]) {
     const projections = pickService("sessionProjections", scope);
     if (projections === undefined) continue;
     let state: any;
     try {
-      if (typeof projections.snapshot === "function") {
-        const snapshot = projections.snapshot(session, ["modelSelection"]);
-        state = snapshot?.values?.modelSelection;
-      }
-      if (state === undefined && typeof projections.stateOf === "function") {
-        state = projections.stateOf(session, "modelSelection");
-      }
+      if (typeof projections.getProjections !== "function") continue;
+      const snapshot = projections.getProjections(session, ["modelSelection"]);
+      // 该投影单元曾经 apply 抛错时 values 可能只是「可接受前缀」的旧值 → 不当作证据。
+      if (snapshot?.meta?.modelSelection?.error === true) continue;
+      state = snapshot?.values?.modelSelection;
     } catch {
       continue;
     }
     if (state === undefined || state === null) continue;
     const epoch = epochFromModelSelection(state.lastUsed);
     if (epoch === undefined) continue;
+    // B1：lastUsed 取到也不能证明来自子会话自身（seq ≥ inheritedEventCount）的 request/header。
+    if (inherited > 0) return { detail: FORK_INHERITED_MODEL_SELECTION_DETAIL };
     return epoch.provider === undefined || epoch.model === undefined
       ? { actual: epoch, evidence: ROUTE_EVIDENCE_MODEL_SELECTION, detail: "modelSelection.lastUsed 缺少 provider / model" }
       : { actual: epoch, evidence: ROUTE_EVIDENCE_MODEL_SELECTION };
@@ -409,7 +456,10 @@ function projectionCapture(ctx: any, owner: any, session: any): RouteCapture | u
  * 取证顺序：① {@link RouteEpochObserver} 的派发前快照（rc.5 上唯一可靠的时机，来源 request/header）；
  * ② 兜底——子会话仍在内存注册表时同步读 `requestHeader()`（来源 request/header）；
  * ③ 投影兜底——宿主 `sessionProjections` 的 `modelSelection.lastUsed`（来源 modelSelection.lastUsed，
- *   只认 lastUsed，绝不读 pending / next）。①②的完整证据优先于投影；都读不到就是 unconfirmed。
+ *   只认 lastUsed，绝不读 pending / next）。①②属于「直视证据」：**完整值直接确认；半份值保留半份 actual
+ *   + unconfirmed + 原因直接返回，不再调用投影补全**（S2）。只有直视通道完全没给出 actual 时才走③。
+ *   fork 子会话（`inheritedEventCount > 0`）的活会话 `requestHeader()` 与投影 `lastUsed` 都可能来自
+ *   继承的父请求，一律不采信并返回带原因的 unconfirmed（B1）。都读不到就是 unconfirmed。
  * 永不抛错 —— 读不到只返回 detail，绝不把预选值冒充成 actual。
  *
  * @param observer - 派发前安装的观察器（没有就只走兜底读）。
@@ -433,6 +483,13 @@ export function captureRouteEpoch(
         ? "子会话已不在内存注册表（已释放），实际路由未确认"
         : "子会话已释放且未捕获到自身 request/header，实际路由未确认",
     };
+  }
+  // B1：fork 子会话的 requestHeader() 会重建继承历史，未发自身请求时返回父会话最后一条 header；
+  // 同步零 IO 无法证明它来自自身 seq ≥ inheritedEventCount 的 request/header → 不读、不采信。
+  // 投影 lastUsed 同样含继承前缀（由 projectionCapture 自己拒绝并返回带原因的 unconfirmed）；
+  // 没有投影证据时也要给出 fork 继承前缀的 unconfirmed 原因，绝不落到「尚未记录 header」或 confirmed。
+  if (inheritedCountOf(session) > 0) {
+    return projectionCapture(ctx, owner, session) ?? { detail: FORK_INHERITED_REQUEST_HEADER_DETAIL };
   }
   let headerDetail: string | undefined;
   let headerPartial: RouteCapture | undefined;
@@ -467,13 +524,11 @@ export function captureRouteEpoch(
       }
     }
   }
+  // S2：直视证据拿到半份就到此为止 —— 保留半份 actual + unconfirmed + 原因返回，不让投影补全/覆盖。
+  if (headerPartial !== undefined) return headerPartial;
   // ③ 投影兜底：只有 lastUsed 是「已经发生过请求」的证据。
   const projected = projectionCapture(ctx, owner, session);
-  if (projected !== undefined) {
-    const complete = projected.actual?.provider !== undefined && projected.actual?.model !== undefined;
-    if (complete || headerPartial === undefined) return projected;
-  }
-  if (headerPartial !== undefined) return headerPartial;
+  if (projected !== undefined) return projected;
   return { detail: headerDetail ?? "未捕获到 request/header，实际路由未确认" };
 }
 
@@ -532,8 +587,10 @@ export function buildRouteReceipt(input: {
     ? input.attempt
     : undefined;
   // 关联键：只做去重/防串绑，不参与路由判定；没给就不出现在回执里（旧调用形状逐字不变）。
+  // S4：taskId 与 attempt 绑定 —— 只有 attempt 是合法 ≥1 整数时才带 taskId；
+  // 只给 taskId 不给合法 attempt 的回执不再产出该关联键（台账对这类形状以 INVALID_ATTEMPT 拒收）。
   const association = {
-    ...(taskId === undefined ? {} : { taskId }),
+    ...(taskId === undefined || attempt === undefined ? {} : { taskId }),
     ...(dispatchId === undefined ? {} : { dispatchId }),
     ...(attempt === undefined ? {} : { attempt }),
   };
@@ -546,7 +603,7 @@ export function buildRouteReceipt(input: {
       jobId,
       ...association,
       detail: "后台任务尚未派发，实际路由待 job 运行时解析",
-    };
+    } as RouteReceipt;
   }
   const actual = input.capture?.actual;
   if (selected === undefined && actual === undefined) return undefined;
@@ -569,7 +626,7 @@ export function buildRouteReceipt(input: {
         detail: input.capture?.detail
           ?? (actual === undefined ? "未捕获子会话内存快照" : "子会话 request/header 缺少 provider / model"),
       }),
-  };
+  } as RouteReceipt;
 }
 
 function describeProviderModel(provider: string | undefined, model: string | undefined): string {
@@ -661,7 +718,13 @@ export type RouteReceiptAdmission =
   | { readonly accepted: true; readonly duplicate: boolean; readonly receipt: RouteReceipt }
   | {
     readonly accepted: false;
-    readonly code: "MISSING_ASSOCIATION" | "INVALID_ATTEMPT" | "STALE_ATTEMPT" | "ASSOCIATION_CONFLICT";
+    readonly code:
+      | "MISSING_ASSOCIATION"
+      | "INVALID_ATTEMPT"
+      | "STALE_ATTEMPT"
+      | "ASSOCIATION_CONFLICT"
+      | "PHASE_REGRESSION"
+      | "DISPOSED";
     readonly detail: string;
   };
 
@@ -683,11 +746,79 @@ function receiptFingerprint(receipt: RouteReceipt): string {
   ]);
 }
 
+/** 台账容量选项（S5）：两档均有上限；缺省 / 非法值回退默认。 */
+export interface RouteReceiptLedgerOptions {
+  /** 最多跟踪多少个任务的最新 attempt / 回执（满时淘汰最久未被新任务入账的任务）。默认 512。 */
+  maxTasks?: number;
+  /** 最多保留多少条 dispatchId → 回执历史（满时淘汰最早入账的 dispatch 历史）。默认 2048。 */
+  maxReceipts?: number;
+}
+
+const LEDGER_MAX_TASKS = 512;
+const LEDGER_MAX_RECEIPTS = 2048;
+
+/** 阶段只允许严格升级：selected(0) → unconfirmed(1) → confirmed(2)。 */
+const PHASE_RANK: Record<RouteReceiptPhase, number> = { selected: 0, unconfirmed: 1, confirmed: 2 };
+
+function normalizeLedgerCap(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
+}
+
+/** 淘汰最旧任务，并同步清掉它的最新回执、task-key 指纹与归属该任务的 dispatch 历史。 */
+function evictOldestTaskForNewTask(
+  attemptsByTask: Map<string, RouteAttemptEpoch>,
+  latestByTask: Map<string, RouteReceipt>,
+  receiptsByDispatch: Map<string, RouteReceipt>,
+  fingerprintByKey: Map<string, string>,
+  maxTasks: number,
+): void {
+  while (attemptsByTask.size >= maxTasks) {
+    const oldest = attemptsByTask.keys().next();
+    if (oldest.done === true) break;
+    const victim = oldest.value;
+    attemptsByTask.delete(victim);
+    latestByTask.delete(victim);
+    const taskPrefix = `task:${victim}#`;
+    for (const key of [...fingerprintByKey.keys()]) {
+      const suffix = key.startsWith(taskPrefix) ? key.slice(taskPrefix.length) : "";
+      if (/^\d+$/.test(suffix)) fingerprintByKey.delete(key);
+    }
+    for (const [dispatchId, receipt] of [...receiptsByDispatch]) {
+      if (tokenOf(receipt.taskId) === victim) {
+        receiptsByDispatch.delete(dispatchId);
+        fingerprintByKey.delete(`dispatch:${dispatchId}`);
+      }
+    }
+  }
+}
+
+/** 新 dispatchId 入榜前淘汰最早入账的 dispatch 历史（同 key 升级不淘汰自己）。 */
+function evictOldestDispatchForNewDispatch(
+  receiptsByDispatch: Map<string, RouteReceipt>,
+  fingerprintByKey: Map<string, string>,
+  incomingDispatchId: string,
+  maxReceipts: number,
+): void {
+  if (receiptsByDispatch.has(incomingDispatchId)) return;
+  while (receiptsByDispatch.size >= maxReceipts) {
+    const oldest = receiptsByDispatch.keys().next();
+    if (oldest.done === true) break;
+    receiptsByDispatch.delete(oldest.value);
+    fingerprintByKey.delete(`dispatch:${oldest.value}`);
+  }
+}
+
 /**
  * 路由回执台账（批 3）：按 taskId / dispatchId / attempt 把关，保证
  * - 旧 attempt 的回执绝不能绑到新 attempt（迟到 / 重放一律 STALE_ATTEMPT 拒收）；
  * - 同一 attempt 内 dispatchId 前后不一致 → ASSOCIATION_CONFLICT 拒收（不静默改绑）；
  * - 完全相同的回执重复投递 → duplicate:true 且 confirmed/unconfirmed/selected 不重复计数；
+ * - 同一 attempt 的既有证据只允许阶段升级（selected → unconfirmed → confirmed，特别地
+ *   selected/unconfirmed → confirmed）；confirmed 后回放 unconfirmed 等回退，或同阶段不同内容
+ *   的横向替换 → PHASE_REGRESSION 拒收（计入 stale / rejected），latest 只保留最高阶段（S3）；
+ * - 带 taskId 必须带 attempt（缺失 / 非法 → INVALID_ATTEMPT，不再默认 1 或沿用旧 attempt）（S4）；
+ * - 四张表均有上限（maxTasks / maxReceipts），满时按最早入账淘汰并同步清索引（S5）；
+ * - dispose 后为终态：record 返回 DISPOSED 拒收，直到新建实例前不再记账（S5）；
  * - 计数（attempts/accepted/...）只增不减：重试或恢复只会在同一份计数上累加，没有 reset。
  *
  * 它只记账，不改路由、不改预算、不发通知；`background/control` 这类事件不该喂给它。
@@ -708,8 +839,20 @@ export class RouteReceiptLedger {
     unconfirmed: 0,
     selected: 0,
   };
+  private readonly maxTasks: number;
+  private readonly maxReceipts: number;
+  private disposed = false;
+
+  constructor(options: RouteReceiptLedgerOptions = {}) {
+    this.maxTasks = normalizeLedgerCap(options?.maxTasks, LEDGER_MAX_TASKS);
+    this.maxReceipts = normalizeLedgerCap(options?.maxReceipts, LEDGER_MAX_RECEIPTS);
+  }
 
   record(receipt: RouteReceipt | undefined): RouteReceiptAdmission {
+    // S5：dispose 是终态 —— 释放后的台账不再接纳任何回执（不清零计数，只计入 rejected）。
+    if (this.disposed) {
+      return this.reject("DISPOSED", "台账已释放（dispose），不再接纳回执");
+    }
     if (receipt === undefined || receipt === null || typeof receipt !== "object") {
       return this.reject("MISSING_ASSOCIATION", "没有回执可登记：缺少 taskId / dispatchId 关联");
     }
@@ -727,8 +870,12 @@ export class RouteReceiptLedger {
       const onlyDispatch = dispatchId as string;
       return this.admit(`dispatch:${onlyDispatch}`, receipt, receipt, onlyDispatch);
     }
+    // S4：带 taskId 的回执必须显式带合法 attempt —— 不再默认 1，也不沿用 current.attempt。
+    if (receipt.attempt === undefined) {
+      return this.reject("INVALID_ATTEMPT", "带 taskId 的回执必须携带 attempt（≥1 的整数）");
+    }
     const current = this.attemptsByTask.get(taskId);
-    const attempt = receipt.attempt ?? current?.attempt ?? 1;
+    const attempt = receipt.attempt;
     if (current !== undefined) {
       if (attempt < current.attempt) {
         this.counters.stale += 1;
@@ -752,31 +899,77 @@ export class RouteReceiptLedger {
         };
       }
     }
-    const normalized: RouteReceipt = receipt.attempt === attempt ? receipt : { ...receipt, attempt };
+    const normalized: RouteReceipt = receipt;
     const key = dispatchId !== undefined ? `dispatch:${dispatchId}` : `task:${taskId}#${attempt}`;
     const existing = this.fingerprintByKey.get(key);
     const fingerprint = receiptFingerprint(normalized);
-    let stored: RouteReceipt;
     if (existing !== undefined && existing === fingerprint) {
       this.counters.duplicates += 1;
-      stored = (dispatchId !== undefined ? this.receiptsByDispatch.get(dispatchId) : this.latestByTask.get(taskId))
-        ?? Object.freeze(normalized);
-      return { accepted: true, duplicate: true, receipt: stored };
+      const duplicate = (dispatchId !== undefined ? this.receiptsByDispatch.get(dispatchId) : this.latestByTask.get(taskId))
+        ?? (Object.freeze(normalized) as RouteReceipt);
+      return { accepted: true, duplicate: true, receipt: duplicate };
+    }
+    // S3：同一 attempt 的既有证据只允许阶段严格升级；回退（confirmed → unconfirmed/selected）与
+    // 同阶段横向替换（同 phase 不同内容）一律拒收，latest 只保存最高阶段的回执。
+    const prior = current !== undefined && current.attempt === attempt ? this.latestByTask.get(taskId) : undefined;
+    if (prior !== undefined) {
+      if (fingerprint === receiptFingerprint(prior)) {
+        // 同一份证据换了一个关联键（例如后补 dispatchId）：按重复回执处理，不重复计数。
+        this.counters.duplicates += 1;
+        if (dispatchId !== undefined) {
+          evictOldestDispatchForNewDispatch(this.receiptsByDispatch, this.fingerprintByKey, dispatchId, this.maxReceipts);
+          this.fingerprintByKey.set(key, fingerprint);
+          this.receiptsByDispatch.set(dispatchId, prior);
+          if (current !== undefined && current.attempt === attempt) {
+            if (current.dispatchId === undefined) current.dispatchId = dispatchId;
+            const child = tokenOf(prior.childId);
+            if (child !== undefined) current.childIds.add(child);
+          }
+        }
+        return { accepted: true, duplicate: true, receipt: prior };
+      }
+      if (!(PHASE_RANK[normalized.phase] > PHASE_RANK[prior.phase])) {
+        this.counters.stale += 1;
+        return this.reject(
+          "PHASE_REGRESSION",
+          `任务 ${taskId} 的 attempt ${attempt} 已入账 ${prior.phase}，拒绝 ${normalized.phase} 回执：只允许阶段升级（selected → unconfirmed → confirmed；selected/unconfirmed → confirmed），不接受回退或同阶段横向替换`,
+        );
+      }
     }
     // 新 epoch：attempt 前进（或首次见任务）才计一次 attempts；同一 attempt 的更新不重复计。
     if (current === undefined || attempt > current.attempt) {
+      if (current === undefined) {
+        evictOldestTaskForNewTask(
+          this.attemptsByTask,
+          this.latestByTask,
+          this.receiptsByDispatch,
+          this.fingerprintByKey,
+          this.maxTasks,
+        );
+      } else {
+        // 进入新 attempt 后旧 attempt 的 task-key 索引不再保留（防键数随重试增长）。
+        this.fingerprintByKey.delete(`task:${taskId}#${current.attempt}`);
+      }
+      if (dispatchId !== undefined) {
+        evictOldestDispatchForNewDispatch(this.receiptsByDispatch, this.fingerprintByKey, dispatchId, this.maxReceipts);
+      }
       this.counters.attempts += 1;
       this.attemptsByTask.set(taskId, {
         attempt,
-        dispatchId: dispatchId ?? (attempt === current?.attempt ? current.dispatchId : undefined),
+        ...(dispatchId === undefined ? {} : { dispatchId }),
         childIds: new Set<string>(tokenOf(normalized.childId) === undefined ? [] : [tokenOf(normalized.childId) as string]),
       });
     } else {
       if (current.dispatchId === undefined && dispatchId !== undefined) current.dispatchId = dispatchId;
+      if (dispatchId !== undefined) {
+        // 从 task-key 升级 / 收编到 dispatch-key 后旧 task-key 索引不再保留（旧弱回执只能被判回退）。
+        this.fingerprintByKey.delete(`task:${taskId}#${attempt}`);
+        evictOldestDispatchForNewDispatch(this.receiptsByDispatch, this.fingerprintByKey, dispatchId, this.maxReceipts);
+      }
       const child = tokenOf(normalized.childId);
       if (child !== undefined) current.childIds.add(child);
     }
-    stored = Object.freeze(normalized);
+    const stored = Object.freeze(normalized) as RouteReceipt;
     this.fingerprintByKey.set(key, fingerprint);
     if (dispatchId !== undefined) this.receiptsByDispatch.set(dispatchId, stored);
     this.latestByTask.set(taskId, stored);
@@ -801,15 +994,19 @@ export class RouteReceiptLedger {
     return Object.freeze({ ...this.counters });
   }
 
-  /** 释放内存表（幂等）；累计计数保留，不清零。 */
+  /** 释放内存表并置终态（幂等）；累计计数保留不清零，此后 record 返回 DISPOSED 拒收。 */
   dispose(): void {
+    this.disposed = true;
     this.attemptsByTask.clear();
     this.receiptsByDispatch.clear();
     this.latestByTask.clear();
     this.fingerprintByKey.clear();
   }
 
-  private reject(code: "MISSING_ASSOCIATION" | "INVALID_ATTEMPT", detail: string): RouteReceiptAdmission {
+  private reject(
+    code: "MISSING_ASSOCIATION" | "INVALID_ATTEMPT" | "PHASE_REGRESSION" | "DISPOSED",
+    detail: string,
+  ): RouteReceiptAdmission {
     this.counters.rejected += 1;
     return { accepted: false, code, detail };
   }
@@ -821,7 +1018,23 @@ export class RouteReceiptLedger {
       this.counters.duplicates += 1;
       return { accepted: true, duplicate: true, receipt: this.receiptsByDispatch.get(dispatchId) ?? Object.freeze(stored) };
     }
-    const frozen = Object.freeze(original);
+    // S3：仅 dispatchId 的路径同样只允许阶段升级（confirmed 后迟到 unconfirmed 不得覆盖）。
+    const prior = this.receiptsByDispatch.get(dispatchId);
+    if (prior !== undefined) {
+      if (receiptFingerprint(prior) === fingerprint) {
+        this.counters.duplicates += 1;
+        return { accepted: true, duplicate: true, receipt: prior };
+      }
+      if (!(PHASE_RANK[stored.phase] > PHASE_RANK[prior.phase])) {
+        this.counters.stale += 1;
+        return this.reject(
+          "PHASE_REGRESSION",
+          `dispatchId ${dispatchId} 已入账 ${prior.phase}，拒绝 ${stored.phase} 回执：只允许阶段升级（selected → unconfirmed → confirmed；selected/unconfirmed → confirmed），不接受回退或同阶段横向替换`,
+        );
+      }
+    }
+    evictOldestDispatchForNewDispatch(this.receiptsByDispatch, this.fingerprintByKey, dispatchId, this.maxReceipts);
+    const frozen = Object.freeze(original) as RouteReceipt;
     this.fingerprintByKey.set(key, fingerprint);
     this.receiptsByDispatch.set(dispatchId, frozen);
     this.counters.accepted += 1;

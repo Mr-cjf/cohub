@@ -78,8 +78,11 @@ export interface BackgroundTerminalNotice {
 
 /** 中继的累计计数（只增不减；dispose 不清零，没有 reset）。 */
 export interface BackgroundNoticeRelayStats {
-  /** 入账的新通知条数（每个 taskId 至多 +1）。 */
-  readonly delivered: number;
+  /**
+   * 新**入账**的终态通知条数（每个 taskId 至多 +1）。
+   * 与 deliver 回调是否成功无关：入账即计一次（失败只计 failed，不重发、不回退 recorded）。
+   */
+  readonly recorded: number;
   /** 同一任务重复到达的终态（重复事件 / 重试 / 恢复 / 再结算）被抑制的次数。 */
   readonly duplicates: number;
   /** 非终态 state、task-created、control 等不产生通知的事件数。 */
@@ -101,6 +104,12 @@ export interface CreateBackgroundNoticeRelayOptions {
   deliver?: (notice: BackgroundTerminalNotice) => void | Promise<void>;
   logger?: BackgroundNoticeRelayLogger;
   now?: () => number;
+  /**
+   * 中继四张表的统一容量上限（S6）：终态通知、job→task 归属、任务元数据、最大 attempt 记忆。
+   * 缺省 / 非法（非数字、<1）回退 {@link DEFAULT_MAX_NOTICES}。满时淘汰最旧终态通知，并同步清掉
+   * 它的 notifiedJobs / meta / maxAttempt 记忆；元数据与 attempt 记忆各自按最久未更新淘汰。
+   */
+  maxNotices?: number;
 }
 
 export interface BackgroundNoticeRelay {
@@ -123,6 +132,9 @@ interface NoticeTaskMeta {
   itemId?: string;
 }
 
+/** 中继四张表的默认容量上限。 */
+const DEFAULT_MAX_NOTICES = 512;
+
 /**
  * 创建终态通知去重中继。
  *
@@ -133,18 +145,25 @@ interface NoticeTaskMeta {
  *   重新结算）都被抑制 —— 已发出的终态通知绝不重发；
  * - 旧 attempt 的终态（attempt 小于该任务见过的最大 attempt）与 jobId 已归属其它已通知任务的
  *   事件按旧证据丢弃，不串任务；
- * - 不发送原生消息、不改预算、不改计数器语义；stats 只增不减。
+ * - 有界（S6）：四张表统一受 `maxNotices` 限制；新终态通知超限时淘汰最旧终态通知，并同步清
+ *   `notifiedJobs` / `metaByTask` / `maxAttemptByTask` 中该任务的条目（被淘汰任务可重新通知）；
+ * - 不发送原生消息、不改预算、不改计数器语义；stats 只增不减。`recorded` 只表示入账条数，
+ *   deliver 失败只进 `failed`（S8）。
  */
 export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelayOptions = {}): BackgroundNoticeRelay {
   const deliver = typeof options.deliver === "function" ? options.deliver : undefined;
   const logger = options.logger;
   const clock = typeof options.now === "function" ? options.now : () => Date.now();
+  const maxNotices = typeof options.maxNotices === "number"
+    && Number.isFinite(options.maxNotices) && options.maxNotices >= 1
+    ? Math.floor(options.maxNotices)
+    : DEFAULT_MAX_NOTICES;
   const noticesByTask = new Map<string, BackgroundTerminalNotice>();
   const notifiedJobs = new Map<string, string>();
   const metaByTask = new Map<string, NoticeTaskMeta>();
   const maxAttemptByTask = new Map<string, number>();
   const listeners = new Set<(notice: BackgroundTerminalNotice) => void>();
-  const counters = { delivered: 0, duplicates: 0, ignoredNonTerminal: 0, ignoredStale: 0, invalid: 0, failed: 0 };
+  const counters = { recorded: 0, duplicates: 0, ignoredNonTerminal: 0, ignoredStale: 0, invalid: 0, failed: 0 };
   let disposed = false;
 
   const warn = (message: string, error?: unknown): void => {
@@ -153,10 +172,31 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
     } catch { /* 日志失败不影响通知判定 */ }
   };
 
+  /** 记最大 attempt（有界）：已有任务更新时移到最新，新任务超限先淘汰最久未更新的那一项。 */
   const sawAttempt = (taskId: string, attempt: unknown): void => {
     if (typeof attempt !== "number" || !Number.isInteger(attempt) || attempt < 1) return;
     const current = maxAttemptByTask.get(taskId);
-    if (current === undefined || attempt > current) maxAttemptByTask.set(taskId, attempt);
+    if (current !== undefined && attempt <= current) return;
+    if (current !== undefined) {
+      maxAttemptByTask.delete(taskId);
+    } else if (maxAttemptByTask.size >= maxNotices) {
+      const oldest = maxAttemptByTask.keys().next();
+      if (oldest.done !== true) maxAttemptByTask.delete(oldest.value);
+    }
+    maxAttemptByTask.set(taskId, attempt);
+  };
+
+  /** 淘汰最早入账的终态通知，并同步清掉其它三张表中属于它的条目。 */
+  const pruneOldestNotice = (): void => {
+    const oldest = noticesByTask.keys().next();
+    if (oldest.done === true) return;
+    const victim = oldest.value;
+    noticesByTask.delete(victim);
+    for (const [jobId, owner] of [...notifiedJobs]) {
+      if (owner === victim) notifiedJobs.delete(jobId);
+    }
+    metaByTask.delete(victim);
+    maxAttemptByTask.delete(victim);
   };
 
   const ingest = (raw: unknown): boolean => {
@@ -177,6 +217,10 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
       counters.ignoredNonTerminal += 1;
       sawAttempt(event.taskId, event.attempt);
       if (!metaByTask.has(event.taskId)) {
+        if (metaByTask.size >= maxNotices) {
+          const oldest = metaByTask.keys().next();
+          if (oldest.done !== true) metaByTask.delete(oldest.value);
+        }
         metaByTask.set(event.taskId, {
           origin: event.origin,
           skill: event.skill,
@@ -229,9 +273,12 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
       at: typeof state.at === "number" ? state.at : clock(),
     });
     // 先入账再投递：即使 deliver 抛错或重入，也不会为同一任务再发第二条。
+    // S6：终态通知表满时淘汰最旧通知并同步清其它三张表的该任务条目，保证四张表都有界。
+    while (noticesByTask.size >= maxNotices) pruneOldestNotice();
     noticesByTask.set(state.taskId, notice);
     notifiedJobs.set(state.jobId, state.taskId);
-    counters.delivered += 1;
+    // S8：recorded 只表示「新入账」；deliver 成败另计 failed，不把失败说成 delivered。
+    counters.recorded += 1;
     if (deliver !== undefined) {
       try {
         const pending = deliver(notice);

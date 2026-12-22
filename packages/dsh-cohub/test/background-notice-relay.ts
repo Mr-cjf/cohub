@@ -7,6 +7,8 @@
 //      jobId 已归属其它已通知任务不串通知；非法事件计入 invalid；
 //   D. deliver 抛错（同步/异步）只入账一次、不重发，后续任务不受影响；on() 订阅者抛错隔离；
 //   E. dispose 不再接纳、计数不清零；两个既有回包文案函数保持不变。
+//   F. 批次审查修复：S8 stats.recorded 只表示入账（deliver 失败只计 failed，不叫 delivered）；
+//      S6 四张表统一受 maxNotices 上限约束，超限淘汰最旧终态通知并同步清 notifiedJobs / meta / maxAttempt。
 // 用法：node test/background-notice-relay.ts（node >= 24 类型剥离；离线、不写盘）。
 import assert from "node:assert";
 import {
@@ -84,7 +86,7 @@ await check("A1 非终态阶段（task-created / queued / running）一律不通
   assert.strictEqual(listenerGot.length, 0);
   assert.strictEqual(relay.hasNotified(taskA), false);
   const st: any = relay.stats();
-  assert.strictEqual(st.delivered, 0);
+  assert.strictEqual(st.recorded, 0);
   assert.ok(st.ignoredNonTerminal >= 3, "task-created + queued + running 都是非终态（实际 " + st.ignoredNonTerminal + "）");
   assert.strictEqual(st.ignoredStale, 0);
 });
@@ -117,7 +119,7 @@ await check("B1 completed 终态恰好通知一次；notice 字段/关联键齐�
   assert.strictEqual(relay.getNotice(taskA), n);
   assert.strictEqual(listenerGot[0], n);
   const st: any = relay.stats();
-  assert.strictEqual(st.delivered, 1);
+  assert.strictEqual(st.recorded, 1);
   assert.strictEqual(st.duplicates, 0);
   assert.strictEqual(st.invalid, 0);
   assert.strictEqual(st.failed, 0);
@@ -138,7 +140,7 @@ await check("C1 重复结算 / 重试 attempt 2 的终态 / 篡改终态：同�
   assert.strictEqual(delivered.length, 1);
   assert.strictEqual(listenerGot.length, 1);
   const st: any = relay.stats();
-  assert.strictEqual(st.delivered, 1);
+  assert.strictEqual(st.recorded, 1);
   assert.ok(st.duplicates >= 3, "重复终态 / 重试终态 / 篡改终态都应被去重（实际 " + st.duplicates + "）");
   assert.strictEqual(st.failed, 0);
   assert.strictEqual(relay.getNotice(taskA)?.state, "completed");
@@ -209,7 +211,7 @@ await check("B3/C2 重试 attempt：中途 running(attempt 2) 不通知；终态
   assert.strictEqual(n.state, "completed");
   assert.strictEqual(n.outcome, "completed");
   const st: any = relay.stats();
-  assert.strictEqual(st.delivered, delivered.length);
+  assert.strictEqual(st.recorded, delivered.length);
   assert.strictEqual(st.failed, 0);
 });
 
@@ -286,18 +288,18 @@ await check("D1 deliver 抛错：通知仍只入账一次（不重发、不重�
   assert.strictEqual(validateBackgroundEvent(t).ok, true);
   assert.strictEqual(r.ingest(t), true);
   assert.strictEqual(calls, 1);
-  assert.strictEqual(r.stats().delivered, 1);
+  assert.strictEqual(r.stats().recorded, 1);
   assert.strictEqual(r.stats().failed, 1);
   assert.ok(w.some((x) => x.includes("通知出口失败")));
   assert.strictEqual(r.hasNotified("bgt-throw"), true);
   assert.strictEqual(r.ingest({ ...t, eventId: "evt-throw-2" }), false);
   assert.strictEqual(calls, 1, "重复/重试事件不得再次调用 deliver");
   assert.strictEqual(r.stats().duplicates, 1);
-  assert.strictEqual(r.stats().delivered, 1);
+  assert.strictEqual(r.stats().recorded, 1);
   const other = { ...t, eventId: "evt-throw-3", taskId: "bgt-throw-2", jobId: "job-throw-2", dispatchId: "d-throw-2" };
   assert.strictEqual(r.ingest(other), true);
   assert.strictEqual(calls, 2);
-  assert.strictEqual(r.stats().delivered, 2);
+  assert.strictEqual(r.stats().recorded, 2);
   assert.strictEqual(r.stats().failed, 2);
 });
 
@@ -311,7 +313,7 @@ await check("D2 deliver 异步 reject：被捕获计入 failed，不重发", asy
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.strictEqual(calls, 1);
   assert.strictEqual(r.stats().failed, 1);
-  assert.strictEqual(r.stats().delivered, 1);
+  assert.strictEqual(r.stats().recorded, 1);
   assert.ok(w.some((x) => x.includes("异步失败")));
   assert.strictEqual(r.ingest({ ...t, eventId: "evt-async-2" }), false);
   assert.strictEqual(calls, 1);
@@ -331,6 +333,115 @@ await check("E dispose 后不再接纳、计数不清零；服务名与既有回
   assert.strictEqual(relay.hasNotified(taskA), false);
   assert.deepStrictEqual(relay.stats(), before, "dispose 不清零累计计数");
   reg.dispose();
+});
+
+const createdTemplate: any = events.find((e) => e.type === "background/task-created");
+function fCreated(taskId: string, jobId: string, title: string): any {
+  return { ...createdTemplate, eventId: "evt-f-created-" + taskId, taskId, jobId, title, at: 1 };
+}
+function fTerminal(taskId: string, jobId: string, attempt: number, eventId: string): any {
+  return {
+    ...termA,
+    eventId,
+    taskId,
+    jobId,
+    attempt,
+    dispatchId: "d-" + taskId + "-" + attempt,
+    childSessionId: "c-" + taskId,
+    runId: "r-" + taskId,
+    state: "completed",
+    outcome: "completed",
+    at: 100 + attempt,
+  };
+}
+
+await check("F1/S6：maxNotices=2 超限淘汰最旧终态通知并同步清 notifiedJobs/meta/maxAttempt（旧 attempt 可重新入账且不复活元数据）", () => {
+  assert.ok(createdTemplate !== undefined, "真实 task-created 模板存在");
+  const w: string[] = [];
+  const r = createBackgroundNoticeRelay({ maxNotices: 2, logger: { warn: (m) => w.push(String(m)) }, now: () => 333 });
+  const c1 = fCreated("f-t1", "f-j1", "F1-Title");
+  assert.strictEqual(validateBackgroundEvent(c1).ok, true, "合成的 task-created 合契约");
+  assert.strictEqual(r.ingest(c1), false);
+  const e1 = fTerminal("f-t1", "f-j1", 2, "evt-f1-term1");
+  assert.strictEqual(validateBackgroundEvent(e1).ok, true);
+  assert.strictEqual(r.ingest(e1), true);
+  assert.strictEqual(r.stats().recorded, 1);
+  assert.strictEqual(r.hasNotified("f-t1"), true);
+  assert.strictEqual(r.getNotice("f-t1")?.title, "F1-Title");
+  assert.strictEqual(r.getNotice("f-t1")?.attempt, 2);
+  const c2 = fCreated("f-t2", "f-j2", "F2-Title");
+  assert.strictEqual(validateBackgroundEvent(c2).ok, true);
+  assert.strictEqual(r.ingest(c2), false);
+  const e2 = fTerminal("f-t2", "f-j2", 1, "evt-f1-term2");
+  assert.strictEqual(validateBackgroundEvent(e2).ok, true);
+  assert.strictEqual(r.ingest(e2), true);
+  assert.strictEqual(r.stats().recorded, 2);
+  assert.strictEqual(r.hasNotified("f-t2"), true);
+  assert.strictEqual(r.getNotice("f-t2")?.title, "F2-Title");
+  // 第三条终态通知无 task-created 元数据；入账前 noticesByTask 已满 → 淘汰最旧 f-t1（连同其 job/meta/maxAttempt）。
+  const e3 = fTerminal("f-t3", "f-j3", 1, "evt-f1-term3");
+  assert.strictEqual(validateBackgroundEvent(e3).ok, true);
+  assert.strictEqual(r.ingest(e3), true);
+  assert.strictEqual(r.stats().recorded, 3);
+  assert.strictEqual(r.hasNotified("f-t1"), false, "最旧终态通知 f-t1 被淘汰");
+  assert.strictEqual(r.getNotice("f-t1"), undefined);
+  assert.strictEqual(r.hasNotified("f-t2"), true);
+  assert.strictEqual(r.hasNotified("f-t3"), true);
+  assert.strictEqual(r.getNotice("f-t3")?.title, undefined);
+  // f-t1 的 maxAttemptByTask（2）与 metaByTask 已随淘汰清除：迟到的旧 attempt=1 终态不再被 ignoredStale，且拿不到旧 title。
+  const e1Old = fTerminal("f-t1", "f-j1", 1, "evt-f1-term1-oldattempt");
+  assert.strictEqual(validateBackgroundEvent(e1Old).ok, true);
+  assert.strictEqual(r.ingest(e1Old), true, "被淘汰任务的旧 attempt 作为新通知重新入账");
+  const st: any = r.stats();
+  assert.strictEqual(st.recorded, 4);
+  assert.strictEqual(st.ignoredStale, 0);
+  assert.strictEqual(r.hasNotified("f-t1"), true);
+  assert.strictEqual(r.getNotice("f-t1")?.attempt, 1);
+  assert.strictEqual(r.getNotice("f-t1")?.title, undefined, "metaByTask 已随淘汰清除，不复活旧元数据");
+  assert.strictEqual(r.hasNotified("f-t2"), false, "重新入账 f-t1 时淘汰当前最旧 f-t2");
+  assert.strictEqual(r.getNotice("f-t2"), undefined);
+  assert.strictEqual(r.hasNotified("f-t3"), true);
+  assert.ok(st.recorded - st.duplicates - st.invalid === 4, "累计 recorded 只增不减（淘汰不回退计数）");
+});
+
+await check("F2/S6：被淘汰通知的 jobId 归属（notifiedJobs）同步释放，可被新任务通知重新使用", () => {
+  const r = createBackgroundNoticeRelay({ maxNotices: 1, now: () => 444 });
+  const j1 = fTerminal("f-jr1", "jr-shared", 1, "evt-f2-j1");
+  assert.strictEqual(validateBackgroundEvent(j1).ok, true);
+  assert.strictEqual(r.ingest(j1), true);
+  const blocked = fTerminal("f-jr2", "jr-shared", 1, "evt-f2-j2");
+  assert.strictEqual(validateBackgroundEvent(blocked).ok, true);
+  assert.strictEqual(r.ingest(blocked), false, "jobId 仍归属未淘汰的 f-jr1 → 拒绝串通知");
+  assert.strictEqual(r.stats().ignoredStale, 1);
+  assert.strictEqual(r.hasNotified("f-jr2"), false);
+  const j3 = fTerminal("f-jr3", "jr-other", 1, "evt-f2-j3");
+  assert.strictEqual(validateBackgroundEvent(j3).ok, true);
+  assert.strictEqual(r.ingest(j3), true, "新任务 f-jr3 入账并淘汰唯一旧通知 f-jr1");
+  assert.strictEqual(r.hasNotified("f-jr1"), false);
+  assert.strictEqual(r.hasNotified("f-jr3"), true);
+  const j4 = fTerminal("f-jr4", "jr-shared", 1, "evt-f2-j4");
+  assert.strictEqual(validateBackgroundEvent(j4).ok, true);
+  assert.strictEqual(r.ingest(j4), true, "f-jr1 淘汰后 notifiedJobs 中 jr-shared 归属已同步清除");
+  const st: any = r.stats();
+  assert.strictEqual(st.recorded, 3);
+  assert.strictEqual(st.ignoredStale, 1);
+  assert.strictEqual(r.hasNotified("f-jr4"), true);
+  assert.strictEqual(r.getNotice("f-jr4")?.jobId, "jr-shared");
+  assert.strictEqual(r.hasNotified("f-jr3"), false, "f-jr4 入账时淘汰 f-jr3");
+});
+
+await check("F3/S6：非法 maxNotices（0）回退默认上限，不把容量当 0/1 误淘汰", () => {
+  const r = createBackgroundNoticeRelay({ maxNotices: 0 });
+  for (let i = 1; i <= 3; i += 1) {
+    const e = fTerminal("f-fb" + i, "f-fb-job" + i, 1, "evt-f3-fb" + i);
+    assert.strictEqual(validateBackgroundEvent(e).ok, true);
+    assert.strictEqual(r.ingest(e), true);
+  }
+  assert.strictEqual(r.stats().recorded, 3);
+  for (let i = 1; i <= 3; i += 1) {
+    assert.strictEqual(r.hasNotified("f-fb" + i), true);
+    assert.ok(r.getNotice("f-fb" + i) !== undefined);
+  }
 });
 
 console.log("\n结果: " + passed + " PASS / " + failures.length + " FAIL");

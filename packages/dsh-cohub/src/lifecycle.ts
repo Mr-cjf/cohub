@@ -32,6 +32,10 @@
  * - 幂等与防串：同一 eventId 只转发一次；同一 taskId 的终态之后，迟到 / 重复的 state 一律丢弃；
  *   attempt 小于任务最新 attempt 的旧事件（task-created / state）丢弃，旧 attempt 不覆盖新 attempt。
  *   `background/control` 仅原样搬运（不修改任务快照、不产生或重置任何路由回执 / 计数）。
+ * - 审查说明（N1/N2，不改行为）：① 非终态 state 的附加语义只由 `validateBackgroundEvent` 的契约
+ *   门禁负责，本服务不再额外校验，只有终态才落 `terminal / outcome`（中间态只搬运 state 等字段）；
+ *   ② 合法且首次出现的 eventId 在去重 / 终态 / 旧 attempt 判闸**之前**登记（先记后判闸），
+ *   被后置判闸丢弃的事件也不会被重放 —— 幂等口径是「见过即不再转发」。
  *
  * 配置快照（只读）：roles / teams / models / activeTeam。用 revision（自 1 起、内容变化才递增）
  * 标识快照版本；`getConfig()` 每次现读配置源并去重，变化时同步通知 `subscribeConfig` 订阅者。
@@ -549,6 +553,8 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
       }
       const event = validation.event;
       if (seenBackgroundEventIds.has(event.eventId)) return false;
+      // N2：先记后判闸 —— 下面即使因终态幂等 / 旧 attempt / 非终态而不再转发，eventId 也已登记，
+      // 同一事件重放按重复丢弃；有界 FIFO（MAX_BACKGROUND_EVENT_IDS）只记 id，不存事件载荷。
       rememberBackgroundEventId(event.eventId);
       const existing = backgroundTasks.get(event.taskId);
       if (event.type === "background/control") {
@@ -583,6 +589,8 @@ export function createLifecycleService(options: CreateLifecycleOptions): CohubLi
         rec.directionVersion = event.directionVersion;
       } else {
         const state: BackgroundStateEvent = event;
+        // N1：下面是纯搬运（不校验中间态附加语义，契约门禁已由 validateBackgroundEvent 完成）；
+        // 只有 isBackgroundTerminalState 才落 terminal / outcome，非终态不写 outcome、不推出终态。
         rec.state = state.state;
         rec.directionVersion = state.directionVersion;
         rec.itemId = state.itemId ?? rec.itemId;
