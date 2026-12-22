@@ -443,7 +443,7 @@ const DelegationContextBudgetConfig = z.object({
  *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认停用由原生 /compact 与自动压缩接管；
  *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
  *  volatile：原生设置页（按活动 profile entry 投影 Config 的 .volatile() 字段）可改，服务端每次现读、改后下一次事件即生效。 */
-const NativeTakeoverConfig = z.object({
+const NativeTakeoverSettingsSchema = z.object({
   todoReminder: z.boolean().default(false),
   compactConfirm: z.boolean().default(false),
   jobOutputView: z.boolean().default(false),
@@ -529,12 +529,12 @@ export const Config = z.object({
    *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
   delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
   /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
-  nativeTakeover: volatileSchema(NativeTakeoverConfig),
+  nativeTakeover: volatileSchema(NativeTakeoverSettingsSchema),
 });
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, DelegateControlConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverConfig };
+export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, DelegateControlConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -847,18 +847,26 @@ export function apply(ctx: any, config: any) {
 
   // ③d 后台终态通知去重中继（批3）：只消费 lifecycle 接纳的 background/* 事件。
   //     · 同一任务同一终态至多入账一条通知；重试 / 恢复 / 重复终态不再发；不碰预算、不串任务。
-  //     · 本中继不直接发送原生消息（宿主 job 完成通知仍由宿主负责）；以 cohubBackgroundNotices
-  //       暴露，后续通知出口或批4通过 deliver / on() 消费去重后的通知。
+  //     · S1「仅台账」：本批只交付去重台账——创建时**不传 deliver**，插件内也**没有 on() 订阅方**，
+  //       因此这里不会向主代理 / 用户发任何展示通知（展示与完成通知仍由宿主原生 jobs 负责）。
+  //       中继仅以 cohubBackgroundNotices 暴露只读台账（stats / getNotice / hasNotified），供外部注入方
+  //       查询或自行 on() 消费；不要把它当作已经接线的通知管道。
+  //     · S5：订阅登记进同一个 effect：释放时先退订（停止把新事件投进将释放的 relay），再 dispose relay。
   const backgroundNotices = createBackgroundNoticeRelay({
     ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
   });
-  lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });
   try {
     if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices);
   } catch (error) {
     ctx.logger?.warn?.("[cohub background-notice] 服务提供失败（已忽略，去重中继仍随 lifecycle 事件工作）：" + (error instanceof Error ? error.message : String(error)));
   }
-  ctx.effect(() => () => backgroundNotices.dispose(), "cohub: background-notices");
+  ctx.effect(() => {
+    const unsubscribe = lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });
+    return () => {
+      try { unsubscribe(); } catch { /* 已释放 */ }
+      backgroundNotices.dispose();
+    };
+  }, "cohub: background-notices");
 
   // ③e 路由回执台账（整合接线 a）：delegate / delegate_batch 的每条路由回执经 recordRouteReceipt 入账。
   //     · 准入规则：带 taskId 必须带合法 attempt（≥1 整数）；同 attempt 不同 dispatchId → ASSOCIATION_CONFLICT；

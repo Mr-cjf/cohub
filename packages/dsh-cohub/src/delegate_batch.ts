@@ -1525,7 +1525,8 @@ export function createDelegateBatchTool(
     description: "并发执行多个子代理任务：一次调用并行派发 N 个无依赖任务，返回各自结果。"
       + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批默认 5（上限 20），不重试。"
       + "background:true 时改为「每项各自注册一个独立后台 job」并立即返回各自 jobId（默认等完成通知；缺正文再非阻塞读一次 job_output），不等结果；"
-      + "background:false 强制前台等待结果；省略时由 delegateBackground 配置决定（缺省关闭，即前台；开启后须全部角色命中 defaultFor 才后台）。",
+      + "background:false 强制前台等待结果；省略时由 delegateBackground 配置决定（缺省关闭，即前台；开启后须全部角色命中 defaultFor 才后台）。"
+      + "降级差异（与单发 delegate 不同）：单发后台 start 失败且尚未开始运行时会丢弃草稿并回退前台同步执行；delegate_batch 某项后台提交失败不回退前台，只在该项返回 error，其余已提交 job 不受影响。",
 
     parameters: {
       // 后台批量开关（仅本批生效）。批2 起与 delegate 单发统一：显式 true/false 强制；
@@ -1535,8 +1536,8 @@ export function createDelegateBatchTool(
         description: "可选，仅作用于本批。true = 每个合法 task 各自注册为一个独立后台 job 并尽快返回汇总"
           + "（含原 id/skill/提交状态/jobId；默认等完成通知，缺正文再非阻塞读一次 job_output，取消用 job_kill），"
           + "本次调用不等待完成；任务不会因本轮正常结束而被中止。false = 强制前台等待结果。"
-          + "省略 = 若配置 delegateBackground.enabled 且 defaultFor 命中本批全部角色则后台，否则前台（配置缺省关闭 → 前台）。"
-          + "后台批量不会悄悄回退前台：单项提交失败直接在该项返回 error。",
+          + "省略 = 若配置 delegateBackground.enabled 且 defaultFor 命中本批全部角色（按解析后的实际角色名，与单发同口径）则后台，否则前台（配置缺省关闭 → 前台）。"
+          + "后台批量不会悄悄回退前台：单项提交失败直接在该项返回 error（单发 delegate 在尚未开始运行时失败会回退前台同步执行）。",
       },
       tasks: {
         type: "array",
@@ -1683,10 +1684,31 @@ export function createDelegateBatchTool(
       //   - 只有确认尚未提交（未启动任何子代理/job）才允许回退前台：submitBackgroundBatch 对
       //     提交失败的项直接返回 error，绝不回退；分支点仍在所有 task 规范化之后，无效 task 同样
       //     走「不启动、单独报错」的通道。
+      //   - N5：defaultFor 比对的角色名与单发同口径 —— 取解析后的实际角色名 skill.name。
+      //     resolveSkillAndRoute 的 skill 恒来自技能快照（未登记/被禁用 → 兜底默认实施角色），与路由无关；
+      //     这里只读快照、不再调用 getRoutes（避免为判定额外触发路由解析 / listModels 等副作用）。
+      //     若拿原始 requestedSkill 比对，同一配置下可能单发按兜底后的 skill.name 进了后台、批量却留在前台。
+      //     快照异常时保守回退到 requestedSkill（仅影响判定，真正提交时该项照常按失败报 error）。
+      const fallbackSkillName = (() => {
+        try {
+          const fb = skillSnapshot.resolve(DEFAULT_FALLBACK_SKILL);
+          return fb.ok ? fb.role.skill.name : DEFAULT_FALLBACK_SKILL;
+        } catch {
+          return DEFAULT_FALLBACK_SKILL;
+        }
+      })();
+      const backgroundSkillNames = normalized.map(seed => {
+        try {
+          const lookup = skillSnapshot.resolve(seed.requestedSkill);
+          return lookup.ok ? lookup.role.skill.name : fallbackSkillName;
+        } catch {
+          return seed.requestedSkill;
+        }
+      });
       const backgroundDecision = decideBackgroundMode({
         explicit: args.background,
         config: background,
-        skills: normalized.map(seed => seed.requestedSkill),
+        skills: backgroundSkillNames,
       });
       const submitResolvedBackground = () => submitBackgroundBatch({
         tasks,

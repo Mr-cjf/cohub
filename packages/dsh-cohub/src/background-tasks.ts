@@ -820,7 +820,6 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         return;
       }
       // B2：没有真实 dispatchId 时绝不伪造：非取消终态只保留终态查询记录（不发布事件）。
-      entry.terminalEmitted = false;
       return;
     }
     if (!entry.runningPublished && terminal !== "cancelled") {
@@ -1482,8 +1481,10 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       }
       // 取消请求已发出：结算 cancelled（first-wins）。
       entry.cancelFailed = undefined;
-      finalizeTerminal(entry, { state: "cancelled", reason, stopReason: "control-cancel" });
+      // S3：成功取消的 applied 必须先于它触发的终态 state(cancelled) 发出：
+      // 消费方按 accepted → applied → terminal 读事件；先发 terminal 会把迟到的 applied 当越序。
       emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
+      finalizeTerminal(entry, { state: "cancelled", reason, stopReason: "control-cancel" });
       return { ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion };
     });
   }
@@ -1622,6 +1623,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
 
   async function cancelBatch(input: BackgroundCancelBatchInput): Promise<BackgroundControlResult[]> {
     const batchId = typeof input?.batchId === "string" ? input.batchId : "";
+    // N3：空 batchId / 命中不到任何活跃成员时直接返回 []，**有意不发**任何控制事件（无 accepted / rejected / state）；
+    // 服务层静默可接受——delegate_control 侧已用 active.length === 0 → TERMINAL 补成明确的单条拒绝。
     if (batchId.length === 0) return [];
     const actor = typeof input?.actorSessionId === "string" ? input.actorSessionId : "";
     return await runBatchExclusive(batchId, async () => {

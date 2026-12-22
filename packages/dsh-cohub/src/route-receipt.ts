@@ -568,6 +568,10 @@ function mismatchOf(
  * 生成条件：有归属（childId / jobId）**且**至少有一项可展示的事实（预选、实际值、未派发状态）。
  * 既无预选又读不到实际时不生成 —— 「未知」本身不占正文；有预选或实际值时缺项一律如实标
  * unconfirmed + 原因（不静默、也不伪报）。
+ *
+ * `attempt` 占位口径（N6）：delegate_batch 后台提交的 pending 回执（pendingJobId + taskId）此刻
+ * 尚未派发，由调用方固定以 attempt: 1 占位入账（selected 阶段）；bindAttempt 之后由确认回执按
+ * 真实 attempt / dispatchId 升级。占位值 1 是有意为之，不是硬编码 bug；台账仍按 attempt 严格分列。
  */
 export function buildRouteReceipt(input: {
   selected?: RouteProposalView;

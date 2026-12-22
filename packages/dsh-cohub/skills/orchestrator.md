@@ -35,7 +35,7 @@ delegate_batch({ background: true, tasks: [                     // background �
   { id: "可选", skill: "co-fixer", prompt: "自包含任务书" },      // task 只允许 id/skill/prompt/scope 四个键
 ]})
 ```
-- 顶层可选 `background: true`：**每个合法 task 各自注册一个独立后台 job**，工具立刻返回各项 `jobId`（原 id / skill / 提交状态一起返回），**不等结果**；`background: false` 或省略 = 前台等待结果（旧语义，逐字不变）。只认显式 `true`，不会被全局 `delegateBackground` 配置自动打开，也不需要写进每个 task。
+- 顶层可选 `background`：`true` = **每个合法 task 各自注册一个独立后台 job**，工具立刻返回各项 `jobId`（原 id / skill / 提交状态一起返回），**不等结果**；`false` = 强制前台等待结果。**省略时看全局 `delegateBackground` 配置**：仅当 `enabled: true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名，如兜底后的 `co-fixer`）才自动后台；任一不命中、或配置缺省（`enabled: false`，默认安装如此）就前台等待。判据只有这两条，不需要把 `background` 写进每个 task。⚠️ 已开启 `delegateBackground` 的部署：以前批量省略 = 前台，现在满足条件会自动后台提交（立刻返回 `submitted`，不是完成）。
 - 后台批量的硬纪律：① 返回的 `status: submitted` 只是「已提交」，**不是完成**——默认**等完成通知**：拿到 jobId 后先做其它独立工作；只剩等待时正常结束当前轮（完成通知与空闲唤醒由宿主及其配置决定，不承诺次数（通知缺失时可手查一次恢复））；② 收到完成事件时，若消息里没有完整正文/结论，再按 jobId 用 `job_output({ job_id })` **非阻塞读一次**；一次续步就把已完成且相关的结果全部收集完；③ **禁止**反复 `job_output` / `job_list`、睡眠或空转等结果；只有用户明确要求查看进度、通知缺失需兜底、或存在显式阻塞依赖时才手查（必要时 `wait: true`）；通知已带完整正文时不得再读一遍；④ 提交成功与否逐项独立：某项失败（skill 写错 / 粒度超限 / 后台容量满 / jobs 服务缺失）只让该项 error，**不会悄悄回退前台**，也不会取消其它已提交的 job；⑤ 本轮正常结束**不会**中止这些后台任务，要停必须显式 `job_kill`；⑥ 父轮被中止（用户停止 / 会话释放）时后台 job 按既有契约硬杀；⑦ 每 agent 并发后台 job ≤10，批大小上限 20 时超额项会逐项失败——长批先掂量并发余量。
 - 每个 task **只有 4 个键**：`id`(可选) / `skill`(必填) / `prompt`(必填) / `scope`(可选，粒度声明)。多写任何键（如 `skill_x`、`agent`、`name`、`timeout`、`background`）→ 整批 `additionalProperties: false` 拒绝，一个都不会启动（`background` 只能写在顶层）。
 - 漏 `skill` → `missing required property "skill"`，整批拒绝。

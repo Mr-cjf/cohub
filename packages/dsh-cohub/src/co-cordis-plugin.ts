@@ -101,11 +101,12 @@ export function apply(ctx: any) {
     async execute(args, exec) {
       const native = resolveCordisInspectBackend(ctx) === "native" ? nativeInspectTool(ctx) : undefined;
       if (native?.execute !== undefined) {
-        const result: any = await native.execute({
-          query: { platform: args.platform, provider: args.provider, method: args.method, input: args.input },
-        }, exec);
+        // N7：input 未传时省略该键（不传 input: undefined），避免对 query.input 做严格校验的原生实现拒收。
+        const query: Record<string, unknown> = { platform: args.platform, provider: args.provider, method: args.method };
+        if (args.input !== undefined) query.input = args.input;
+        const result: any = await native.execute({ query }, exec);
         if (result !== null && typeof result === "object" && "data" in result) return result;
-        // 原生返回形状不符 → 回退 legacy（兼容旧版工具面）
+        // 原生返回形状不符 → 不重试原生，直接回退 legacy（兼容旧版工具面）；legacy 是独立回退，不是第二次原生查询。
       }
       // legacy 回退：旧宿主无原生 cordis_inspect 工具，直接调 cohub 一直消费的 cordisInspect 服务。
       const agent = requireAgent(exec);

@@ -930,11 +930,16 @@ export function backgroundControlDenial(
 //   （保留 dispatchId；不新增 attempt；同一 taskId）。
 //
 // 控制阶段（冻结）：
-//   accepted  = 指令已受理进控制表（尚未执行）；
+//   accepted  = 控制请求已进入控制表处理（受理入口）；**不代表最终生效**——被拒绝的请求
+//               （UNAUTHORIZED / TERMINAL / CAPABILITY_UNAVAILABLE / INVALID_STATE / CONFLICT 等）
+//               同样先发 accepted 再发 rejected（同一 controlId）。最终结果只看 applied / rejected；
+//               delegate_control 的返回也不含 accepted 字段（生效与否看 ok / cancelled / state）。
 //   applied   = 指令已生效（steer: 消息已进子代理 inbox；pause: 已 paused 且保活；
 //               resume: 已恢复运行；cancel: 取消已结算）；
 //   rejected  = 未生效（code 必填）；终态先到 → TERMINAL，不回滚已结算结果。
 //   同一 controlId 恰好一条 accepted，随后至多一条 applied 或 rejected。
+//   与 state 事件的相对顺序（S3）：成功 cancel 的 applied 先于它触发的终态 background/state(cancelled) 发出；
+//   消费方不得先收到该 controlId 的终态 state 再收到 applied。
 //   新方向先受理（directionVersion 递增）后，旧方向版本的结果不得结算成功（STALE_DIRECTION）。
 
 export const BACKGROUND_EVENT_TASK_CREATED = "background/task-created" as const;

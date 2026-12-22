@@ -456,10 +456,13 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && source.includes("ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle)")
     && source.includes("ctx.effect(() => () => lifecycle.dispose(), \"cohub: lifecycle\")")
     && source.includes("ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices)")
-    && source.includes("ctx.effect(() => () => backgroundNotices.dispose(), \"cohub: background-notices\")"));
+    && source.includes("const unsubscribe = lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });")
+    && /try \{ unsubscribe\(\); \} catch \{ \/\* 已释放 \*\/ \}\s+backgroundNotices\.dispose\(\);\s+\};\s+\}, "cohub: background-notices"\)/.test(source));
   check("批3：backgroundTasks 的 publish 接到 lifecycle.ingestBackgroundEvent，通知中继订阅 lifecycle.subscribeBackground",
     source.includes("publish: (event) => { lifecycle.ingestBackgroundEvent(event); }")
     && source.includes("lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); })"));
+  check("S1：通知中继只做台账（创建时不传 deliver、插件内无 on 订阅方），并在源码注释里写明仅台账",
+    source.includes("S1「仅台账」") && !/createBackgroundNoticeRelay\(\{[^}]*deliver\s*:/.test(source) && !/backgroundNotices\.on\(/.test(source));
   check("批5：delegate_control 安装并随 dispose 释放",
     source.includes("installDelegateControlTool(ctx, {")
     && source.includes("return () => control.dispose();")
@@ -467,6 +470,17 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   const btLines = source.match(/^\s+backgroundTasks,\s*$/gm) ?? [];
   check("两工具的 options 都注入 backgroundTasks（2 处工具 + 1 处 delegate_control 安装 = 3）且 routeReceipts 恰 2 处",
     btLines.length === 3 && (source.match(/^\s+routeReceipts,\s*$/gm) ?? []).length === 2, btLines.length);
+  const root = path.join(here, "..");
+  const orchestratorMd = readFileSync(path.join(root, "skills/orchestrator.md"), "utf8");
+  const readme = readFileSync(path.join(root, "README.md"), "utf8");
+  const changelog = readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
+  check("B1：orchestrator 提示词与 README 同步为配置驱动口径（省略 background 看 delegateBackground.enabled + defaultFor 全命中），不再写「只认显式 true / 不会被自动打开」",
+    orchestratorMd.includes("省略时看全局 `delegateBackground` 配置") && orchestratorMd.includes("enabled: true") && orchestratorMd.includes("defaultFor` 命中本批**全部**角色")
+    && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
+    && readme.includes("破坏性变更") && readme.includes("省略 `background` 的判定") && !readme.includes("不会把普通批量自动转成后台"));
+  check("B1/S1：CHANGELOG 记录破坏性变更与默认安装行为不变；仅台账说明同步到 README/CHANGELOG",
+    changelog.includes("## [Unreleased]") && changelog.includes("破坏性变更：开启 `delegateBackground` 的部署") && changelog.includes("默认安装（`enabled: false`）行为不变")
+    && readme.includes("仅台账") && changelog.includes("通知中继本版只做台账"));
 }
 
 console.log("");

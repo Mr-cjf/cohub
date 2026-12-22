@@ -142,6 +142,15 @@ const makeExec = () => ({ agent: { id: "agent-1" }, signal } as any);
     assert.deepEqual(h.legacyCalls, []);
     assert.equal(h.inspectRegisterCount(), 0);
   });
+  await test("co_inspect_query 未传 input 时省略 input 键（不向原生发送 input: undefined）", async () => {
+    const before = calls.length;
+    const query = h.registered.get("co_inspect_query");
+    await query.execute({ platform: "host", provider: "Service", method: "list" }, exec);
+    assert.equal(calls.length, before + 1);
+    assert.deepEqual(Object.keys(calls[before].args.query).sort(), ["method", "platform", "provider"]);
+    assert.equal("input" in calls[before].args.query, false);
+    assert.equal(calls[before].exec, exec);
+  });
   await test("原生可用时 legacy 服务的 list/query 一次都不被调用（单一入口）", () => {
     assert.equal(h.legacyCalls.length, 0);
   });

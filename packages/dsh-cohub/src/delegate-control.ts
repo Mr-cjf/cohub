@@ -662,6 +662,7 @@ const DESCRIPTION = [
   "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。",
   "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：当前 rc.4 宿主一律返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"}，任务状态不变，绝不表示已暂停 / 已恢复。",
   "· cancel：单任务用 taskId（或 jobId）+ 可选 reason；整批用 batchId；只取消批次中的某个成员用 batchId + itemId。成员隔离：只取消命中成员，不影响同批其他成员。若返回 ok:false 或 cancelled:false，表示取消未能确认生效（任务可能仍在运行；stillActive:true 时尤其如此），请用 status 核实，不要当作已取消；若任务在取消请求生效前已结束，notice 会说明已按实际终态结算、未取消且不回滚。整批结果含 total / targeted / cancelled / rejected / skippedTerminal 与逐成员 results（每个成员独立成形，互不牵连）。",
+  "【阶段语义】后台事件流里的 accepted 只表示控制请求已进入控制表处理（被拒绝的请求也会先 accepted 再 rejected），不代表最终生效；最终结果只看 applied / rejected。本工具的返回不含 accepted 字段：是否生效看 ok / cancelled / state（拒绝为 ok:false + code + reason）。",
   "【返回】结构化 JSON：成功 ok:true；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice / gate；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
 ].join("\n");
 
@@ -750,18 +751,24 @@ export function installDelegateControlTool(ctx: any, options: InstallDelegateCon
 
   let disposer: (() => void) | undefined;
   if (typeof tools.include === "function") {
-    // DSH 0.3：tools.include 按当前 scope 动态暴露（与 graphify-tools 同一写法）。
-    const getAll = (scope?: unknown): any[] => {
-      if (scope === undefined) return [tool];
-      return visibleFor(scope) ? [tool] : [];
-    };
-    tools.include({
-      getAll,
-      get(name: string, scope?: unknown): any {
-        if (name !== DELEGATE_CONTROL_TOOL) return undefined;
-        return getAll(scope).find((item) => item?.name === name);
-      },
-    });
+    // DSH 0.3：tools.include 按当前 scope 动态暴露。S2：
+    //   · 无 scope 枚举不再无条件返回 [tool]：visibleFor(undefined) === false → []，
+    //     开关关闭 / 插件释放后不会从无作用域目录泄露工具定义（运行期 guard 仍保留，双重防护）；
+    //   · include 返回的 disposer 与 register 分支一样收进 dispose。
+    const getAll = (scope?: unknown): any[] => (visibleFor(scope) ? [tool] : []);
+    try {
+      const maybeDisposer = tools.include({
+        getAll,
+        get(name: string, scope?: unknown): any {
+          if (name !== DELEGATE_CONTROL_TOOL) return undefined;
+          return getAll(scope).find((item) => item?.name === name);
+        },
+      });
+      if (typeof maybeDisposer === "function") disposer = maybeDisposer;
+    } catch (error) {
+      // 与 register 分支一致：include 注册失败绝不拖垮插件。
+      ctx?.logger?.warn?.("[cohub delegate_control] 工具 include 注册失败（已忽略）：" + textOf(error));
+    }
   } else if (typeof tools.register === "function") {
     // DSH 0.2.2：全局 register + when(activation) 每次 step 重新判定可见性。
     try {

@@ -84,7 +84,7 @@ check("显式三键全开", () => {
 console.log("===== ③ index.ts 接线守卫（静态） =====");
 const indexSrc = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
 check("nativeTakeover 字段是 volatileSchema（设置页可读可写）", () => {
-  assert.ok(indexSrc.includes("nativeTakeover: volatileSchema(NativeTakeoverConfig)"));
+  assert.ok(indexSrc.includes("nativeTakeover: volatileSchema(NativeTakeoverSettingsSchema)"));
   assert.ok(indexSrc.includes('import { resolveNativeTakeover } from "./native-takeover.ts";'));
 });
 check("todoGate：enabled 回调读 nativeTakeover.todoReminder（默认 false → 不催办）", () => {

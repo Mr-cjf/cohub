@@ -321,28 +321,38 @@ group("G2b tools.include 路径（白名单校验 getAll(undefined) + scope 可�
   const w = world();
   let enabled = false;
   let included: any;
-  const ctx: any = { tools: { include(reg: any) { included = reg; } } };
+  let includeDisposed = 0;
+  const ctx: any = { tools: { include(reg: any) { included = reg; return () => { includeDisposed += 1; }; } } };
   const tVis = await spawn(w.registry, "sess-lead", "job-inc");
   const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry, readEnabled: () => enabled });
   check("include 被调用且提供 getAll/get", included !== undefined && typeof included.getAll === "function" && typeof included.get === "function");
-  check("getAll(undefined) 供全局工具名白名单校验：[delegate_control]", included.getAll(undefined)?.length === 1 && included.getAll(undefined)[0].name === "delegate_control");
-  check("关闭时 getAll(lead)=[] 且 get(lead)=undefined", included.getAll(lead).length === 0 && included.get("delegate_control", lead) === undefined);
-  const listed = included.getAll(undefined)[0];
+  check("S2：关闭时 getAll(undefined)=[]（无 scope 枚举不再无条件泄露工具定义）", Array.isArray(included.getAll(undefined)) && included.getAll(undefined).length === 0);
+  check("关闭时 getAll(lead)=[] 且 get(lead)=undefined、get(name)=undefined", included.getAll(lead).length === 0 && included.get("delegate_control", lead) === undefined && included.get("delegate_control") === undefined);
+  // 运行期 guard：用开启时拿到的工具对象在关闭后调用仍须被拒（scope 可见性 + canExecute 双重防护）。
+  enabled = true;
+  const listed = included.get("delegate_control", lead);
+  check("开启后 get(lead) 返回工具对象且与 getAll(lead)[0] 同一", listed !== undefined && listed === included.getAll(lead)[0] && listed.name === "delegate_control");
+  enabled = false;
   let r: any = await call(listed, lead, { action: "list" });
   check("include 路径关闭时即使拿到工具对象，运行期 guard 仍拒绝（when 等价机制）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
   enabled = true;
   check("开启后 getAll(lead) 含 delegate_control", included.getAll(lead).length === 1 && included.get("delegate_control", lead)?.name === "delegate_control");
+  check("开启后 getAll(undefined) 仍为 []、get(name) 无 scope 返回 undefined（S2：只按显式 scope 可见）", included.getAll(undefined).length === 0 && included.get("delegate_control") === undefined);
   check("开启后子代理 / 无 id scope 不可见", included.getAll(child).length === 0 && included.get("delegate_control", child) === undefined && included.getAll({}).length === 0);
   check("get 其他名字返回 undefined", included.get("delegate_resume", lead) === undefined);
   r = await call(listed, lead, { action: "list" });
   check("include 路径开启后 lead 可用", r.ok === true && r.count === 1 && r.tasks[0].taskId === tVis.taskId, JSON.stringify(r));
+  check("S4：delegate_control 返回不含 accepted 字段（最终结果只看 ok / state）", r.ok === true && !("accepted" in r) && !("stage" in r), JSON.stringify(r));
   r = await call(listed, child, { action: "list" });
   check("include 路径开启后子代理运行期仍拒（防无 scope getAll 泄露）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
   enabled = false;
   r = await call(listed, lead, { action: "list" });
   check("include 路径关闭后运行期拒绝", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE");
   handle.dispose();
-  check("include 路径 dispose 安全", true);
+  check("S2：include 路径 dispose 调用 include 返回的 disposer", includeDisposed === 1, String(includeDisposed));
+  let includeDisposeTwice = false;
+  try { handle.dispose(); includeDisposeTwice = true; } catch { includeDisposeTwice = false; }
+  check("include 路径重复 dispose 安全（与 register 分支一致：再次调用 disposer，不抛错）", includeDisposeTwice && includeDisposed === 2, String(includeDisposed));
 }
 
 // ── G3：真实 registry —— list / status / 授权 ───────────────────────────────
@@ -837,6 +847,7 @@ group("G9 可见性、工具说明、参数面、每轮发现");
   check("说明含 steer STALE_DIRECTION/TERMINAL 语义（可能已送达子代理、仅结果作废）", includesAll(desc, ["STALE_DIRECTION", "TERMINAL", "可能已送达子代理", "仅结果作废"]));
   check("说明含 cancel 如实语义（stillActive、cancelled:false、未取消）", includesAll(desc, ["stillActive", "cancelled:false", "未取消"]));
   check("说明声明 pause/resume 能力门控恒 CAPABILITY_UNAVAILABLE", includesAll(desc, ["CAPABILITY_UNAVAILABLE", "pause", "resume"]));
+  check("S4：说明写清阶段语义（accepted 已受理不代表生效，最终看 applied / rejected，返回不含 accepted）", includesAll(desc, ["accepted", "不代表最终生效", "applied / rejected", "不含 accepted 字段"]), desc.slice(0, 600));
   check("说明声明 releaseSession 不对外暴露", desc.includes("releaseSession"));
   check("说明声明身份来自宿主上下文、不信任模型自报", desc.includes("actorSessionId") || desc.includes("exec.agent"));
   const props: any = params?.properties ?? {};

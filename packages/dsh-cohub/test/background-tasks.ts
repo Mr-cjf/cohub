@@ -617,7 +617,7 @@ async function main(): Promise<void> {
   // ═════════════════════════════════════════════════════════════════════════
   group("D. cancel / 竞态单次结算 / 成员隔离 / 整批取消 / releaseSession");
 
-  await check("cancel running：accepted→state interrupting→state cancelled→applied；handler 收到 taskId/jobId/reason/actor", async () => {
+  await check("cancel running：accepted→state interrupting→control applied→state cancelled（S3：applied 先于终态）；handler 收到 taskId/jobId/reason/actor", async () => {
     const ctx = makeRc4Ctx();
     const cancels: any[] = [];
     const { reg, events } = newRegistry({ ctx });
@@ -640,16 +640,17 @@ async function main(): Promise<void> {
     assert.strictEqual(snap.stopReason, "control-cancel");
     assert.ok(typeof snap.terminalAt === "number");
     const added = events.slice(3);
-    assert.deepStrictEqual(added.map((event) => event.type === "background/control" ? "control:" + event.stage : "state:" + event.state), ["control:accepted", "state:interrupting", "state:cancelled", "control:applied"]);
+    assert.deepStrictEqual(added.map((event) => event.type === "background/control" ? "control:" + event.stage : "state:" + event.state), ["control:accepted", "state:interrupting", "control:applied", "state:cancelled"]);
     assert.strictEqual(added[0].controlId, result.controlId);
-    assert.strictEqual(added[3].controlId, result.controlId);
+    assert.strictEqual(added[2].controlId, result.controlId);
+    assert.strictEqual(added[2].stage, "applied");
     assert.strictEqual(added[1].previous, "running");
     assert.strictEqual(added[1].reason, "cancel-requested");
-    assert.strictEqual(added[2].previous, "interrupting");
-    assert.strictEqual(added[2].state, "cancelled");
-    assert.strictEqual(added[2].outcome, undefined);
-    assert.strictEqual(added[2].reason, "用户取消");
-    assert.strictEqual(added[2].stopReason, "control-cancel");
+    assert.strictEqual(added[3].previous, "interrupting");
+    assert.strictEqual(added[3].state, "cancelled");
+    assert.strictEqual(added[3].outcome, undefined);
+    assert.strictEqual(added[3].reason, "用户取消");
+    assert.strictEqual(added[3].stopReason, "control-cancel");
     assertValidEvents(events);
     // 终态后再次 cancel → TERMINAL rejected；handler 不再被调用（闭包已释放）
     const again = await reg.cancel({ taskId, actorSessionId: "owner-k" });
@@ -1214,6 +1215,9 @@ async function main(): Promise<void> {
     assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
     assert.strictEqual(terminalEventsOf(events, taskId)[0].state, "cancelled");
     assert.strictEqual(events.filter((event) => event.type === "background/control" && event.action === "cancel" && event.taskId === taskId).map((event) => event.stage).join(","), "accepted,applied");
+    const appliedIdx = events.findIndex((event) => event.type === "background/control" && event.action === "cancel" && event.taskId === taskId && event.stage === "applied");
+    const terminalIdx = events.findIndex((event) => event === terminalEventsOf(events, taskId)[0]);
+    assert.ok(appliedIdx >= 0 && terminalIdx >= 0 && appliedIdx < terminalIdx, "S3：cancel 的 control applied 必须先于 cancelled 终态 state 发出");
     assertValidEvents(events);
     reg.dispose();
   });
@@ -1229,6 +1233,19 @@ async function main(): Promise<void> {
     assert.strictEqual(h.records.length, 0);
     assert.strictEqual(h.spawned.length, 2);
     assert.strictEqual(reg.list().length, 0);
+    reg.dispose();
+  });
+
+  await check("N5：delegate_batch 缺省判定按规范化后的实际角色名（skill 空白裁剪为 co-fixer）与单发同口径 → 命中 defaultFor 走后台", async () => {
+    const { reg } = newRegistry();
+    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+    const text: string = await h.tool.execute({ tasks: [{ id: "fb", skill: "  co-fixer  ", prompt: "带空白的角色名" }] }, h.exec);
+    assert.ok(text.includes("后台提交结果") && text.includes("不等待结果"), text.slice(0, 240));
+    assert.strictEqual(h.records.length, 1, "应按规范化后的 co-fixer 命中 defaultFor 并提交为后台 job");
+    const tasks = reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" });
+    assert.strictEqual(tasks.length, 1);
+    assert.strictEqual(tasks[0].skill, "co-fixer");
+    await h.records[0].done;
     reg.dispose();
   });
 
