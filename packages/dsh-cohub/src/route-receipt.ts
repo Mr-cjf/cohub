@@ -700,6 +700,34 @@ export function formatRouteReceipt(receipt: RouteReceipt | undefined): string {
   return line.length === 0 ? "" : "\n\n" + line;
 }
 
+/**
+ * 路由回执台账的宿主服务名（index.ts 实例化 {@link RouteReceiptLedger} 后 provide 给工具侧）。
+ * 命名空间与 cohubBackgroundTasks / cohubLifecycle / cohubBackgroundNotices 并列。
+ */
+export const COHUB_ROUTE_RECEIPTS_SERVICE = "cohubRouteReceipts" as const;
+
+/**
+ * 只写不读的记账口：delegate / delegate_batch 只需把生成的回执交给台账，
+ * 不关心准入结果（台账按 dispatchId / taskId+attempt 归并、拒收陈旧 attempt）。
+ * 结构上兼容 {@link RouteReceiptLedger}，测试可注入自己的假实现。
+ */
+export interface RouteReceiptSink {
+  record(receipt: RouteReceipt | undefined): unknown;
+}
+
+/**
+ * 容错记账：台账是观测设施，任何异常（sink 缺失、实现抛错、被 dispose）都绝不能影响派发/回传。
+ * 返回台账的准入结果（无 sink 或抛错时为 undefined），调用方不需要它也能正常工作。
+ */
+export function recordRouteReceipt(sink: RouteReceiptSink | undefined, receipt: RouteReceipt | undefined): unknown {
+  if (sink === undefined || receipt === undefined) return undefined;
+  try {
+    return sink.record(receipt);
+  } catch {
+    return undefined;
+  }
+}
+
 /** 台账累计计数（只增不减：重试 / 恢复 / 重复投递都不会把任何一项清零）。 */
 export interface RouteReceiptLedgerStats {
   readonly attempts: number;

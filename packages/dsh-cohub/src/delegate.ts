@@ -24,10 +24,12 @@ import {
   captureRouteEpoch,
   formatRouteReceipt,
   proposalFromRoute,
+  recordRouteReceipt,
   renderRouteReceiptLine,
   RouteEpochObserver,
   type RouteCapture,
   type RouteReceipt,
+  type RouteReceiptSink,
 } from "./route-receipt.ts";
 import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
@@ -78,8 +80,8 @@ import { cleanModelToken } from "./run-model.ts";
 import { nextDispatchId } from "./lifecycle.ts";
 // 批2：后台任务控制表 + 统一后台判定（delegate / delegate_batch 共用）。
 import {
-  createBackgroundTaskRegistry,
   decideBackgroundMode,
+  getFallbackBackgroundRegistry,
   type BackgroundTaskDraft,
   type BackgroundTasksService,
 } from "./background-tasks.ts";
@@ -351,6 +353,9 @@ export interface DelegateConfig {
   };
   /** 批2：后台任务控制表（index.ts 注入；独立于 office/observer）。缺省时工具自建一个本地实例。 */
   backgroundTasks?: BackgroundTasksService;
+  /** 整合接线 a：路由回执台账（index.ts 注入 cohubRouteReceipts 服务；缺省时只产出回执不入账）。
+   *  记账失败/缺失绝不影响派发结果 —— 台账是观测设施。 */
+  routeReceipts?: RouteReceiptSink;
   /** 250K 委派上下文预算：index.ts 透传**原始 volatile 引用**（Config.delegationContextBudget），
    *  准入闸门每次 execute 经 budgetFromConfig 归一读取（.get() 引用 / 普通对象 / undefined 三形态），
    *  因此设置页热改 cap 后下一次准入即生效；enabled=false → 准入不拦（与 pre-step 同一真值源）。 */
@@ -2692,10 +2697,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
   // 生效的注入/重试配置（防御式默认，未配置或配置为 undefined 时回落保守默认）
   const envContract = createEnvContract(config);
   // 批2：后台任务控制表（宿主 index.ts 注入；旧调用方/测试未注入时退回本地实例，行为不缺失）。
-  const backgroundTasks: BackgroundTasksService = config.backgroundTasks ?? createBackgroundTaskRegistry({
-    ctx,
-    ...(ctx?.logger === undefined ? {} : { logger: ctx.logger }),
-  });
+  // S7（整合接线）：fallback 实例也必须可对账 —— 不再每次新建孤立 registry，改走
+  // getFallbackBackgroundRegistry(ctx)：同 ctx 共享同一张表（delegate / delegate_batch / 控制面可对账），
+  // ctx 能解析 cohubLifecycle 时补等价 publish → lifecycle.ingestBackgroundEvent；解析不到则 warn 留痕、
+  // 自持控制表照常工作（纯嵌入/测试宿主没有 lifecycle 订阅面，不存在「外部看不到」）。
+  // 宿主 index.ts 始终显式注入带 publish 的 registry（config.backgroundTasks），生产路径不经 fallback。
+  const backgroundTasks: BackgroundTasksService = config.backgroundTasks
+    ?? getFallbackBackgroundRegistry(ctx, ctx?.logger);
   // P3-3（N3）：delegateRetry（含 N2 stall 子配置）与 schedule 的生效值 = 当前 cohub settings
   // 优先（settings 未配置时回落 config，行为与现状完全一致）。settings 可在运行期变化
   // （设置卡片），故在每次 execute 时解析，而非工具注册时固定。
@@ -3009,6 +3017,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         // （循环头声明值为 null 时，三元判断的真分支类型为 never），对象属性则保持 StallInfo | null。
         const stallState: { last: StallInfo | null } = { last: null };
         let retries = 0;
+        // 整合接线 a：最近一次 attempt 的派发标识。循环内的出口（成功 / 宿主 reject）直接用
+        // attemptNo / dispatchId；循环外的失败出口（⑧ 重试耗尽）只能靠这里带出最后一次 attempt。
+        const lastDispatch: { attemptNo?: number; dispatchId?: string } = {};
         // 波3：契约违约重写的状态（level=off 时 contractActive=false，下面全部分支都不进入；
         // 循环上界因此恒为 retry.maxRetries，迭代次数与旧版完全一致）。
         // 只加一次迭代：闭包式计数保证「最多重写一次」，不可能出现第三次派发。
@@ -3021,6 +3032,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           const attemptStartedAt = Date.now();
           const attemptNo = attempt + 1;
           const dispatchId = nextDispatchId("delegate");
+          lastDispatch.attemptNo = attemptNo;
+          lastDispatch.dispatchId = dispatchId;
           const officeRootId = resolveOfficeRootSessionId(parent);
           const officeTeamId = teamScope.team?.id;
           const reportAttempt = (
@@ -3287,7 +3300,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 childId: rejectRunId,
                 selected: selectedRoute,
                 capture: captureRouteEpoch(ctx, parent, rejectRunId, run?.routeObserver),
+                // 整合接线 a：带上本次 attempt 的派发标识（后台任务另带控制表 taskId）→ 台账可按
+                // taskId+attempt 关联并拒收陈旧 attempt；无 taskId 的前台调用按 dispatchId 记账。
+                dispatchId,
+                attempt: attemptNo,
+                ...(bgTaskRef === undefined ? {} : { taskId: bgTaskRef.taskId }),
               });
+              recordRouteReceipt(config.routeReceipts, rejectReceipt);
               // 原文就是宿主这句本身时保留原错误对象（栈与既有语义逐字不变）：
               // message 一律不改（归因保护），只把结构化回执挂到 cause 供排查。
               if (failure.text === hostMessage) {
@@ -3388,7 +3407,12 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               childId: String(run?.id ?? ""),
               selected: selectedRoute,
               capture: lastRouteCapture,
+              // 整合接线 a：成功出口同样带本次 attempt 的派发标识（后台任务 taskId 取控制表草稿）。
+              dispatchId,
+              attempt: attemptNo,
+              ...(bgTaskRef === undefined ? {} : { taskId: bgTaskRef.taskId }),
             });
+            recordRouteReceipt(config.routeReceipts, routeReceipt);
             // 严格正文契约（lite / strict 且登记了 schema）激活时正文必须保持可解析：
             // 不追加文本尾段，回执只进结构化日志 —— 保留正文不等于漏报。
             if (contractActive) {
@@ -3473,7 +3497,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           childId: lastRunId,
           selected: selectedRoute,
           capture: lastRouteCapture,
+          // 整合接线 a：循环外只能拿到最近一次 attempt 的标识（lastDispatch）→ 失败回执按它归账；
+          // 旧 attempt 迟到写入时由台账按 attempt 单调性拒收为 STALE_ATTEMPT。
+          ...(lastDispatch.dispatchId === undefined ? {} : { dispatchId: lastDispatch.dispatchId }),
+          ...(lastDispatch.attemptNo === undefined ? {} : { attempt: lastDispatch.attemptNo }),
+          ...(bgTaskRef === undefined ? {} : { taskId: bgTaskRef.taskId }),
         });
+        recordRouteReceipt(config.routeReceipts, failureReceipt);
         const err: any = new Error(errText + formatRouteReceipt(failureReceipt));
         err.cause = {
           stopReason: lastReason,
@@ -3696,7 +3726,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             const pendingReceipt = buildRouteReceipt({
               selected: selectedRoute,
               pendingJobId: jobId,
+              // 整合接线 a：pending 回执按 控制表 taskId + 首个 attempt（1）入账（selected 阶段）。
+              // job 运行时同一 attempt 的实际回执（dispatchId + childId）只会严格升级 selected →
+              // unconfirmed/confirmed；重试进入 attempt≥2 后旧 attempt 的迟到回执由台账拒收为 STALE_ATTEMPT。
+              taskId: bgTask.taskId,
+              attempt: 1,
             });
+            recordRouteReceipt(config.routeReceipts, pendingReceipt);
             return formatBackgroundSubmittedNotice(skill.name, jobId) + formatRouteReceipt(pendingReceipt);
           }
           // 走到这里 = 没有 jobId（start 抛错 / 未返回 id）→ 回退前台，后台运行体不存在：

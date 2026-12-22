@@ -28,6 +28,8 @@ import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts"
 // 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
 import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
 import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
+// 整合接线 a：路由回执台账（cohubRouteReceipts）——按 taskId+attempt / dispatchId 对回执做准入与新旧判定。
+import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receipt.ts";
 // 批5：delegate_control 工具面（后台任务发现 / 查询 / 控制）+ M2 开关 delegateControl.enabled。
 import { DelegateControlConfig, installDelegateControlTool, isDelegateControlEnabled } from "./delegate-control.ts";
 import { createReviewCollector } from "./review-collector.ts";
@@ -858,6 +860,20 @@ export function apply(ctx: any, config: any) {
   }
   ctx.effect(() => () => backgroundNotices.dispose(), "cohub: background-notices");
 
+  // ③e 路由回执台账（整合接线 a）：delegate / delegate_batch 的每条路由回执经 recordRouteReceipt 入账。
+  //     · 准入规则：带 taskId 必须带合法 attempt（≥1 整数）；同 attempt 不同 dispatchId → ASSOCIATION_CONFLICT；
+  //       同 attempt 阶段只允许严格升级 selected → unconfirmed → confirmed；旧 attempt 迟到 → STALE_ATTEMPT。
+  //     · 观测设施：记账失败一律吞掉，绝不影响派发 / 预算 / 回执文本；以 cohubRouteReceipts 暴露只读查询
+  //       （latestFor / get / stats），随插件 dispose 置终态。
+  //     · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级：台账仍随派发记账，只是不暴露服务。
+  const routeReceipts = new RouteReceiptLedger();
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_ROUTE_RECEIPTS_SERVICE, routeReceipts);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub route-receipts] 服务提供失败（已忽略，台账仍随派发记账）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => () => routeReceipts.dispose(), "cohub: route-receipts");
+
   // 防御性 subagents 检测：使用 ctx.reflect.get('subagents', false) 而不是直接读 ctx.subagents。
   // 原因：宿主 loader（如 @cordisjs/plugin-loader 的 cordis:include）可能把本插件 wrap 成新的
   // plugin 对象，导致 cordis 仅以包装层的 inject 解析依赖；若包装层未声明 subagents，
@@ -891,6 +907,8 @@ export function apply(ctx: any, config: any) {
     observer: lifecycle.observer,
     // 批2：后台任务控制表（提交前 taskId → jobId → childSessionId 绑定；取消/终态结算统一入口）。
     backgroundTasks,
+    // 整合接线 a：路由回执台账（回执按 taskId+attempt / dispatchId 入账；观测设施，异常不影响派发）。
+    routeReceipts,
   }, () => currentSettings()));
 
   // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
@@ -914,6 +932,8 @@ export function apply(ctx: any, config: any) {
     observer: lifecycle.observer,
     // 批2：后台任务控制表（同上；delegate_batch 缺省按 delegateBackground 配置，须全部角色命中 defaultFor 才后台）。
     backgroundTasks,
+    // 整合接线 a：路由回执台账（同上；后台项带 taskId+attempt+dispatchId，前台项带 dispatchId+attempt）。
+    routeReceipts,
   }, () => currentSettings()));
 
   // ④c2 delegate_control 控制面（批5）：后台任务的发现 / 查询 / 控制工具。

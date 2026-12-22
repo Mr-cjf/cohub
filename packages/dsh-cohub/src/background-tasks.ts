@@ -482,6 +482,92 @@ interface Entry {
   readonly lock: Mutex;
 }
 
+/**
+ * fallback 控制表的等价事件发布解析（S7）。
+ *
+ * 宿主 index.ts 注入 backgroundTasks 时自带 `publish`（接到 lifecycle.ingestBackgroundEvent）。
+ * 但旧调用方 / forge 工具 / 测试未注入时，两工具会退回自建 registry（`config.backgroundTasks ?? create...`）；
+ * 若该实例没有 publish，任务虽在本地控制表里可查，却不会进入 cohubLifecycle 的 background/* 事件家族，
+ * 通知中继与外部订阅者看不到它 → 「静默产生无法对账的后台」。
+ *
+ * 这里做等价接线：从同一 ctx 解析 cohubLifecycle（宿主已 provide 时），把 registry 事件原样交给
+ * ingestBackgroundEvent；由 {@link getFallbackBackgroundRegistry} 把它挂成 fallback registry 的 publish。
+ * 解析不到（纯嵌入/测试宿主，没有 lifecycle 可发布）→ 返回 undefined：调用方不报错、不禁止后台
+ * （既有嵌入行为不变），改由 getFallbackBackgroundRegistry 记一条 warn 留痕，并以「同 ctx 共享同一张表」
+ * 保证 list()/stats()/on() 仍可对账。
+ *
+ * 注：服务名用字面量而不是从 lifecycle.ts 值导入 —— lifecycle → delegate → background-tasks
+ * 已是值依赖链，反向值导入会成环；test/route-wiring.ts 断言该字面量 === COHUB_LIFECYCLE_SERVICE。
+ */
+export function resolveBackgroundPublisher(
+  ctx: unknown,
+  logger?: BackgroundTasksLogger,
+): ((event: CohubBackgroundEvent) => void) | undefined {
+  const c: any = ctx;
+  if (c === null || c === undefined) return undefined;
+  let lifecycle: any;
+  const pick = (fn: () => any): any => {
+    try { return fn(); } catch { return undefined; }
+  };
+  if (typeof c.get === "function") lifecycle = pick(() => c.get("cohubLifecycle"));
+  if (lifecycle === undefined) lifecycle = pick(() => c["cohubLifecycle"]);
+  if (lifecycle === undefined) lifecycle = pick(() => c.reflect?.get?.("cohubLifecycle", false));
+  if (lifecycle === null || lifecycle === undefined) return undefined;
+  const ingest = pick(() => lifecycle.ingestBackgroundEvent);
+  if (typeof ingest !== "function") return undefined;
+  return (event: CohubBackgroundEvent): void => {
+    try {
+      ingest.call(lifecycle, event);
+    } catch (error) {
+      try { logger?.warn?.("[cohub background] lifecycle 事件发布失败（已忽略）", error); } catch { /* ignore */ }
+    }
+  };
+}
+
+/**
+ * S7：未注入 cohubBackgroundTasks 时的「等价可对账」fallback 控制表。
+ *
+ * 旧写法 `config.backgroundTasks ?? createBackgroundTaskRegistry({ ctx })` 会为每次 createDelegateTool /
+ * createDelegateBatchTool 各建一个没有 publish 的孤立实例：事件不进 lifecycle 的 background/* 家族，
+ * 另一工具 / 控制面也看不到 → 「静默产生无法对账的后台」。
+ *
+ * 这里按 ctx 共享同一个实例（WeakMap：同 ctx 的 delegate、delegate_batch 及后续拿到该实例的控制面
+ * 对的是同一张表，list()/stats()/on() 可对账），并：
+ *   · ctx 能解析到 cohubLifecycle → 挂等价 publish（事件照样进 background/* 家族）；
+ *   · 解析不到（纯嵌入 / 无生命周期服务的宿主）→ 记一条 warn 留痕，自持控制表照常工作
+ *     （测试 / 嵌入式既有行为不变：不禁止后台，只是事件不会进入不存在的 lifecycle）。
+ * 真实宿主 index.ts 始终显式注入带 publish 的 registry，不走本 fallback。
+ */
+const FALLBACK_BACKGROUND_REGISTRIES = new WeakMap<object, BackgroundTasksService>();
+export function getFallbackBackgroundRegistry(
+  ctx: unknown,
+  logger?: BackgroundTasksLogger,
+): BackgroundTasksService {
+  const key: object | undefined = ((typeof ctx === "object" && ctx !== null) || typeof ctx === "function")
+    ? (ctx as object)
+    : undefined;
+  if (key !== undefined) {
+    const existing = FALLBACK_BACKGROUND_REGISTRIES.get(key);
+    if (existing !== undefined) return existing;
+  }
+  const publisher = resolveBackgroundPublisher(ctx, logger);
+  if (publisher === undefined) {
+    try {
+      logger?.warn?.(
+        "[cohub background-tasks] 未注入 cohubBackgroundTasks 且当前上下文解析不到 cohubLifecycle："
+        + "以自持本地控制表运行（同 ctx 共享，可用 list()/stats()/on() 对账；事件不进入 lifecycle background/* 家族）",
+      );
+    } catch { /* logger 失败不影响控制表 */ }
+  }
+  const registry = createBackgroundTaskRegistry({
+    ctx,
+    ...(logger === undefined ? {} : { logger }),
+    ...(publisher === undefined ? {} : { publish: publisher }),
+  });
+  if (key !== undefined) FALLBACK_BACKGROUND_REGISTRIES.set(key, registry);
+  return registry;
+}
+
 export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOptions = {}): BackgroundTasksService {
   const now: () => number = typeof options.now === "function" ? options.now : () => Date.now();
   const maxTerminalPerOwner = Math.max(
