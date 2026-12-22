@@ -236,10 +236,8 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
     ? persona + "\n\n需要查看附件、查证、修改或验证时，直接把任务派给上面列出的队员。"
       + "单项用 delegate({skill:队员名,prompt:自包含任务书})，多项独立任务用 delegate_batch({tasks:[{id,skill,prompt},…]})。"
       + "不要用 skill 加载队员指令，它不会启动子代理。验收每项回执，失败项单独处理，不重复派发已完成项。"
-      + "\n多步任务由你维护面板，队员只汇报。先用 timeline_read({}) 复用任务树，缺少时用 timeline_tree({action:'start',title:标题}) 创建。"
-      + "派发前和验收后用 timeline_tasks 更新，处理讨论后用 timeline_reply 回复，收尾用 timeline_pull({}) 核对。"
-      + "省略不用的参数，report 或 annotation 单独查询。面板参数有误时不要重复同一调用，继续派发或验收。"
-      + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。只使用当前可见工具。"
+      + "\n多步任务由你维护面板，队员只汇报。Timeline 可用时，按系统提供的 Timeline 任务规划指引使用原生 timeline_* 工具并按其要求收尾，本处不重复其用法；"
+      + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。面板参数有误时不要重复同一调用，继续派发或验收。只使用当前可见工具。"
     : persona;
   const plugins: unknown[] = [
     { id: "persona", name: "@deepseek-ai/dsh-persona", config: { prefix } },

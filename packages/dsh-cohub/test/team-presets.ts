@@ -116,12 +116,14 @@ check("persona 列出成员名称 + 职责（共 3 人）",
 check("persona 取队长 brief（co-orchestrator 纯调度者）", sample.plugins[0].config.prefix.includes("纯调度"));
 for (const team of [defs1[0], defs1[1], sample]) {
   const prefix = team.plugins.find((line: any) => line.id === "persona").config.prefix;
-  check(`${team.id} 纯调度队长了解 Timeline 和旧版 Todo`,
-    ["timeline_tree", "timeline_tasks", "timeline_read", "timeline_pull", "timeline_reply", "todo_write"].every(name => prefix.includes(name)));
+  check(`${team.id} 纯调度队长的任务面板文案委托原生 Timeline 指引，只保留主代理归属与旧版 Todo 回退`,
+    prefix.includes("按系统提供的 Timeline 任务规划指引") && prefix.includes("多步任务由你维护面板")
+    && prefix.includes("todo_write")
+    && !["timeline_read({})", "timeline_tree({action:'start'", "timeline_pull({})"].some(recipe => prefix.includes(recipe)));
   const excluded = team.plugins.find((line: any) => line.id === "tool-skill").config.excludedSkills;
   check(`${team.id} 队长直接委派，队员不能被当作普通技能加载`,
     team.plugins.some((line: any) => line.name === "dsh-cohub/lead-tools")
-    && prefix.includes("delegate({skill:") && prefix.includes("timeline_read({})")
+    && prefix.includes("delegate({skill:") && prefix.includes("delegate_batch({tasks:")
     && ["co-fixer", "co-explorer", "co-writer"].every(name => excluded.includes(name))
     && !excluded.includes("co-orchestrator"));
 }
