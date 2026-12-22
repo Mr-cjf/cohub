@@ -195,7 +195,7 @@ function renderCompactConfirmation(React, Modal, state, controller) {
 function installCompactConfirmation(ctx, require) {
   // 只依赖 sessions：宿主 0.2.2-rc.5 的 client 不提供 uiSession 服务，
   // 用它做守卫会让整个入口静默不安装（实测 GUI 无按钮、无 console 报错）。
-  if (!ctx.sessions) return;
+  if (!ctx.sessions) return function () {};
   var Modal = require("@deepseek-ai/dsh-client-ui-primitives").Modal;
   var inputs = new Map(), controllers = new Map(), cleanups = [];
   var bridge = createCompactBridge(ctx, function (id) { return inputs.get(id); });
@@ -219,17 +219,38 @@ function installCompactConfirmation(ctx, require) {
     }
     return c;
   }
-  ctx.effect(function () {
-    return function () { cleanups.forEach(function (off) { off(); }); controllers.forEach(function (c) { c.dispose(); }); inputs.clear(); };
+  var disposeLifecycle = ctx.effect(function () {
+    return function () {
+      cleanups.forEach(function (off) { off(); });
+      cleanups.length = 0;
+      controllers.forEach(function (c) { c.dispose(); });
+      controllers.clear();
+      inputs.clear();
+    };
   }, "cohub: compact confirmation lifecycle");
   // SDK: actions 为 list/session；注册使用对象形状。Modal 由宿主 primitive portal。
-  ctx.slots.inject("conversation.session.header.actions", function () {
-    return ctx.slots.register({ name: "conversation.session.header.actions", id: "cohub-compact-confirm", order: 100, inject: function (sessionId) { var c = get(sessionId); return { hooks: { compactConfirm: c.store } }; } }, function CompactConfirmation(props) {
-      // 仅调用渲染器生成的标准 selector hooks，不在 controller/事件回调调用 hook。
-      var input = props.useInput(function (value) { return value; }), state = props.useCompactConfirm(function (value) { return value; });
-      var c = get(props.sessionId);
-      inputs.set(props.sessionId, { input: input, actions: props.inputActions });
-      return renderCompactConfirmation(React, Modal, state, c);
+  var disposeSlot;
+  try {
+    disposeSlot = ctx.slots.inject("conversation.session.header.actions", function () {
+      return ctx.slots.register({ name: "conversation.session.header.actions", id: "cohub-compact-confirm", order: 100, inject: function (sessionId) { var c = get(sessionId); return { hooks: { compactConfirm: c.store } }; } }, function CompactConfirmation(props) {
+        // 仅调用渲染器生成的标准 selector hooks，不在 controller/事件回调调用 hook。
+        var input = props.useInput(function (value) { return value; }), state = props.useCompactConfirm(function (value) { return value; });
+        var c = get(props.sessionId);
+        inputs.set(props.sessionId, { input: input, actions: props.inputActions });
+        return renderCompactConfirmation(React, Modal, state, c);
+      });
     });
-  });
+  } catch (error) {
+    if (typeof disposeLifecycle === "function") disposeLifecycle();
+    throw error;
+  }
+  // 批6 H1：返回幂等释放函数。nativeTakeover.compactConfirm 由真变假或插件卸载时，
+  // 注销 slot 贡献并释放全部会话级订阅 / controller，之后开关再开可重新安装。
+  var disposed = false;
+  return function () {
+    if (disposed) return;
+    disposed = true;
+    if (typeof disposeSlot === "function") disposeSlot();
+    if (typeof disposeLifecycle === "function") disposeLifecycle();
+  };
 }

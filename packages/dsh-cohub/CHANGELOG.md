@@ -23,6 +23,9 @@
 - `cohubBackgroundNotices` 的 `lifecycle.subscribeBackground` 订阅与 relay 释放登记进同一个 effect：先退订再 dispose，消除释放窗口内继续向已释放 sink 投递的泄漏。
 - `co_inspect_query` 转发原生 `cordis_inspect` 时，`input` 未传则省略该键（不再发送 `input: undefined`）。
 - 清理若干实现细节：删除 `emitTerminalEvents` 中的无效赋值；`index.ts` 的配置 schema 改名 `NativeTakeoverSettingsSchema`，与 `native-takeover.ts` 的 `NativeTakeoverConfig` 接口区分；补充 `cancelBatch` 空批次静默返回 `[]` 的说明与路由回执 `attempt: 1` 占位口径的文档。
+- **修复 `nativeTakeover` 客户端恢复开关在正常异步加载下不生效（批 6 H1）**：此前客户端在 `apply` 时只同步读取一次 `configForms` 快照来做是否恢复 `compactConfirm` / `jobOutputView`，而宿主 `ConfigFormController` 初始快照为 `loading`、describe 完成后才异步变 `ready`，导致开关即使为 `true` 也几乎必然读不到。现在改为订阅配置快照：`loading`/`unavailable`/读取失败一律按停用，就绪后若键值为严格 `true` 才挂载，键值反复切换时只做一次安装或卸载（不重复注册），插件卸载时退订并释放全部 slot / style / effect 清理。`compact-confirmation.js` 的生命周期与槽位注册、`registerJobOutputView` 现在都返回幂等释放函数，安装中途抛错会回滚已登记资源并按停用处理。同步补充异步时序测试（loading → ready、describe 失败后重试成功、开关切换、卸载清理）。
+- **设置页「CoHub 代理」区分三套互不替代的草稿（批 6 H2）**：内置角色动作条改称「保存覆盖 / 放弃覆盖修改 / 还原内置默认」，自定义角色改称「保存自定义角色 / 放弃自定义角色修改」，运行模型区独立为页面底部「运行模型配置」并改称「保存模型路由 / 放弃模型修改」；模型区明确标注为 `Config.skills` 独立草稿，不随另两套保存提交，移除与现场矛盾的旧提示（原「提示词与工具由插件维护」）。仅文案与提示调整，保存、放弃、重置的写入范围与热更新语义不变。
+- **配置模板与用户文档更正（批 6 M4/M5/M6）**：`cordis.patch.yml` 将 `delegateControl` 注释与键移到 `graphify` 键之后，使 graphify 说明紧贴其键；新增 `nativeTakeover` 段并逐项写明默认 `false`、恢复的行为与生效时机。更正 `NativeTakeoverSettingsSchema` 注释：`todoReminder` 服务端每次事件现读、`compactConfirm` 仅挂载时读取一次需重载插件、`jobOutputView` 由客户端订阅快照自动挂载/卸载。README 同步更新默认行为（原生 jobs、原生 `/compact`、原生提醒接管）、设置页「CoHub 代理」的团队/角色双 tab 与实际模型编辑控件、三条保存路径、`delegateControl` 开关与 volatile 生效口径。
 
 ## [0.14.0] - 2026-12-22
 

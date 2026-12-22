@@ -438,11 +438,16 @@ const DelegationContextBudgetConfig = z.object({
   maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
 });
 
-/** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管）。
+/** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管；只有严格布尔 true 才恢复）。
  *  - todoReminder：恢复 cohub 的待办提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒），默认停用避免与原生提醒双提醒；
  *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认停用由原生 /compact 与自动压缩接管；
  *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
- *  volatile：原生设置页（按活动 profile entry 投影 Config 的 .volatile() 字段）可改，服务端每次现读、改后下一次事件即生效。 */
+ *  字段虽为 volatile，但读取时机不同（不要照抄「设置页可改、每次现读」的一概而论）：
+ *  - todoReminder：服务端在每次 turn-stopping / 派发返回时现读 volatile 值；宿主推送新配置后下一次事件即生效，无需重载；
+ *  - compactConfirm：服务端仅在插件 apply 挂载时读取一次；切换后必须重载 cohub 插件行（必要时刷新页面）；
+ *  - jobOutputView：纯客户端开关，客户端订阅 configForms 快照，在就绪 / 开关变化时自动挂载或卸载入口。
+ *  三个键都不在 cohub 设置页或官方表单中渲染；需在 profile 的 cordis.patch.yml（或等价的 volatile 配置源）显式配置，
+ *  模板与用户说明见 cordis.patch.yml 的 nativeTakeover 段与 README「后台控制面与原生接管开关」。 */
 const NativeTakeoverSettingsSchema = z.object({
   todoReminder: z.boolean().default(false),
   compactConfirm: z.boolean().default(false),

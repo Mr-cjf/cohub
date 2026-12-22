@@ -160,6 +160,7 @@ let captured: { id?: string; factory?: (require: (id: string) => unknown) => any
 let sectionComponent: any = null;
 let roleLibraryFace: any = null;
 let zhDict: Record<string, string> = {};
+let enDict: Record<string, string> = {};
 {
   console.log("===== 层 3：apply 行为（settings.section / configForms / modelCatalog） =====");
   const src = readFileSync(join(process.cwd(), "lib", "client.js"), "utf8");
@@ -315,6 +316,210 @@ let zhDict: Record<string, string> = {};
     check("配置开关只认严格布尔 true：字符串/数字不恢复旧入口",
       !badValue.injectedNames.includes("conversation.session.header.actions") && !badValue.injectedNames.includes("tool.call.toolview"));
   }
+
+  // 批6 H1：真实宿主 ConfigFormController 构造时 store 是 loading / value undefined，
+  // ConfigForms.get 触发的 describe 完成后才通过 subscribe 推送 ready。用可控异步快照
+  // 验证恢复入口随快照就绪与开关变化动态挂载/卸载，而不是只在 apply 时读一次初始快照。
+  {
+    const asyncRequire = (id: string): unknown => {
+      if (id === "react") return renderShim;
+      if (id === "@deepseek-ai/dsh-client-ui-primitives") return { Modal: function Modal() { return null; } };
+      throw new Error("H1 异步时序测试不应 require 其他外部模块，却请求: " + id);
+    };
+    const loadingSnapshot = (): any => ({ status: "loading", writable: false, revision: undefined, value: undefined, base: undefined, user: undefined });
+    const unavailableSnapshot = (): any => ({ status: "unavailable", writable: true, revision: undefined, value: undefined, base: undefined, user: undefined });
+    const readySnapshot = (takeover: Record<string, unknown>, revision = 1): any => ({
+      status: "ready", writable: true, revision, value: { skills: [], nativeTakeover: takeover }, base: {}, user: {},
+    });
+    const mkAsyncHost = (behavior: { failFirstJobInject?: boolean } = {}) => {
+      const modAsync = spec.factory(asyncRequire);
+      let snapshot: any = loadingSnapshot();
+      const listeners = new Set<() => void>();
+      const stats = {
+        subscribes: 0, unsubscribes: 0,
+        headerInjects: 0, jobInjects: 0,
+        headerRegisters: 0, jobRegisters: 0, settingsRegisters: 0,
+        headerDisposes: 0, jobDisposes: 0,
+      };
+      const effectOffs: Record<string, number> = {};
+      const effects: Array<() => void> = [];
+      const headerOpts: any[] = [];
+      const jobOpts: any[] = [];
+      let failJobInject: boolean = behavior.failFirstJobInject === true;
+      const scope: any = {
+        getSnapshot: () => snapshot,
+        subscribe: (listener: () => void) => {
+          stats.subscribes += 1;
+          listeners.add(listener);
+          let active = true;
+          return () => {
+            if (!active) return;
+            active = false;
+            stats.unsubscribes += 1;
+            listeners.delete(listener);
+          };
+        },
+        mutate: () => Promise.resolve(true),
+      };
+      const ctxA: any = {
+        locale: { register: () => () => {}, bind: (ns: string) => (key: string) => key },
+        effect: (fn: () => unknown, label?: string) => {
+          const off = fn();
+          let disposed = false;
+          const dispose = () => {
+            if (disposed) return;
+            disposed = true;
+            if (label) effectOffs[label] = (effectOffs[label] || 0) + 1;
+            if (typeof off === "function") (off as () => void)();
+          };
+          effects.push(dispose);
+          return dispose;
+        },
+        slots: {
+          inject: (name: string, cb: () => unknown) => {
+            if (name === "conversation.session.header.actions") stats.headerInjects += 1;
+            if (name === "tool.call.toolview") {
+              stats.jobInjects += 1;
+              if (failJobInject) { failJobInject = false; throw new Error("模拟 job_output 视图挂载失败"); }
+            }
+            return cb();
+          },
+          register: (options: any) => {
+            if (options.name === "conversation.session.header.actions") { stats.headerRegisters += 1; headerOpts.push(options); }
+            if (options.name === "tool.call.toolview") { stats.jobRegisters += 1; jobOpts.push(options); }
+            if (options.name === "settings.section") stats.settingsRegisters += 1;
+            let disposed = false;
+            return () => {
+              if (disposed) return;
+              disposed = true;
+              if (options.name === "conversation.session.header.actions") stats.headerDisposes += 1;
+              if (options.name === "tool.call.toolview") stats.jobDisposes += 1;
+            };
+          },
+        },
+        configForms: { get: () => scope },
+        remote: { call: async () => ({ ok: false }), session: { modelCatalog: async () => ({ ok: false }) }, $on: () => () => {} },
+        sessions: {
+          binding: () => undefined,
+          retainInfo: () => ({ getSnapshot: () => ({ retainedBy: { mainView: 1 } }), subscribe: () => () => {} }),
+        },
+        get: () => undefined,
+      };
+      const emit = (next: any) => {
+        snapshot = next;
+        Array.from(listeners).forEach((listener) => listener());
+      };
+      const teardown = () => {
+        for (let i = effects.length - 1; i >= 0; i -= 1) effects[i]();
+      };
+      return { mod: modAsync, ctx: ctxA, emit, teardown, stats, listeners, effectOffs, headerOpts, jobOpts };
+    };
+
+    const host = mkAsyncHost();
+    const applyResult = host.mod.apply(host.ctx);
+    const subsAtApply = host.stats.subscribes;
+    check("H1 异步时序：apply 时初始快照为 loading，设置页照常注册但两个恢复入口都不挂载",
+      applyResult === undefined && host.stats.settingsRegisters === 1
+      && host.stats.headerInjects === 0 && host.stats.jobInjects === 0
+      && host.stats.headerRegisters === 0 && host.stats.jobRegisters === 0
+      && host.stats.headerDisposes === 0 && host.stats.jobDisposes === 0);
+    host.emit(loadingSnapshot());
+    host.emit(unavailableSnapshot());
+    check("H1 异步时序：describe 失败/命名空间暂不可用（仍无 value）时保持停用，不抛错不注册",
+      host.stats.headerInjects === 0 && host.stats.jobInjects === 0
+      && host.stats.headerRegisters === 0 && host.stats.jobRegisters === 0
+      && host.stats.subscribes === subsAtApply);
+    host.emit(readySnapshot({}));
+    check("H1 默认关闭：快照就绪但未配置 nativeTakeover 时两个恢复入口仍不挂载",
+      host.stats.headerInjects === 0 && host.stats.jobInjects === 0 && host.stats.subscribes === subsAtApply);
+    host.emit(readySnapshot({ compactConfirm: "true", jobOutputView: 1 }));
+    check("H1 异步就绪仍只认严格布尔 true：字符串/数字不因快照变 ready 而误挂载",
+      host.stats.headerInjects === 0 && host.stats.jobInjects === 0 && host.stats.subscribes === subsAtApply);
+
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }));
+    check("H1 异步就绪：loading→ready 且两键为 true 后各恢复一次（不再依赖 apply 时的初始快照）",
+      host.stats.headerInjects === 1 && host.stats.headerRegisters === 1 && host.stats.jobInjects === 1 && host.stats.jobRegisters === 1
+      && host.headerOpts.length === 1 && host.headerOpts[0].id === "cohub-compact-confirm" && host.headerOpts[0].order === 100
+      && host.jobOpts.length === 1 && host.jobOpts[0].key === "job_output" && typeof host.jobOpts[0].priority === "number" && host.jobOpts[0].priority < 0
+      && host.stats.headerDisposes === 0 && host.stats.jobDisposes === 0 && host.listeners.size > 0);
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 2));
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 3));
+    check("H1 无重复注册/无死循环：重复或等价的 ready 快照不新增订阅、不重复 inject/register、不误卸载",
+      host.stats.subscribes === subsAtApply && host.stats.headerInjects === 1 && host.stats.jobInjects === 1
+      && host.stats.headerRegisters === 1 && host.stats.jobRegisters === 1 && host.stats.headerDisposes === 0 && host.stats.jobDisposes === 0);
+
+    host.emit(readySnapshot({ compactConfirm: false, jobOutputView: true }, 4));
+    check("H1 开关变化重评估：只关 compactConfirm 时仅卸载上下文整理入口，job_output 不受牵连",
+      host.stats.headerDisposes === 1 && host.stats.jobDisposes === 0
+      && host.stats.headerRegisters === 1 && host.stats.jobRegisters === 1 && host.stats.jobInjects === 1);
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 5));
+    check("H1 开关变化重评估：重开 compactConfirm 会重新挂载入口，仍开启的 job_output 不重复安装",
+      host.stats.headerInjects === 2 && host.stats.headerRegisters === 2 && host.stats.headerDisposes === 1
+      && host.stats.jobInjects === 1 && host.stats.jobRegisters === 1 && host.stats.jobDisposes === 0);
+    host.emit(readySnapshot({ compactConfirm: false, jobOutputView: false }, 6));
+    host.emit(readySnapshot({ compactConfirm: false, jobOutputView: false }, 7));
+    check("H1 开关变化重评估：两键都关闭后各释放对应注册一次，重复的关闭快照不重复清理",
+      host.stats.headerDisposes === 2 && host.stats.jobDisposes === 1
+      && host.stats.headerRegisters === 2 && host.stats.jobRegisters === 1
+      && host.stats.headerInjects === 2 && host.stats.jobInjects === 1);
+
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 8));
+    check("H1 开关可反复启停：重新打开后两入口各自再次挂载，设置页仍只注册一次",
+      host.stats.headerInjects === 3 && host.stats.headerRegisters === 3 && host.stats.jobInjects === 2 && host.stats.jobRegisters === 2
+      && host.stats.headerDisposes === 2 && host.stats.jobDisposes === 1 && host.stats.settingsRegisters === 1);
+    const beforeTeardown = { ...host.stats };
+    host.teardown();
+    check("H1 卸载清理：插件停止后两入口注销、所有快照订阅退订，样式与生命周期 effect 一并释放",
+      host.listeners.size === 0 && host.stats.unsubscribes === host.stats.subscribes
+      && host.stats.headerDisposes === beforeTeardown.headerDisposes + 1 && host.stats.jobDisposes === beforeTeardown.jobDisposes + 1
+      && host.stats.headerRegisters === beforeTeardown.headerRegisters && host.stats.jobRegisters === beforeTeardown.jobRegisters
+      && host.effectOffs["cohub: job output styles"] === 2 && host.effectOffs["cohub: compact confirmation lifecycle"] === 3
+      && host.effectOffs["cohub: native takeover entries"] === 1);
+    const afterTeardown = { ...host.stats };
+    host.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 9));
+    host.teardown();
+    check("H1 卸载后幂等：已停止的接线不再响应快照或重复释放，无新订阅/注册/清理",
+      host.listeners.size === 0 && JSON.stringify(host.stats) === JSON.stringify(afterTeardown)
+      && host.effectOffs["cohub: job output styles"] === 2 && host.effectOffs["cohub: compact confirmation lifecycle"] === 3);
+
+    const degraded = mkAsyncHost();
+    degraded.mod.apply(degraded.ctx);
+    degraded.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }));
+    degraded.emit({
+      status: "unavailable", writable: true, revision: undefined, base: {}, user: {},
+      value: { skills: [], nativeTakeover: { compactConfirm: true, jobOutputView: true } },
+    });
+    check("H1 快照从 ready 退回 unavailable：即使宿主保留旧 value 也按停用撤销两入口（fail-closed）",
+      degraded.stats.headerRegisters === 1 && degraded.stats.jobRegisters === 1
+      && degraded.stats.headerDisposes === 1 && degraded.stats.jobDisposes === 1
+      && degraded.effectOffs["cohub: compact confirmation lifecycle"] === 1 && degraded.effectOffs["cohub: job output styles"] === 1);
+    degraded.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 2));
+    check("H1 unavailable 恢复 ready 后按仍为 true 的开关重新挂载两入口",
+      degraded.stats.headerInjects === 2 && degraded.stats.headerRegisters === 2 && degraded.stats.headerDisposes === 1
+      && degraded.stats.jobInjects === 2 && degraded.stats.jobRegisters === 2 && degraded.stats.jobDisposes === 1);
+    degraded.teardown();
+    check("H1 退回 unavailable 再恢复的场景卸载后同样无订阅/资源残留",
+      degraded.listeners.size === 0 && degraded.stats.unsubscribes === degraded.stats.subscribes
+      && degraded.stats.headerDisposes === 2 && degraded.stats.jobDisposes === 2
+      && degraded.effectOffs["cohub: compact confirmation lifecycle"] === 2 && degraded.effectOffs["cohub: job output styles"] === 2);
+
+    const failing = mkAsyncHost({ failFirstJobInject: true });
+    failing.mod.apply(failing.ctx);
+    failing.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }));
+    check("H1 挂载失败隔离：job_output inject 抛错只回滚自身样式并按停用处理，上下文整理入口照常安装",
+      failing.stats.headerInjects === 1 && failing.stats.headerRegisters === 1 && failing.stats.headerDisposes === 0
+      && failing.stats.jobInjects === 1 && failing.stats.jobRegisters === 0 && failing.stats.jobDisposes === 0
+      && failing.effectOffs["cohub: job output styles"] === 1 && failing.stats.settingsRegisters === 1);
+    failing.emit(readySnapshot({ compactConfirm: true, jobOutputView: true }, 2));
+    check("H1 挂载失败后下一次快照可重试：仅重装 job_output，已安装的上下文整理入口不重复注册",
+      failing.stats.headerInjects === 1 && failing.stats.headerRegisters === 1 && failing.stats.jobInjects === 2 && failing.stats.jobRegisters === 1
+      && failing.stats.headerDisposes === 0 && failing.stats.jobDisposes === 0);
+    failing.teardown();
+    check("H1 失败重试后同样可清理：两入口资源与订阅全部释放",
+      failing.listeners.size === 0 && failing.stats.unsubscribes === failing.stats.subscribes
+      && failing.stats.headerDisposes === 1 && failing.stats.jobDisposes === 1
+      && failing.effectOffs["cohub: job output styles"] === 2 && failing.effectOffs["cohub: compact confirmation lifecycle"] === 1);
+  }
   check("locale.register 注册 cohub 字典（zh/en）",
     registerCalls.length === 1 && registerCalls[0].ns === "cohub" && !!registerCalls[0].dict?.zh && !!registerCalls[0].dict?.en);
   {
@@ -338,6 +543,7 @@ let zhDict: Record<string, string> = {};
   check("section 组件是函数（React 组件）", typeof component === "function");
   sectionComponent = component;
   zhDict = registerCalls[0].dict.zh;
+  enDict = registerCalls[0].dict.en;
   check("订阅适配器和模型变化刷新目录", listeners.has("llm/adapters-updated") && listeners.has("llm/models-updated"));
 
   const banned = ["settingsScope", "settings", "settings.plugin.item"];
@@ -807,16 +1013,45 @@ let zhDict: Record<string, string> = {};
     && collect(readOnly, "button").every((b) => b.props.disabled === true));
 
   const conflicted = render(baseState({ conflicted: true, dirty: true, rows: [{ name: "co-fixer", provider: "p1", model: "m1", extra: {} }] }));
-  const saveButton = collect(conflicted, "button").find((b) => textOf(b) === zhDict["save"]);
+  const saveButton = collect(conflicted, "button").find((b) => textOf(b) === zhDict["skillsSave"]);
   check("冲突态：提示「设置已在其他位置更新」且保存按钮禁用",
     textOf(conflicted).includes(zhDict["conflicted"]) && saveButton?.props.disabled === true);
 
   const failed = render(baseState({ failed: true, dirty: true }));
   check("保存失败：提示保存失败", textOf(failed).includes(zhDict["failed"]));
   const dirtyHint = render(baseState({ dirty: true, rows: [{ name: "co-fixer", provider: "p1", model: "m1", extra: {} }] }));
-  const saveButtons = collect(dirtyHint, "button").filter((b) => textOf(b) === zhDict["save"]);
+  const saveButtons = collect(dirtyHint, "button").filter((b) => textOf(b) === zhDict["skillsSave"]);
   check("有未保存修改：提示 + 底部保存按钮可用", textOf(dirtyHint).includes(zhDict["dirty"])
     && saveButtons.length > 0 && saveButtons[saveButtons.length - 1]?.props.disabled === false);
+
+  // 批6 H2：roleOverrides / customRoles / skills 三套独立草稿的动作条必须一眼可分；
+  // 运行模型区的说明写明它只经页面底部「保存模型路由」提交，不再出现「模型可单独配置」式的歧义旧提示。
+  check("H2 三套草稿动作条文案区分：保存覆盖 / 保存自定义角色 / 保存模型路由",
+    zhDict["roleOverrideSave"] === "保存覆盖" && zhDict["roleSavedLabel"] === "保存自定义角色" && zhDict["skillsSave"] === "保存模型路由"
+    && enDict["roleOverrideSave"] === "Save override" && enDict["roleSavedLabel"] === "Save custom roles" && enDict["skillsSave"] === "Save model routing"
+    && new Set([zhDict["roleOverrideSave"], zhDict["roleSavedLabel"], zhDict["skillsSave"]]).size === 3);
+  check("H2 放弃动作同样区分：放弃覆盖修改 / 放弃自定义角色修改 / 放弃模型修改",
+    zhDict["roleOverrideCancel"] === "放弃覆盖修改" && zhDict["rolesDiscard"] === "放弃自定义角色修改" && zhDict["skillsDiscard"] === "放弃模型修改"
+    && new Set([zhDict["roleOverrideCancel"], zhDict["rolesDiscard"], zhDict["skillsDiscard"]]).size === 3
+    && enDict["roleOverrideCancel"] === "Discard override edits" && enDict["rolesDiscard"] === "Discard custom role changes" && enDict["skillsDiscard"] === "Discard model changes");
+  check("H2 运行模型区展示独立草稿提示（含提交按钮名），歧义旧提示 roleModelBuiltinNote 已移除",
+    zhDict["roleModelBuiltinNote"] === undefined && enDict["roleModelBuiltinNote"] === undefined
+    && typeof zhDict["roleModelDraftHint"] === "string" && zhDict["roleModelDraftHint"].includes("保存模型路由")
+    && modelBlocks.length >= 1 && modelBlocks.every((b) => textOf(b).includes(zhDict["roleModelDraftHint"])));
+  check("H2 底部运行模型配置区有标题与整份草稿说明，按钮使用独立文案",
+    blocksOf(dirtyHint, "cohub-skills-bar").length === 1
+    && textOf(dirtyHint).includes(zhDict["skillsBarTitle"]) && textOf(dirtyHint).includes(zhDict["skillsBarHint"])
+    && collect(dirtyHint, "button").some((b) => textOf(b) === zhDict["skillsDiscard"]));
+  const editingBuiltin = render(baseState({
+    builtinEdit: { name: "co-fixer", description: "d", prompt: "p", tier: "standard", tools: [], revision: 1 },
+    builtinEditNoticeName: "",
+  }));
+  const editorButtons = collect(editingBuiltin, "button").map((b) => textOf(b));
+  check("H2 内置角色覆盖编辑面板：动作条显示 还原内置默认 / 保存覆盖 / 放弃覆盖修改，且不再有歧义旧提示",
+    editorButtons.includes(zhDict["roleOverrideReset"]) && editorButtons.includes(zhDict["roleOverrideSave"])
+    && editorButtons.includes(zhDict["roleOverrideCancel"])
+    && textOf(editingBuiltin).includes(zhDict["roleOverrideDiffNote"]) && textOf(editingBuiltin).includes(zhDict["roleOverrideResetModelNote"])
+    && textOf(editingBuiltin).includes(zhDict["roleModelDraftHint"]));
 
   // 13 行都在（含 co-cordis），且行标签走字典
   const allRows = render(baseState({
