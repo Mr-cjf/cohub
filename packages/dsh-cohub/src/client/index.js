@@ -2456,13 +2456,51 @@ window.__ModuleLoader__.load({
       function onScopeChange() {
         if (disposed) return;
         // 自己的写入进行中不做冲突判定：revision 变化正是本次写入引起的。
-        if (!saving && (draft !== null || rolesDraft !== null)) {
+        if (!saving && (draft !== null || rolesDraft !== null || teamsDraft !== null)) {
           var snapshot = readScope();
           if (draft !== null && snapshot.revision !== draft.revision) conflicted = true;
           if (rolesDraft !== null && snapshot.revision !== rolesDraft.revision) conflicted = true;
           if (teamsDraft !== null && snapshot.revision !== teamsDraft.revision) conflicted = true;
         }
         publish();
+      }
+
+      /**
+       * 统一的草稿提交器：saving 互斥 + revision 预期 + 失败结算。
+       * configForms 把 settings/conflict 折叠成 false 并 recover 刷新快照；
+       * 落败后回读快照，revision 已变则判定冲突（保留草稿，提示冲突而非笼统失败）。
+       */
+      function commitDraft(path, value, expected, onAccepted, onFailed) {
+        saving = true;
+        publish();
+        var request;
+        try {
+          request = scope.mutate([{ op: "set", path: [path], value: value }], expected);
+        } catch (error) {
+          saving = false;
+          onFailed();
+          publish();
+          return Promise.resolve(false);
+        }
+        return Promise.resolve(request).then(function (accepted) {
+          if (disposed) return false;
+          saving = false;
+          if (accepted === true) {
+            onAccepted();
+          } else if (expected !== undefined && readScope().revision !== expected) {
+            conflicted = true;
+          } else {
+            onFailed();
+          }
+          publish();
+          return accepted === true;
+        }, function () {
+          if (disposed) return false;
+          saving = false;
+          onFailed();
+          publish();
+          return false;
+        });
       }
 
       function beginDraft() {
@@ -2628,41 +2666,17 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = draft.revision;
-        var next = rowsToSkills(draft.rows);
-        saving = true;
+        var current = draft;
         saved = false;
         failed = false;
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["skills"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          failed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            draft = null;
-            conflicted = false;
-            failed = false;
-            saved = true;
-            lastValue = undefined;
-          } else {
-            failed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("skills", rowsToSkills(current.rows), current.revision, function () {
+          draft = null;
+          conflicted = false;
+          failed = false;
+          saved = true;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           failed = true;
-          publish();
-          return false;
         });
       }
 
@@ -2985,41 +2999,17 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = rolesDraft.revision;
-        var next = rolesToCustomRoles(rolesDraft.rows);
-        saving = true;
+        var current = rolesDraft;
         rolesSaved = false;
         rolesFailed = false;
         roleErrors = [];
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["customRoles"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          rolesFailed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            rolesDraft = null;
-            rolesFailed = false;
-            rolesSaved = true;
-            lastValue = undefined;
-          } else {
-            rolesFailed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("customRoles", rolesToCustomRoles(current.rows), current.revision, function () {
+          rolesDraft = null;
+          rolesFailed = false;
+          rolesSaved = true;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           rolesFailed = true;
-          publish();
-          return false;
         });
       }
 
@@ -3478,43 +3468,19 @@ window.__ModuleLoader__.load({
           publish();
           return Promise.resolve(false);
         }
-        var expected = teamsDraft.revision;
-        var next = teamsToConfig(teamsDraft.rows, rolesNow);
-        saving = true;
+        var current = teamsDraft;
         teamsSaved = false;
         teamsFailed = false;
         teamErrors = [];
-        publish();
-        var request;
-        try {
-          request = scope.mutate([{ op: "set", path: ["teams"], value: next }], expected);
-        } catch (error) {
-          saving = false;
-          teamsFailed = true;
-          publish();
-          return Promise.resolve(false);
-        }
-        return Promise.resolve(request).then(function (accepted) {
-          if (disposed) return false;
-          saving = false;
-          if (accepted === true) {
-            teamsDraft = null;
-            teamsFailed = false;
-            teamsSaved = true;
-            teamsNotice = "";
-            teamMemberNotice = null;
-            lastValue = undefined;
-          } else {
-            teamsFailed = true;
-          }
-          publish();
-          return accepted === true;
+        return commitDraft("teams", teamsToConfig(current.rows, rolesNow), current.revision, function () {
+          teamsDraft = null;
+          teamsFailed = false;
+          teamsSaved = true;
+          teamsNotice = "";
+          teamMemberNotice = null;
+          lastValue = undefined;
         }, function () {
-          if (disposed) return false;
-          saving = false;
           teamsFailed = true;
-          publish();
-          return false;
         });
       }
 

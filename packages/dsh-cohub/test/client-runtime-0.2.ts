@@ -415,6 +415,28 @@ let zhDict: Record<string, string> = {};
     effortWritten.length === 1 && effortWritten[0].reasoningEffort === "high");
   check("保存 reasoningEffort 不影响 model/provider",
     effortWritten[0].provider === "p1" && effortWritten[0].model === "m1");
+
+  // ── 保存瞬间冲突（settings/conflict）：configForms 把冲突折叠成 false 并 recover 刷新快照 ──
+  // 目的：保留草稿并把提示切成冲突，而不是笼统的「保存失败」。
+  const originalMutate = scopeStub.mutate;
+  scopeStub.mutate = (ops: any[], revision: number) => {
+    mutations.push({ ops, revision });
+    formState.revision += 1; // 模拟 recover 后快照 revision 已推进（revision 由别处更新）
+    for (const fn of scopeListeners) fn();
+    return Promise.resolve(false);
+  };
+  face.editRow("co-fixer", "provider", "p1");
+  const conflictedSave = await face.save();
+  snapshot = observable.getSnapshot();
+  check("保存期冲突：save() 返回 false", conflictedSave === false);
+  check("保存期冲突：快照 revision 推进后判定 conflicted 而非 failed",
+    snapshot?.conflicted === true && snapshot?.failed === false);
+  check("保存期冲突：草稿保留（dirty 且编辑值还在）",
+    snapshot?.dirty === true && snapshot.rows.find((r: any) => r.name === "co-fixer")?.provider === "p1");
+  scopeStub.mutate = originalMutate;
+  face.discard();
+  snapshot = observable.getSnapshot();
+  check("冲突后放弃修改：conflicted/dirty 复位", snapshot?.conflicted === false && snapshot?.dirty === false);
 }
 
 // ── 层 4：纯函数写回契约（rowsToSkills / rowsFromSkills） ──
