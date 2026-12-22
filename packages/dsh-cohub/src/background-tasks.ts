@@ -6,16 +6,30 @@
  * dispatchId / childSessionId / runId 的绑定写进这里；子代理绑定回调补齐 job → child 映射。
  *
  * 约束（与 native-capabilities.ts 的 cohub.background/1 冻结契约一致）：
- *   - 事件只经 `validateBackgroundEvent` 校验后才发布；非法事件直接丢弃并 warn。
- *   - 同一 task 的控制操作与终态结算全部走 entry 互斥队列（串行化）。
+ *   - 事件只经 `validateBackgroundEvent` 校验后才发布；非法事件直接丢弃并 warn。分发前浅冻结。
+ *   - 同一 task 的控制操作与终态结算全部走 entry 互斥队列（串行化）；同一 task 的 steer
+ *     额外串行（前一次 send 完成并结算后，下一次才受理，基于最新 directionVersion）。
  *   - 终态 first-wins：取消与自然完成竞态只结算一次；之后到达的指令一律 TERMINAL。
- *   - 新方向（steer）受理时 directionVersion 递增；旧方向的结果到达时返回 STALE_DIRECTION。
- *   - 成员取消只调用该成员的 requestCancel（job kill + abort），绝不触碰同批其它成员。
+ *   - cancel 先进入 interrupting，外部取消（requestCancel / jobs.kill）的返回被检查：
+ *     抛错 / 异步失败 / 返回 ok:false → 不结算终态，记 cancelFailed 保留 interrupting（可再次 cancel），
+ *     返回 ok:false + CONFLICT + stillActive:true；返回 already-finished → 按实际终态结算
+ *     （结果里的 jobStatus 或 jobs.get 映射），绝不谎称 cancelled。
+ *   - steer 受理时 directionVersion 递增；只有在已有更新方向受理时才返回 STALE_DIRECTION
+ *     （串行化后不会因并发 steer 出现）；锁外发送期间若任务终态，返回 TERMINAL 并在拒因写明
+ *     「消息可能已送达，仅结果作废」。
+ *   - 绝不伪造 dispatchId：只有真实绑定（bindAttempt / settleTask 的 dispatchId）才发布
+ *     task-created / state 事件；无真实 dispatchId 的取消只发 cancelled 终态事件（省略 dispatchId，
+ *     以 taskId 关联，S7）；其它无真实绑定的终态只保留查询记录（B2）。
+ *   - 单值字段（attempt / dispatchId / childSessionId / runId）始终是「当前（最新）attempt」的值；
+ *     历次 attempt 记录在 snapshot.attempts[]（有界：保留首条 + 最近若干条）。
+ *   - 成员取消只调用该成员的 requestCancel（job kill + abort），绝不触碰同批其它成员；
+ *     cancelBatch 先按 actor === ownerSessionId 预检 owner，非 owner 返回单条 UNAUTHORIZED 且不发逐项事件。
  *   - pause / resume 先经 `backgroundControlDenial(report, action)`：rc.4 上恒返回带
  *     CAPABILITY_UNAVAILABLE 的拒绝结果；即使门控放行，没有接入 hostAdapters 仍明确拒绝，
- *     绝不以 interrupt 冒充暂停。
+ *     绝不以 interrupt 冒充暂停；pause 执行器失败回滚 interrupting → running 并发状态事件（B1）。
  *   - 清理：终态结算后立即释放 requestCancel 等重闭包；每个 owner 保留有界的终态查询记录；
- *     `releaseSession()` 供会话关闭时取消并释放该会话的全部在途任务；`dispose()` 清空全部。
+ *     `releaseSession()` 仅供宿主在会话关闭时调用（不暴露工具面）；`dispose()` 清空全部，
+ *     dispose 后 prepareTask 拒绝新任务（不再登记孤儿 entry）。
  *
  * 本文件不依赖 lifecycle.ts / route-receipt.ts / background-notice.ts；批 3/5 可通过
  * `ctx.get(COHUB_BACKGROUND_TASKS_SERVICE)` 拿到服务，并用 `on()` 订阅事件。
@@ -58,6 +72,8 @@ export const COHUB_BACKGROUND_TASKS_VERSION = 1 as const;
 export const DEFAULT_MAX_TERMINAL_PER_OWNER = 50;
 /** 全表默认保留的终态记录总条数上限。 */
 export const DEFAULT_MAX_TERMINAL_TOTAL = 500;
+/** 每个任务保留的历次 attempt 绑定记录上限（有界；保留首条 + 最近若干条）。 */
+export const MAX_ATTEMPT_RECORDS = 16;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 一、后台判定（delegate 与 delegate_batch 共用）
@@ -65,6 +81,7 @@ export const DEFAULT_MAX_TERMINAL_TOTAL = 500;
 
 export interface DelegateBackgroundPolicy {
   readonly enabled?: boolean;
+  /** 仅精确角色名匹配（完整字符串相等）：不支持 "*" 等通配符（N2；通配符按字面量比较，不会展开命中）。 */
   readonly defaultFor?: readonly string[];
 }
 
@@ -105,6 +122,7 @@ export interface BackgroundModeInput {
  *   2. explicit === false → 强制前台（不看 defaultFor）
  *   3. 缺省 → config.enabled === true 且 defaultFor 非空，且**全部** skills 命中 defaultFor
  *      （delegate 一个 skill；delegate_batch 全部成员才后台）。enabled 缺省为 false。
+ *   注（N2）：defaultFor 仅精确角色名匹配（完整字符串相等），不支持 "*" 或其它通配符。
  */
 export function decideBackgroundMode(input: BackgroundModeInput): BackgroundModeDecision {
   const enabled = input?.config?.enabled === true;
@@ -148,12 +166,19 @@ export function decideBackgroundMode(input: BackgroundModeInput): BackgroundMode
 // 二、公开类型
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * 提交方取消执行器。返回值被控制表检查（S1）：
+ *   - undefined / null / `"requested"` / `{ ok: true }` 等 → 取消请求已发出；
+ *   - `"already-finished"` 或 `{ status: "already-finished", jobStatus? }` → job 已自然结束
+ *     （按实际终态结算，不结算为 cancelled）；
+ *   - 抛错 / Promise reject / `{ ok: false, message? }` → 取消失败（保留 interrupting，可再次 cancel）。
+ */
 export type BackgroundTaskCancelHandler = (info: {
   readonly taskId: string;
   readonly jobId: string;
   readonly reason: string;
   readonly actorSessionId: string;
-}) => void | Promise<void>;
+}) => unknown | Promise<unknown>;
 
 export interface BackgroundTaskPrepareInput {
   readonly origin: BackgroundTaskOrigin;
@@ -179,6 +204,15 @@ export interface BackgroundTaskDraft {
   readonly batchId?: string;
 }
 
+/** 历次 attempt 的绑定记录（entry.attempts[] 的元素；有界保留）。 */
+export interface BackgroundAttemptRecord {
+  /** 1-based attempt。 */
+  readonly attempt: number;
+  readonly dispatchId?: string;
+  readonly childSessionId?: string;
+  readonly runId?: string;
+}
+
 export interface BackgroundAttemptBinding {
   /** 1-based attempt。 */
   readonly attempt: number;
@@ -198,6 +232,13 @@ export interface BackgroundTaskSettlement {
   readonly runId?: string;
 }
 
+/** 最近一次 cancel 失败（抛错 / 异步 reject / 返回 ok:false）的记录。 */
+export interface BackgroundCancelFailure {
+  readonly controlId: string;
+  readonly message: string;
+  readonly at: number;
+}
+
 export interface BackgroundTaskSnapshot {
   readonly taskId: string;
   readonly origin: BackgroundTaskOrigin;
@@ -206,6 +247,7 @@ export interface BackgroundTaskSnapshot {
   readonly skill: string;
   readonly title: string;
   readonly state: BackgroundTaskState;
+  /** 当前（最新）attempt。历次绑定见 attempts[]。 */
   readonly attempt: number;
   readonly directionVersion: number;
   readonly terminal: boolean;
@@ -215,9 +257,16 @@ export interface BackgroundTaskSnapshot {
   readonly itemId?: string;
   readonly batchId?: string;
   readonly jobId?: string;
+  /** 当前（最新）attempt 的 dispatchId；从未真实绑定时为 undefined（绝不伪造）。 */
   readonly dispatchId?: string;
+  /** 当前（最新）attempt 的子代理会话 id。 */
   readonly childSessionId?: string;
+  /** 当前（最新）attempt 的运行 id。 */
   readonly runId?: string;
+  /** 历次 attempt 绑定记录（有界；首条 attempt 的 dispatchId 不丢）。 */
+  readonly attempts: readonly BackgroundAttemptRecord[];
+  /** 最近一次 cancel 失败记录（成功后清除）。 */
+  readonly cancelFailed?: BackgroundCancelFailure;
   readonly submittedAt?: number;
   readonly terminalAt?: number;
   readonly terminalState?: BackgroundTerminalState;
@@ -249,6 +298,8 @@ export interface BackgroundControlResult {
   readonly state?: BackgroundTaskState;
   readonly directionVersion?: number;
   readonly messageId?: string;
+  /** 仅 cancel：true 表示取消未确认生效，任务可能仍在运行（可再次 cancel）。 */
+  readonly stillActive?: boolean;
 }
 
 export interface BackgroundSteerInput {
@@ -408,6 +459,10 @@ interface Entry {
   dispatchId?: string;
   childSessionId?: string;
   runId?: string;
+  /** 历次 attempt 绑定记录（有界；首条 attempt 的 dispatchId 不丢）。 */
+  attempts: BackgroundAttemptRecord[];
+  /** 最近一次 cancel 失败记录（成功后清除）。 */
+  cancelFailed?: BackgroundCancelFailure;
   /** 对外可见状态：queued（已提交/被控制表受理）→ running → … → 终态。 */
   state: BackgroundTaskState;
   directionVersion: number;
@@ -439,9 +494,12 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   );
   const entries = new Map<string, Entry>();
   const listeners = new Set<BackgroundEventListener>();
-  const ownerTerminal = new Map<string, string[]>();
-  const terminalOrder: string[] = [];
+  // N1：终态记录序用 Set（插入序 + O(1) 查重/删除），淘汰与 purge 时统一清理两张表。
+  const ownerTerminal = new Map<string, Set<string>>();
+  const terminalOrder = new Set<string>();
   const batchTails = new Map<string, Promise<void>>();
+  /** 同一 task 的 steer 串行队列（S2）：前一次 send 完成并结算后，下一次才受理。 */
+  const steerTails = new Map<string, Promise<void>>();
   let disposed = false;
 
   function warn(message: string): void {
@@ -501,7 +559,9 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       warn("[cohub background-tasks] 丢弃不符合 cohub.background/1 的事件（" + validation.errors.join("; ") + "）");
       return;
     }
-    const frozen = validation.event;
+    // S6：分发前浅冻结为独立对象：发布方/订阅者无法改写事件内容（任何改写尝试静默失败或抛错，
+    // 不影响其它订阅者收到同一份不可变快照）。
+    const frozen = Object.freeze({ ...validation.event }) as CohubBackgroundEvent;
     if (typeof options.publish === "function") {
       try {
         options.publish(frozen);
@@ -542,7 +602,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       parentSessionId: entry.parentSessionId.length > 0 ? entry.parentSessionId : entry.ownerSessionId,
       ...(nonEmpty(entry.rootSessionId) ? { rootSessionId: entry.rootSessionId } : {}),
       ...(nonEmpty(entry.itemId) ? { itemId: entry.itemId } : {}),
-      attempt: Number.isInteger(entry.attempt) && entry.attempt >= 1 ? entry.attempt : 1,
+      // S3：契约要求 task-created.attempt 恒为 1（只描述首次创建；重试由 background/state 携带新值）。
+      attempt: 1,
       dispatchId: entry.dispatchId,
       directionVersion: entry.directionVersion,
     };
@@ -562,14 +623,19 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
 
   function emitState(entry: Entry, fields: StateFields): void {
     const theAttempt = fields.attempt ?? entry.attempt;
-    const theDispatchId = fields.dispatchId ?? entry.dispatchId ?? "";
+    // 只有真实 dispatchId 才写入事件字段；无真实绑定时省略（S7），绝不填充伪造值或空串。
+    const theDispatchId = nonEmpty(fields.dispatchId)
+      ? fields.dispatchId
+      : nonEmpty(entry.dispatchId)
+        ? entry.dispatchId
+        : undefined;
     const event: BackgroundStateEvent = {
       ...baseOf(entry, BACKGROUND_EVENT_STATE),
       type: BACKGROUND_EVENT_STATE,
       state: fields.state,
       ...(fields.previous === undefined || fields.previous === fields.state ? {} : { previous: fields.previous }),
       attempt: Number.isInteger(theAttempt) && theAttempt >= 1 ? theAttempt : 1,
-      dispatchId: theDispatchId,
+      ...(theDispatchId === undefined ? {} : { dispatchId: theDispatchId }),
       directionVersion: fields.directionVersion ?? entry.directionVersion,
       ...(nonEmpty(entry.itemId) ? { itemId: entry.itemId } : {}),
       ...(nonEmpty(entry.childSessionId) ? { childSessionId: entry.childSessionId } : {}),
@@ -654,7 +720,20 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     if (!nonEmpty(entry.jobId) || entry.terminalEmitted) return;
     ensureCreatedEvents(entry);
     if (!entry.createdEmitted || !nonEmpty(entry.dispatchId)) {
-      // 没有 jobId / dispatchId 时无法构造合法事件：只保留终态查询记录
+      // S7：任务已绑定 jobId（bindJob 完成）但从未真实派发绑定就被取消 → 没有 dispatchId 可写：
+      // 不发 task-created / queued / running，但必须发出 cancelled 终态事件（省略 dispatchId，以 taskId 关联）。
+      if (terminal === "cancelled" && !entry.createdEmitted) {
+        emitState(entry, {
+          state: "cancelled",
+          attempt: entry.attempt,
+          ...(entry.stopReason === undefined ? {} : { stopReason: entry.stopReason }),
+          ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+        });
+        entry.state = "cancelled";
+        entry.terminalEmitted = true;
+        return;
+      }
+      // B2：没有真实 dispatchId 时绝不伪造：非取消终态只保留终态查询记录（不发布事件）。
       entry.terminalEmitted = false;
       return;
     }
@@ -711,6 +790,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       ...(nonEmpty(entry.dispatchId) ? { dispatchId: entry.dispatchId } : {}),
       ...(nonEmpty(entry.childSessionId) ? { childSessionId: entry.childSessionId } : {}),
       ...(nonEmpty(entry.runId) ? { runId: entry.runId } : {}),
+      attempts: Object.freeze(entry.attempts.map((record) => Object.freeze({ ...record }))),
+      ...(entry.cancelFailed === undefined ? {} : { cancelFailed: Object.freeze({ ...entry.cancelFailed }) }),
       ...(entry.submittedAt === undefined ? {} : { submittedAt: entry.submittedAt }),
       ...(entry.terminalAt === undefined ? {} : { terminalAt: entry.terminalAt }),
       ...(entry.terminal === undefined ? {} : { terminalState: entry.terminal }),
@@ -725,34 +806,57 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   }
 
   function pruneTerminal(): void {
-    // 每 owner 上限
+    // 每 owner 上限（同时从全表序中清理，避免残留已淘汰 id）
     for (const [owner, order] of [...ownerTerminal.entries()]) {
-      while (order.length > maxTerminalPerOwner) {
-        const oldest = order.shift();
+      while (order.size > maxTerminalPerOwner) {
+        const oldest = order.values().next().value as string | undefined;
         if (oldest === undefined) break;
-        const entry = entries.get(oldest);
-        if (entry !== undefined && entry.terminal !== undefined) removeEntry(oldest);
+        order.delete(oldest);
+        terminalOrder.delete(oldest);
+        removeEntry(oldest);
       }
-      if (order.length === 0) ownerTerminal.delete(owner);
+      if (order.size === 0) ownerTerminal.delete(owner);
     }
-    // 全表上限
-    while (terminalOrder.length > maxTerminalTotal) {
-      const oldest = terminalOrder.shift();
+    // 全表上限（同时从该 owner 序中清理）
+    while (terminalOrder.size > maxTerminalTotal) {
+      const oldest = terminalOrder.values().next().value as string | undefined;
       if (oldest === undefined) break;
+      terminalOrder.delete(oldest);
       const entry = entries.get(oldest);
-      if (entry !== undefined && entry.terminal !== undefined) removeEntry(oldest);
+      if (entry !== undefined) {
+        removeEntry(oldest);
+        const order = ownerTerminal.get(entry.ownerSessionId);
+        if (order !== undefined) {
+          order.delete(oldest);
+          if (order.size === 0) ownerTerminal.delete(entry.ownerSessionId);
+        }
+      }
     }
   }
 
   function rememberTerminal(entry: Entry): void {
     let order = ownerTerminal.get(entry.ownerSessionId);
     if (order === undefined) {
-      order = [];
+      order = new Set<string>();
       ownerTerminal.set(entry.ownerSessionId, order);
     }
-    if (!order.includes(entry.taskId)) order.push(entry.taskId);
-    if (!terminalOrder.includes(entry.taskId)) terminalOrder.push(entry.taskId);
+    order.add(entry.taskId);
+    terminalOrder.add(entry.taskId);
     pruneTerminal();
+  }
+
+  /** S3：记录一次 attempt 绑定（按 attempt 去重覆盖；有界：保留首条 + 最近 MAX_ATTEMPT_RECORDS-1 条）。 */
+  function rememberAttempt(entry: Entry, record: BackgroundAttemptRecord): void {
+    const index = entry.attempts.findIndex((item) => item.attempt === record.attempt);
+    if (index >= 0) {
+      entry.attempts[index] = record;
+      return;
+    }
+    entry.attempts.push(record);
+    if (entry.attempts.length > MAX_ATTEMPT_RECORDS) {
+      // 首条（首 attempt 的 dispatchId）永不丢；裁掉中间的旧记录。
+      entry.attempts.splice(1, entry.attempts.length - MAX_ATTEMPT_RECORDS);
+    }
   }
 
   /** 终态结算（调用方已持有 entry 锁）：只写一次终态并尽力发布事件。 */
@@ -807,6 +911,10 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   // ── 绑定 API ────────────────────────────────────────────────────────────────
 
   function prepareTask(input: BackgroundTaskPrepareInput): BackgroundTaskDraft {
+    if (disposed) {
+      // N8：dispose 后拒绝新任务，避免登记出永远无法结算 / 绑定的孤儿 entry。
+      throw new Error("[cohub background-tasks] 控制表已 dispose，不再接受新任务");
+    }
     const createdAt = now();
     const taskId = nextId("bgt", createdAt);
     const ownerSessionId = typeof input.ownerSessionId === "string" ? input.ownerSessionId : "";
@@ -822,6 +930,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       ...(nonEmpty(input.batchId) ? { batchId: input.batchId } : {}),
       createdAt,
       attempt: 1,
+      attempts: [],
       state: "queued",
       directionVersion: 1,
       updatedAt: createdAt,
@@ -866,6 +975,13 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       if (nonEmpty(binding.dispatchId)) entry.dispatchId = binding.dispatchId;
       if (nonEmpty(binding.childSessionId)) entry.childSessionId = binding.childSessionId;
       if (nonEmpty(binding.runId)) entry.runId = binding.runId;
+      // S3：历次 attempt 记录进有界 attempts[]（单值字段始终 = 当前/最新 attempt）。
+      rememberAttempt(entry, {
+        attempt,
+        ...(nonEmpty(entry.dispatchId) ? { dispatchId: entry.dispatchId } : {}),
+        ...(nonEmpty(entry.childSessionId) ? { childSessionId: entry.childSessionId } : {}),
+        ...(nonEmpty(entry.runId) ? { runId: entry.runId } : {}),
+      });
       entry.started = true;
       entry.updatedAt = now();
       if (entry.terminal === undefined) {
@@ -891,11 +1007,18 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       if (nonEmpty(settlement.dispatchId)) entry.dispatchId = settlement.dispatchId;
       if (nonEmpty(settlement.childSessionId)) entry.childSessionId = settlement.childSessionId;
       if (nonEmpty(settlement.runId)) entry.runId = settlement.runId;
-      if (!nonEmpty(entry.dispatchId)) {
-        // 从未派发绑定（提交后立刻失败）：给一个任务级 dispatchId，保证事件仍符合冻结契约。
-        entry.dispatchId = "bg-" + entry.taskId + "-1";
-      }
       if (!Number.isInteger(entry.attempt) || entry.attempt < 1) entry.attempt = 1;
+      if (nonEmpty(entry.dispatchId)) {
+        rememberAttempt(entry, {
+          attempt: entry.attempt,
+          dispatchId: entry.dispatchId,
+          ...(nonEmpty(entry.childSessionId) ? { childSessionId: entry.childSessionId } : {}),
+          ...(nonEmpty(entry.runId) ? { runId: entry.runId } : {}),
+        });
+      }
+      // B2：绝不伪造 dispatchId（原 "bg-<taskId>-1" 已移除）。没有真实 dispatchId 的终态只保留
+      // 终态查询记录；仅「已绑定 jobId 且未派发即被取消」由 emitTerminalEvents 发 cancelled 终态事件
+      // （省略 dispatchId，以 taskId 关联 —— S7）。
       finalizeTerminal(entry, {
         state: settlement.state,
         ...(settlement.stopReason === undefined ? {} : { stopReason: settlement.stopReason }),
@@ -946,7 +1069,30 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
 
   // ── 控制 API ────────────────────────────────────────────────────────────────
 
+  /**
+   * S2：同一 task 的 steer 串行化 —— 等前一次 send 完成并结算后，下一次才进入受理阶段，
+   * 因此总是基于最新 directionVersion 受理（并发 steer 不再产生 STALE_DIRECTION 丢失已送达消息）。
+   */
+  async function runSteerExclusive<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const tail = steerTails.get(taskId) ?? Promise.resolve();
+    const run = tail.then(fn, fn);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    steerTails.set(taskId, settled);
+    void settled.then(() => {
+      if (steerTails.get(taskId) === settled) steerTails.delete(taskId);
+    });
+    return await run;
+  }
+
   async function steer(input: BackgroundSteerInput): Promise<BackgroundControlResult> {
+    const taskIdKey = typeof input?.taskId === "string" ? input.taskId : "";
+    return await runSteerExclusive(taskIdKey, () => steerInner(input));
+  }
+
+  async function steerInner(input: BackgroundSteerInput): Promise<BackgroundControlResult> {
     const controlId = nextId("bgc", now());
     const action: BackgroundControlAction = "steer";
     const taskId = typeof input?.taskId === "string" ? input.taskId : "";
@@ -1023,10 +1169,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         };
       };
       if (entry.terminal !== undefined) {
-        return reject("TERMINAL", "steer 结果返回前任务已终态（" + entry.terminal + "），指令未生效");
+        // S2：消息已交给原生 sendMessage，无法撤回 —— 拒因必须写明「可能已送达，仅结果作废」。
+        return reject("TERMINAL", "steer 结果返回前任务已终态（" + entry.terminal + "）；消息可能已送达子代理 inbox，仅结果作废（不回滚已结算终态）");
       }
       if (entry.directionVersion !== phase.directionVersion) {
-        return reject("STALE_DIRECTION", "已有更新的 steer 方向受理（当前 directionVersion=" + entry.directionVersion + "），旧方向结果作废");
+        return reject("STALE_DIRECTION", "已有更新的 steer 方向受理（当前 directionVersion=" + entry.directionVersion + "）；消息可能已送达子代理 inbox，仅结果作废");
       }
       if (!sent) {
         const reason = "原生 subagents.sendMessage 调用失败：" + describeError(sendError);
@@ -1046,6 +1193,82 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     });
   }
 
+  interface CancelDispatchOutcome {
+    readonly kind: "requested" | "already-finished" | "failed";
+    readonly message?: string;
+    readonly jobStatus?: string;
+  }
+
+  /** S1：解释提交方 requestCancel / 原生 jobs.kill 的返回值（宽松兼容旧契约的 void）。 */
+  function interpretCancelOutcome(returned: unknown): CancelDispatchOutcome {
+    if (returned === null || returned === undefined) return { kind: "requested" };
+    if (typeof returned === "string") {
+      return returned === "already-finished" ? { kind: "already-finished" } : { kind: "requested" };
+    }
+    if (typeof returned === "object") {
+      const record = returned as Record<string, unknown>;
+      const status = typeof record.status === "string" ? record.status : undefined;
+      const jobStatus = nonEmpty(record.jobStatus)
+        ? record.jobStatus
+        : nonEmpty(record.jobState)
+          ? record.jobState
+          : undefined;
+      if (status === "already-finished" || record.alreadyFinished === true) {
+        return { kind: "already-finished", ...(jobStatus === undefined ? {} : { jobStatus }) };
+      }
+      if (record.ok === false || status === "failed" || status === "error") {
+        const message = nonEmpty(record.message)
+          ? record.message
+          : nonEmpty(record.detail)
+            ? record.detail
+            : nonEmpty(record.error)
+              ? record.error
+              : "取消执行器返回失败";
+        return { kind: "failed", message: clipText(message, 300) };
+      }
+      // 宽松：旧契约的 { ok: true } / { status: "killed" } / { jobId, status: "requested" } 等均视为已请求取消。
+      return { kind: "requested" };
+    }
+    // number / boolean 等（例如 handler 内 Array.push 的返回值）→ 视为已请求取消。
+    return { kind: "requested" };
+  }
+
+  function mapJobStatusToTerminal(status: unknown): BackgroundTerminalState | undefined {
+    if (typeof status !== "string") return undefined;
+    const key = status.trim().toLowerCase();
+    if (key === "completed" || key === "succeeded" || key === "success") return "completed";
+    if (key === "failed" || key === "error") return "failed";
+    if (key === "killed" || key === "cancelled" || key === "canceled") return "cancelled";
+    if (key === "timeout" || key === "timedout" || key === "timed-out" || key === "timed_out") return "timeout";
+    if (key === "aborted") return "aborted";
+    return undefined;
+  }
+
+  /** S1：already-finished 时按实际终态结算（结果里的 jobStatus 优先，其次宿主 jobs.get；未知时按 failed）。 */
+  function resolveAlreadyFinishedTerminal(jobId: string, hinted?: string): BackgroundTerminalState {
+    const fromHint = mapJobStatusToTerminal(hinted);
+    if (fromHint !== undefined) return fromHint;
+    let actual: unknown;
+    try {
+      const jobsService: any = resolveService("jobs");
+      if (typeof jobsService?.get === "function") {
+        const view = jobsService.get(jobId);
+        if (typeof view === "string") {
+          actual = view;
+        } else if (view !== null && view !== undefined && typeof view === "object") {
+          const record = view as Record<string, unknown>;
+          actual = record.status ?? record.state;
+          if (actual === undefined && record.outcome !== null && typeof record.outcome === "object") {
+            actual = (record.outcome as Record<string, unknown>).status;
+          }
+        }
+      }
+    } catch {
+      actual = undefined;
+    }
+    return mapJobStatusToTerminal(actual) ?? "failed";
+  }
+
   async function cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult> {
     const controlId = nextId("bgc", now());
     const action: BackgroundControlAction = "cancel";
@@ -1056,27 +1279,30 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     if (entry === undefined) {
       return { ok: false, action, taskId, controlId, code: "NOT_FOUND", reason: "未找到后台任务：" + taskId };
     }
-    interface CancelOutcome {
-      readonly result: BackgroundControlResult;
-      readonly handler?: BackgroundTaskCancelHandler;
-      readonly handlerJobId?: string;
-      readonly handlerReason?: string;
-    }
-    const outcome = await entry.lock((): CancelOutcome => {
+    type Phase =
+      | { readonly kind: "done"; readonly result: BackgroundControlResult }
+      | {
+          readonly kind: "proceed";
+          readonly jobId: string;
+          readonly handler?: BackgroundTaskCancelHandler;
+          readonly directionVersion: number;
+        };
+    const phase = await entry.lock((): Phase => {
       if (entry.jobId === undefined) {
-        return { result: { ok: false, action, taskId, controlId, code: "INVALID_STATE", reason: "任务尚未提交（无 jobId），无法取消", state: entry.state } };
+        return { kind: "done", result: { ok: false, action, taskId, controlId, code: "INVALID_STATE", reason: "任务尚未提交（无 jobId），无法取消", state: entry.state } };
       }
       if (actor.length === 0) {
-        return { result: { ok: false, action, taskId, controlId, code: "UNAUTHORIZED", reason: "缺少 actorSessionId", state: entry.state } };
+        return { kind: "done", result: { ok: false, action, taskId, controlId, code: "UNAUTHORIZED", reason: "缺少 actorSessionId", state: entry.state } };
       }
       const deny = (
         code: BackgroundControlRejectCode,
         message: string,
         extra: { capability?: NativeCapabilityId; fallback?: string } = {},
-      ): CancelOutcome => {
+      ): Phase => {
         emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
         emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message, directionVersion: entry.directionVersion });
         return {
+          kind: "done",
           result: {
             ok: false, action, taskId, controlId, code, reason: message, state: entry.state, directionVersion: entry.directionVersion,
             ...(extra.capability === undefined ? {} : { capability: extra.capability }),
@@ -1096,48 +1322,84 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
           ...(denial?.fallback === undefined ? {} : { fallback: denial.fallback }),
         });
       }
-      // accepted → 状态 interrupting（仅 running/queued 需要）→ 终态 cancelled → applied，全在同一把锁内完成：
-      // 结算先于外部副作用，任何随后到达的自然完成结算都会被 first-wins 挡掉。
+      // S1：先在锁内进入 interrupting（仅 queued/running；paused / 已 interrupting 保持），
+      // 外部取消（requestCancel / jobs.kill）在锁外执行，返回值被检查后才结算终态。
       emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
-      if (entry.state === "queued" || entry.state === "running") {
+      // S7：无真实 dispatchId（bindAttempt 之前）时不得发 interrupting 状态事件（会被校验器丢弃）；
+      // 直接走终态结算，由 emitTerminalEvents 发无 dispatchId 的 cancelled 终态事件（以 taskId/jobId 关联）。
+      if ((entry.state === "queued" || entry.state === "running") && nonEmpty(entry.dispatchId)) {
         emitState(entry, { state: "interrupting", previous: entry.state, reason: "cancel-requested" });
         entry.state = "interrupting";
+        entry.updatedAt = now();
       }
-      finalizeTerminal(entry, { state: "cancelled", reason, stopReason: "control-cancel" });
-      emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
       return {
-        result: { ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion },
-        ...(typeof handler === "function" ? { handler, handlerJobId: entry.jobId, handlerReason: reason } : {}),
+        kind: "proceed",
+        jobId: entry.jobId,
+        ...(typeof handler === "function" ? { handler } : {}),
+        directionVersion: entry.directionVersion,
       };
     });
-    if (outcome.handler !== undefined && outcome.handlerJobId !== undefined) {
-      const handler = outcome.handler;
-      const jobId = outcome.handlerJobId;
-      try {
-        const maybe = handler({ taskId, jobId, reason: outcome.handlerReason ?? reason, actorSessionId: actor });
-        if (maybe !== null && maybe !== undefined && typeof (maybe as any).then === "function") {
-          void Promise.resolve(maybe).catch((error: unknown) => {
-            warn("[cohub background-tasks] requestCancel 异步失败（任务已按取消结算）：" + describeError(error));
-          });
-        }
-      } catch (error) {
-        warn("[cohub background-tasks] requestCancel 抛错（任务已按取消结算）：" + describeError(error));
+    if (phase.kind === "done") return phase.result;
+
+    // 外部取消：锁外执行（不阻塞自然终态结算，也允许再次 cancel 或其它控制指令）。
+    let dispatch: CancelDispatchOutcome;
+    try {
+      let returned: unknown;
+      if (phase.handler !== undefined) {
+        returned = phase.handler({ taskId, jobId: phase.jobId, reason, actorSessionId: actor });
+      } else {
+        const jobsService: any = resolveService("jobs");
+        returned = jobsService.kill(phase.jobId);
       }
-    } else if (outcome.result.ok) {
-      // 未注入提交方执行器时的兜底：直接调用原生 jobs.kill(jobId)。
-      const jobsService: any = resolveService("jobs");
-      try {
-        const maybe = jobsService.kill(outcome.handlerJobId ?? entry.jobId);
-        if (maybe !== null && maybe !== undefined && typeof maybe.then === "function") {
-          void Promise.resolve(maybe).catch((error: unknown) => {
-            warn("[cohub background-tasks] jobs.kill 异步失败（任务已按取消结算）：" + describeError(error));
-          });
-        }
-      } catch (error) {
-        warn("[cohub background-tasks] jobs.kill 抛错（任务已按取消结算）：" + describeError(error));
+      if (returned !== null && returned !== undefined && typeof (returned as any).then === "function") {
+        returned = await returned;
       }
+      dispatch = interpretCancelOutcome(returned);
+    } catch (error) {
+      dispatch = { kind: "failed", message: describeError(error) };
     }
-    return outcome.result;
+
+    return await entry.lock((): BackgroundControlResult => {
+      const reject = (
+        code: BackgroundControlRejectCode,
+        message: string,
+        extra: { stillActive?: boolean } = {},
+      ): BackgroundControlResult => {
+        emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message, directionVersion: entry.directionVersion });
+        return {
+          ok: false, action, taskId, controlId, code, reason: message, state: entry.state, directionVersion: entry.directionVersion,
+          ...extra,
+        };
+      };
+      if (entry.terminal !== undefined) {
+        // 外部取消期间任务已自然终态结算（first-wins）：不改写已结算终态。
+        return reject("TERMINAL", "cancel 结果返回前任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      }
+      if (dispatch.kind === "failed") {
+        // S1：取消失败 → 不结算终态，保留 interrupting，记录 cancelFailed，允许再次 cancel。
+        const at = now();
+        const detail = clipText(dispatch.message ?? "取消执行器失败", 300);
+        entry.cancelFailed = { controlId, message: detail, at };
+        entry.updatedAt = at;
+        return reject(
+          "CONFLICT",
+          "取消失败：" + detail + "；任务可能仍在运行（当前状态 " + entry.state + "），可再次 cancel",
+          { stillActive: true },
+        );
+      }
+      if (dispatch.kind === "already-finished") {
+        // S1：job 已自然结束 → 按实际终态结算（绝不谎称 cancelled）。
+        const actual = resolveAlreadyFinishedTerminal(phase.jobId, dispatch.jobStatus);
+        entry.cancelFailed = undefined;
+        finalizeTerminal(entry, { state: actual, reason: "cancel: job already finished（" + actual + "）" });
+        return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + actual + " 结算，未取消");
+      }
+      // 取消请求已发出：结算 cancelled（first-wins）。
+      entry.cancelFailed = undefined;
+      finalizeTerminal(entry, { state: "cancelled", reason, stopReason: "control-cancel" });
+      emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
+      return { ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion };
+    });
   }
 
   async function runPauseResume(action: "pause" | "resume", input: BackgroundPauseResumeInput): Promise<BackgroundControlResult> {
@@ -1275,13 +1537,29 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   async function cancelBatch(input: BackgroundCancelBatchInput): Promise<BackgroundControlResult[]> {
     const batchId = typeof input?.batchId === "string" ? input.batchId : "";
     if (batchId.length === 0) return [];
+    const actor = typeof input?.actorSessionId === "string" ? input.actorSessionId : "";
     return await runBatchExclusive(batchId, async () => {
-      const targets = [...entries.values()].filter(
+      const inBatch = [...entries.values()].filter(
         entry =>
           entry.batchId === batchId &&
           entry.terminal === undefined &&
           (input.itemId === undefined || entry.itemId === input.itemId),
       );
+      // S5：owner 预检 —— 非 owner（或空 actor）不得触发逐项取消：返回单条 UNAUTHORIZED，
+      // 不发布任何 accepted/state/rejected 事件，也不调用任何 requestCancel。
+      if (inBatch.length > 0 && (actor.length === 0 || inBatch.some((entry) => entry.ownerSessionId !== actor))) {
+        return [
+          {
+            ok: false,
+            action: "cancel",
+            taskId: "",
+            controlId: nextId("bgc", now()),
+            code: "UNAUTHORIZED",
+            reason: "控制指令只能由任务 owner 会话发出：非 owner 不得取消该批次",
+          },
+        ];
+      }
+      const targets = inBatch;
       const results: BackgroundControlResult[] = [];
       for (const target of targets) {
         results.push(
@@ -1296,6 +1574,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     });
   }
 
+  /**
+   * S5：仅供宿主在会话关闭 / owner 释放时调用，**不暴露给模型工具面**（delegate_control 不得调用）。
+   * 取消该 owner 的全部在途任务并丢弃未提交草稿；`purgeTerminal:true` 时同时清除其终态查询记录
+   * （并同步清掉全表终态序中的对应 id，N1）。
+   */
   async function releaseSession(ownerSessionId: string, releaseOptions: BackgroundReleaseSessionOptions = {}): Promise<BackgroundControlResult[]> {
     const owner = typeof ownerSessionId === "string" ? ownerSessionId : "";
     if (owner.length === 0) return [];
@@ -1312,7 +1595,10 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     }
     if (releaseOptions.purgeTerminal === true) {
       for (const entry of [...entries.values()]) {
-        if (entry.ownerSessionId === owner && entry.terminal !== undefined) entries.delete(entry.taskId);
+        if (entry.ownerSessionId === owner && entry.terminal !== undefined) {
+          entries.delete(entry.taskId);
+          terminalOrder.delete(entry.taskId);
+        }
       }
       ownerTerminal.delete(owner);
     }
@@ -1361,8 +1647,9 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     entries.clear();
     listeners.clear();
     ownerTerminal.clear();
-    terminalOrder.length = 0;
+    terminalOrder.clear();
     batchTails.clear();
+    steerTails.clear();
   }
 
   return Object.freeze({

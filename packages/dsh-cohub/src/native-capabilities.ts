@@ -171,13 +171,14 @@ const SPECS: readonly NativeCapabilitySpec[] = [
     id: "subagents.pauseResume",
     group: "subagents",
     kind: "semantic",
-    probe: "ctx.subagents.parkActivation + ctx.subagents.resumeActivation（前向探测名，rc.4 不存在）",
+    probe: "ctx.subagents.parkActivation + ctx.subagents.resumeActivation（前向预留/推测名：宿主未发布，rc.4 两者皆无）",
     evidence: "dsh-subagent/src/index.ts:213-578 公开方法全表无 park/resume；control.ts:15-29 仅 subagent.prompt/interrupt/selectModel；control-types.ts:128-146 无对应错误码",
     detail: "原子 park/resume：先关闭执行准入再 interrupt，观察到 idle 才报告 paused；暂停期间不自动释放 Activation，恢复复用同一 Activation / childId / 权限快照 / 结果通道。",
     limits: [
       "rc.4 不支持：interrupt 是 fire-and-return，没有执行准入闸门，也没有 park/resume 服务方法",
       "rc.4 远端控制面只有 prompt / interrupt / selectModel 三种",
       "仅跳过 cohub 自身的 dispose() 不能阻止宿主结算 Activation",
+      "探测名是**预留/推测名**（parkActivation + resumeActivation），不是宿主已公开的接口承诺；宿主若以其它名字提供等价语义，探针保守报 missing 而非误报 available",
     ],
     fallback: "delegate_control 的 pause/resume 必须以 CAPABILITY_UNAVAILABLE 明确降级拒绝；批 2 不得默认启用暂停恢复语义。",
   },
@@ -185,10 +186,15 @@ const SPECS: readonly NativeCapabilitySpec[] = [
     id: "subagents.pauseKeepAlive",
     group: "subagents",
     kind: "semantic",
-    probe: "ctx.subagents.parkActivation（前向探测名；需宿主保证暂停期间不自动释放 Activation）",
+    probe: "ctx.subagents.parkActivation + ctx.subagents.retainActivationWhileIdle（前向预留/推测名：宿主未发布；与 park/resume 成对判据解耦）",
     evidence: "dsh-subagent/src/manager.ts:1172-1221（watchLocalSettlement）→ 1229-1238（settlementState：无 pending nextTurn/nextStep 即 'ready'）→ 1198-1201（runMaintenance+close）→ finishDisposal；index.ts:362-363 仅说明 idle parked input 驻留",
     detail: "idle 保活：子代理空闲且没有待处理 inbox 消息时，宿主仍保留 Activation 与结果 Promise，直到显式 resume 或取消。",
-    limits: ["rc.4 的自然结算：空闲且 inbox 无未领取消息 → 立即 close 并释放 Activation", "parked input 保活只对已入队待处理消息成立，不能用作暂停机制"],
+    limits: [
+      "rc.4 的自然结算：空闲且 inbox 无未领取消息 → 立即 close 并释放 Activation",
+      "parked input 保活只对已入队待处理消息成立，不能用作暂停机制",
+      "**独立探测**：本项不复用 park/resume 的成对判据；只有宿主同时提供 parkActivation 与 retainActivationWhileIdle 才报 available，否则一律 missing（宁可少报也不误报 idle 保活）",
+      "探测名是预留/推测名，不代表宿主已承诺任何接口",
+    ],
     fallback: "不能承诺暂停保活；暂停驻留期与驻留期限在 rc.4 上无意义（无暂停态）。",
   },
   {
@@ -434,9 +440,19 @@ function hasTool(tools: unknown, name: string): boolean {
 /**
  * 前向探测宿主尚未发布的 park/resume 扩展面（rc.4 已核实两个方法都不存在）。
  * 命名只用于未来版本自动放行；在宿主正式发布前，它不代表任何接口承诺。
+ * **只判 park/resume 原子对**；idle 保活另有独立判据（hasForwardKeepAlive）。
  */
 function hasForwardParkResume(subagents: unknown): boolean {
   return isMethod(subagents, "parkActivation") && isMethod(subagents, "resumeActivation");
+}
+
+/**
+ * 前向预留/推测名探测：`retainActivationWhileIdle` 表示「idle 期间宿主仍保留 Activation」，
+ * 是 pauseKeepAlive 的**独立**判据——不与 park/resume 成对判据共用，否则未探测的保活语义
+ * 会被 park/resume 的存在连带报成 available。宿主未发布该方法时一律 missing（宁可少报）。
+ */
+function hasForwardKeepAlive(subagents: unknown): boolean {
+  return isMethod(subagents, "parkActivation") && isMethod(subagents, "retainActivationWhileIdle");
 }
 
 function probeEnvironment(ctx: unknown): ProbeEnvironment {
@@ -462,7 +478,7 @@ function detectStatus(id: NativeCapabilityId, env: ProbeEnvironment): NativeCapa
     case "subagents.pauseResume":
       return hasForwardParkResume(env.subagents) ? "available" : "missing";
     case "subagents.pauseKeepAlive":
-      return hasForwardParkResume(env.subagents) ? "available" : "missing";
+      return hasForwardKeepAlive(env.subagents) ? "available" : "missing";
     case "subagents.resumeSameChannel":
       if (hasForwardParkResume(env.subagents)) return "available";
       // rc.4：sendMessage 可按 durable childId 唤醒，但那是新 Activation / 新结果通道（partial）。
@@ -601,9 +617,16 @@ function buildGate(byId: Readonly<Record<NativeCapabilityId, NativeCapabilityEnt
     parts.push("后台提交不可用（缺 " + submitMissing.join(", ") + "）：委派保持前台并说明降级原因");
   }
   if (pauseResumeSupported) {
-    parts.push("原生 park/resume 与 idle 保活可用：后台控制（含暂停/恢复）可按契约启用");
+    parts.push("原生 park/resume（parkActivation+resumeActivation）、idle 保活（retainActivationWhileIdle，独立探测）与同通道恢复均可用：后台控制（含暂停/恢复）可按契约启用");
   } else {
-    parts.push("原生 park/resume 与 idle 保活不可用：pause/resume 必须以 CAPABILITY_UNAVAILABLE 降级拒绝，不得以 interrupt 冒充暂停；批 2 不得默认启用暂停恢复语义");
+    const missingPauseParts: string[] = [];
+    if (!usable("subagents.pauseResume")) missingPauseParts.push("park/resume 原子对");
+    if (!usable("subagents.pauseKeepAlive")) missingPauseParts.push("idle 保活（独立探测）");
+    if (!usable("subagents.resumeSameChannel")) missingPauseParts.push("同通道恢复");
+    const detail = missingPauseParts.length > 0
+      ? "缺 " + missingPauseParts.join("、")
+      : "pause/resume 所需基础能力（interrupt / sendMessage / subagents.service）未满足";
+    parts.push("原生 " + detail + "：pause/resume 必须以 CAPABILITY_UNAVAILABLE 降级拒绝，不得以 interrupt 冒充暂停；批 2 不得默认启用暂停恢复语义");
   }
   if (!canSteer) parts.push("steer 不可用：补充信息需排队等待或取消后重派");
   if (!canCancel) parts.push("cancel 不可用：只能等待任务自然结束");
@@ -684,9 +707,68 @@ function buildReport(env: ProbeEnvironment): NativeCapabilityReport {
   });
 }
 
+/** 兜底门控：全缺失（字面量构造，不依赖 buildGate，任何情况下都不抛异常）。 */
+function missingGate(): BackgroundControlGate {
+  const gateFor = (action: BackgroundControlAction): BackgroundControlActionGate =>
+    Object.freeze({ action, available: false, missing: Object.freeze([...NATIVE_CAPABILITY_IDS]) });
+  const actions = Object.freeze({
+    steer: gateFor("steer"),
+    pause: gateFor("pause"),
+    resume: gateFor("resume"),
+    cancel: gateFor("cancel"),
+  });
+  return Object.freeze({
+    version: COHUB_BACKGROUND_CONTRACT_VERSION,
+    canSubmitBackground: false,
+    submitMissing: Object.freeze([...NATIVE_CAPABILITY_IDS]),
+    canSteer: false,
+    canPause: false,
+    canResume: false,
+    canCancel: false,
+    pauseResumeSupported: false,
+    actions,
+    note: "原生能力探测失败：全部能力按缺失处理，后台提交与控制一律降级拒绝。",
+  });
+}
+
+/** 最后兜底：不依赖任何探测的全缺失报告（纯字面量构造，见 N4）。 */
+function minimalReport(): NativeCapabilityReport {
+  const entries: NativeCapabilityEntry[] = [];
+  const byId = {} as Record<NativeCapabilityId, NativeCapabilityEntry>;
+  for (const id of NATIVE_CAPABILITY_IDS) {
+    const entry: NativeCapabilityEntry = Object.freeze({
+      id,
+      group: "registry" as const,
+      kind: "semantic" as const,
+      status: "missing" as const,
+      usable: false,
+      probe: "（探测失败）",
+      evidence: "detectNativeCapabilities 兜底：探测/报告构建抛错，按全缺失降级",
+      detail: "原生能力探测失败，按缺失处理。",
+      limits: Object.freeze([] as string[]),
+      fallback: "按缺失能力降级：后台提交与控制一律返回明确不可用，不抛异常。",
+    });
+    entries.push(entry);
+    byId[id] = entry;
+  }
+  Object.freeze(entries);
+  Object.freeze(byId);
+  return Object.freeze({
+    version: COHUB_NATIVE_CAPABILITIES_VERSION,
+    protocol: COHUB_NATIVE_CAPABILITIES_PROTOCOL,
+    entries: Object.freeze(entries),
+    byId: Object.freeze(byId),
+    missing: Object.freeze([...NATIVE_CAPABILITY_IDS]),
+    partial: Object.freeze([] as NativeCapabilityId[]),
+    complete: false,
+    degraded: true,
+    background: missingGate(),
+  });
+}
+
 /**
  * 运行时检测全部原生能力。任何 `ctx` 形态（null / undefined / 旧宿主 / get 抛错 / 代理陷阱）
- * 都返回一份完整报告；缺失的能力状态为 `missing`，绝不抛异常。
+ * 都返回一份完整报告；缺失的能力状态为 `missing`，绝不抛异常（N4：最外层兜底返回全缺失报告）。
  */
 export function detectNativeCapabilities(ctx: unknown): NativeCapabilityReport {
   let env: ProbeEnvironment;
@@ -698,11 +780,11 @@ export function detectNativeCapabilities(ctx: unknown): NativeCapabilityReport {
   try {
     return buildReport(env);
   } catch {
-    // 理论上不可达：buildReport 内部全部 try/catch。仍兜底返回全缺失报告。
+    // 兜底不抛异常：先退回无 ctx 的最小环境重建一次，仍失败则返回纯字面量全缺失报告。
     try {
       return buildReport(probeEnvironment(undefined));
     } catch {
-      throw new Error("cohub native-capabilities: 无法构建能力报告");
+      return minimalReport();
     }
   }
 }
@@ -839,7 +921,9 @@ export function backgroundControlDenial(
 // 状态机（冻结）：
 //   queued → running | cancelled
 //   running → interrupting | completed | failed | timeout | aborted | cancelled
-//   interrupting → paused | completed | failed | timeout | aborted | cancelled
+//   interrupting → running | paused | completed | failed | timeout | aborted | cancelled
+//     interrupting → running：pause 执行器失败时的**回滚**（任务回退到 running 且必须发事件，
+//     否则 entry.state 与事件流分叉 —— B1）。
 //   paused → running | cancelled
 //   completed / failed / cancelled / timeout / aborted → （终态，无出边）
 //   暂停成功 = interrupting → paused（已关闭执行准入且观察到 idle）；恢复 = paused → running
@@ -962,7 +1046,8 @@ export const BACKGROUND_STATE_TRANSITIONS: Readonly<Record<BackgroundTaskState, 
   Object.freeze({
     queued: Object.freeze(["running", "cancelled"] as const),
     running: Object.freeze(["interrupting", "completed", "failed", "timeout", "aborted", "cancelled"] as const),
-    interrupting: Object.freeze(["paused", "completed", "failed", "timeout", "aborted", "cancelled"] as const),
+    // interrupting → running：pause 执行器失败回滚（B1）。
+    interrupting: Object.freeze(["running", "paused", "completed", "failed", "timeout", "aborted", "cancelled"] as const),
     paused: Object.freeze(["running", "cancelled"] as const),
     completed: Object.freeze([] as const),
     failed: Object.freeze([] as const),
@@ -978,8 +1063,12 @@ export interface BackgroundStateEvent extends BackgroundEventBase {
   readonly previous?: BackgroundTaskState;
   /** 1-based 当前尝试；暂停/恢复不递增。 */
   readonly attempt: number;
-  /** 当前尝试的 dispatchId；恢复保留原值。 */
-  readonly dispatchId: string;
+  /**
+   * 当前尝试的 dispatchId；恢复保留原值。
+   * 可省略（S7）：任务在派发绑定之前就被取消（bindJob 后、bindAttempt 前）时没有真实 dispatchId，
+   * 此时终态事件以 `taskId`（+ jobId）关联，**绝不伪造** dispatchId。
+   */
+  readonly dispatchId?: string;
   readonly directionVersion: number;
   readonly itemId?: string;
   readonly childSessionId?: string;
@@ -1044,7 +1133,6 @@ export const BACKGROUND_EVENT_REQUIRED_FIELDS: Readonly<Record<BackgroundEventTy
     "jobId",
     "state",
     "attempt",
-    "dispatchId",
     "directionVersion",
   ] as const),
 });
@@ -1171,7 +1259,16 @@ function validateState(record: Record<string, unknown>, errors: string[]): void 
     }
   }
   if (!isPositiveInteger(readField(record, "attempt"))) errors.push("attempt 必须是 >= 1 的整数");
-  if (!isNonEmptyString(readField(record, "dispatchId"))) errors.push("dispatchId 必须是非空字符串");
+  // S7：dispatchId 可省略，但只允许「未派发即取消的 cancelled 终态」（以 taskId 关联）；
+  // 出现时必须是 非空字符串。
+  const dispatchId = readField(record, "dispatchId");
+  if (dispatchId === undefined) {
+    if (state !== "cancelled") {
+      errors.push("dispatchId 缺失：只有 cancelled 终态事件允许省略 dispatchId（未派发即取消，以 taskId 关联）");
+    }
+  } else if (!isNonEmptyString(dispatchId)) {
+    errors.push("dispatchId 必须是非空字符串");
+  }
   if (!isPositiveInteger(readField(record, "directionVersion"))) errors.push("directionVersion 必须是 >= 1 的整数");
   checkOptionalString(record, "itemId", errors);
   checkOptionalString(record, "childSessionId", errors);

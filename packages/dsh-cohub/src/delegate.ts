@@ -3566,19 +3566,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             skill: skill.name,
             title: "delegate:" + skill.name,
             requestCancel: (info) => {
+              // S1：把 jobs.kill 的返回值/异常原样交给控制表（BackgroundTasksService.cancel）解释：
+              // void/"killed" → 已发取消请求；"already-finished"/{status:"already-finished"} → 按实际终态结算；
+              // 抛错/{ok:false}/异步 reject → 控制表记录 cancelFailed 并保留 interrupting（任务可能仍在运行）。
+              // 本地运行体无论如何都 abort（不让后台运行体继续占用资源）。
+              let killed: unknown;
               try {
-                if (typeof jobs.kill === "function") {
-                  const killed = jobs.kill(info.jobId);
-                  if (killed !== null && killed !== undefined && typeof (killed as any).then === "function") {
-                    void Promise.resolve(killed).catch((error: unknown) => {
-                      ctx.logger?.warn?.("[cohub background] jobs.kill 异步失败：" + describeBgFallback(error));
-                    });
-                  }
-                }
+                killed = typeof jobs.kill === "function" ? jobs.kill(info.jobId) : undefined;
               } catch (error) {
                 ctx.logger?.warn?.("[cohub background] jobs.kill 失败（已改为 abort 本地运行体）：" + describeBgFallback(error));
+                try { cancelAc.abort(); } catch { /* 已中止 */ }
+                return { ok: false, message: describeBgFallback(error) };
               }
               try { cancelAc.abort(); } catch { /* 已中止 */ }
+              return killed;
             },
           });
           bgTaskRef = bgTask;

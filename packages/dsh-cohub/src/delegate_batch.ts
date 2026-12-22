@@ -1229,20 +1229,19 @@ export function createDelegateBatchTool(
         batchId: bgBatchId,
         ...(typeof officeRootSessionId === "string" && officeRootSessionId.length > 0 ? { rootSessionId: officeRootSessionId } : {}),
         requestCancel: (info) => {
+          // S1：把 jobs.kill 的返回值/异常原样交给控制表解释（见 delegate.ts 同款注释）；
+          // 本地运行体无论如何都 abort。
+          let killed: unknown;
           try {
             const killFn = (jobs as any)?.kill;
-            if (typeof killFn === "function") {
-              const killed = killFn.call(jobs, info.jobId);
-              if (killed !== null && killed !== undefined && typeof (killed as any).then === "function") {
-                void Promise.resolve(killed).catch((error: unknown) => {
-                  ctx.logger?.warn?.("[cohub background-batch] jobs.kill 异步失败：" + describeJobStartError(error));
-                });
-              }
-            }
+            killed = typeof killFn === "function" ? killFn.call(jobs, info.jobId) : undefined;
           } catch (error) {
             ctx.logger?.warn?.("[cohub background-batch] jobs.kill 失败（已改为 abort 本地运行体）：" + describeJobStartError(error));
+            try { cancelAc.abort(); } catch { /* 已中止 */ }
+            return { ok: false, message: describeJobStartError(error) };
           }
           try { cancelAc.abort(); } catch { /* 已中止 */ }
+          return killed;
         },
       });
 
