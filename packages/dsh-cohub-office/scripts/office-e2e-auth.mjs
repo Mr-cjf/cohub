@@ -16,11 +16,11 @@
 //   桥本身走的是同一份 `connection.fetch.register` 契约形状，未经任何 test-only bypass。
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { applyOfficeRemote, createSessionRootAuthorizer, OFFICE_ROOTS_PATH, OFFICE_SNAPSHOT_PATH } from "../src/office-remote.ts";
-import { applyOfficeAssets, officeAssetsDirectory, OFFICE_ASSET_PATHS } from "../src/office-assets.ts";
+import { applyOfficeAssets, OFFICE_ASSET_PATHS } from "../src/office-assets.ts";
 import { OfficeStore } from "../src/office-store.ts";
+import { createOfficeAssetFixture } from "../test/helpers/office-asset-fixtures.ts";
 
 const WORKSPACE = process.cwd();
 /** 部署级 fallback：故意与真实工作区不同（真实宿主 `workingDirectory.defaultDirectory` 语义）。 */
@@ -181,8 +181,13 @@ check("roots 不泄漏工作区路径", JSON.stringify(rootsBody).includes(WORKS
 
 // ── 立绘素材（/api/cohub/office/assets/*.png）：真实 HTTP + 真实字节 ────────
 // 与办公室桥同一份 connection（同一 /api admission），因此匿名/非 owner 的 401/403 也被真实 socket 验证。
+// 素材用专用临时目录现场生成的公开 fixture（不读包内私有素材，也不读宿主机 DSH_HOME）；
+// 显式 localFallback:false：只验证注入目录与缺图 404 契约，不走本地外置素材兜底。
+const FX = createOfficeAssetFixture({ home: false });
+process.once("exit", () => FX.cleanup());
+const assetOptions = { directory: FX.community, localFallback: false };
 const stubCtx = { reflect: { get: (name) => (name === "connection" ? connection : undefined) }, effect: (fn) => () => fn()() };
-const assets = applyOfficeAssets(stubCtx, {});
+const assets = applyOfficeAssets(stubCtx, assetOptions);
 check("素材三条路由已注册", assets.registered === true, assets.unavailableReason);
 
 const assetAnon = await call(OFFICE_ASSET_PATHS.deepseek);
@@ -190,7 +195,7 @@ check("真实 HTTP 匿名读素材 → 401", assetAnon.status === 401, "status="
 
 const assetOwner = await call(OFFICE_ASSET_PATHS.deepseek, { cookie: OWNER_COOKIE });
 const assetBytes = Buffer.from(await assetOwner.arrayBuffer());
-const assetDisk = await readFile(join(officeAssetsDirectory(), "deepseek.png"));
+const assetDisk = FX.deepseekPng;
 check("真实 HTTP owner 读素材 → 200 image/png",
   assetOwner.status === 200 && assetOwner.headers.get("content-type") === "image/png",
   "status=" + assetOwner.status);
@@ -218,7 +223,7 @@ const assetAfterDispose = await call(OFFICE_ASSET_PATHS.deepseek, { cookie: OWNE
 check("素材路由 dispose → 404", assetAfterDispose.status === 404, "status=" + assetAfterDispose.status);
 
 // 缺图：目录不存在 → 404「暂无资源」，不 500
-const missingAssets = applyOfficeAssets(stubCtx, { directory: join(WORKSPACE, "no-such-assets-dir") });
+const missingAssets = applyOfficeAssets(stubCtx, { directory: join(WORKSPACE, "no-such-assets-dir"), localFallback: false });
 const missingAsset = await call(OFFICE_ASSET_PATHS.gemini, { cookie: OWNER_COOKIE });
 const missingBody = await missingAsset.json();
 check("缺图 → 404 office/asset-unavailable「暂无资源」",
@@ -228,7 +233,7 @@ check("缺图 → 404 office/asset-unavailable「暂无资源」",
 missingAssets.dispose();
 
 // 卸载重挂：素材路由真的恢复
-const remountedAssets = applyOfficeAssets(stubCtx, {});
+const remountedAssets = applyOfficeAssets(stubCtx, assetOptions);
 const assetAfterRemount = await call(OFFICE_ASSET_PATHS.gemini, { cookie: OWNER_COOKIE });
 check("素材重挂后同一 URL → 200", remountedAssets.registered === true && assetAfterRemount.status === 200);
 remountedAssets.dispose();
@@ -246,5 +251,6 @@ check("重挂后同一 URL → 200", afterRemount.status === 200, "status=" + af
 remounted.dispose();
 
 server.close();
+FX.cleanup();
 console.log("\noffice-e2e-auth: " + pass + " passed, " + fail + " failed");
 process.exit(fail > 0 ? 1 : 0);
