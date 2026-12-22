@@ -2,6 +2,28 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.14.0] - 2026-12-22
+
+### 新增
+
+- **新增 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）**：向其他插件公开委派生命周期与只读配置，订阅方可以拿到 `delegate/start` / `delegate/bind` / `delegate/end` 三类事件，把 CoHub 的委派状态投影成自己的视图，无需 import 内核内部模块。服务缺失或协议版本不兼容时，订阅方应安静降级（不注册视图、不报错），内核自身行为不变。
+- 办公室视图拆分为独立插件 `dsh-cohub-office`（首发 0.1.0），改为通过 `cohubLifecycle` 消费委派事件。
+
+### 变更
+
+- 任务面板提示词改用宿主原生 `timeline_*` 工具；老版本宿主只有 `todo_*` 时仍走原路径，两者同时可用时不重复催办。
+- **办公室搬迁对用户的影响（升级须知）**：内核不再内联办公室素材与客户端代码，也不再依赖办公室包。升级到 0.14.0 后，主视图与会话右侧栏的办公室入口会消失，这是预期行为；需另行安装办公室插件才会恢复：
+
+  ```bash
+  dsh plugin --profile web add dsh-cohub-office@0.1.0
+  ```
+
+  未安装办公室插件时其余功能（预设、委派、任务面板、上下文整理等）不受影响。0.13.x 内的办公室偏好不会自动迁移，需在新插件里重新确认。
+
+### 移除
+
+- 内核包移除办公室视图实现及其 vendor 素材（迁至 `packages/dsh-cohub-office`）。
+
 ## [0.13.38] - 2026-12-15
 
 ### 修复
