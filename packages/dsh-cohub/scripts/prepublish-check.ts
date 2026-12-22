@@ -15,8 +15,9 @@
  *   5. CHANGELOG 有对应版本条目
  *
  * 用法:
- *   bun run scripts/prepublish-check.ts                 # 检测当前 package.json 版本
- *   bun run scripts/prepublish-check.ts --version 0.12.0 # 预演某个版本（tag 前演练）
+ *   bun run scripts/prepublish-check.ts                  # 检测内核 dsh-cohub 当前 package.json 版本
+ *   bun run scripts/prepublish-check.ts --version 0.12.0  # 预演某个版本（tag 前演练）
+ *   bun run scripts/prepublish-check.ts --office          # 预检办公室包 dsh-cohub-office（tag 前缀 office-v）
  *
  * 退出码: 全部通过 0；任一 ❌ 1（⚠️ 警告不影响退出码）。
  *
@@ -28,7 +29,13 @@ import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-const PKG_DIR = path.resolve(__dirname, '..');
+// --office 切到办公室插件包（共用同一套预检逻辑）
+const OFFICE = process.argv.slice(2).includes('--office');
+const PKG_DIR = OFFICE
+  ? path.resolve(__dirname, '../../dsh-cohub-office')
+  : path.resolve(__dirname, '..');
+const PKG_NAME = OFFICE ? 'dsh-cohub-office' : 'dsh-cohub';
+const TAG_PREFIX = OFFICE ? 'office-v' : 'dsh-v';
 
 let failCount = 0;
 let warnCount = 0;
@@ -73,9 +80,9 @@ const argv = process.argv.slice(2);
 const vIdx = argv.indexOf('--version');
 const pkg = JSON.parse(readText('package.json')) as { version: string };
 const version = vIdx >= 0 && argv[vIdx + 1] ? argv[vIdx + 1] : pkg.version;
-const tag = `dsh-v${version}`;
+const tag = `${TAG_PREFIX}${version}`;
 
-console.log(`🔍 dsh-cohub 发版预检 — 目标版本 ${version}（tag: ${tag}）`);
+console.log(`🔍 ${PKG_NAME} 发版预检 — 目标版本 ${version}（tag: ${tag}）`);
 
 // ═════════════════════════════ 检查 1：四处版本一致 ═════════════════════════════
 section('检查 1/5 版本一致性（规范 ④）');
