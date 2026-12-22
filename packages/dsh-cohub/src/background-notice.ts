@@ -61,7 +61,11 @@ export interface BackgroundTerminalNotice {
   readonly title?: string;
   readonly itemId?: string;
   readonly attempt: number;
-  readonly dispatchId: string;
+  /**
+   * 与 background/state 同口径（S7）：只在真实派发绑定后出现；任务在 bindJob 之后、
+   * bindAttempt 之前被取消时没有真实 dispatchId，通知也省略它（以 taskId / jobId 关联，绝不伪造）。
+   */
+  readonly dispatchId?: string;
   readonly childSessionId?: string;
   readonly runId?: string;
   readonly state: BackgroundTerminalState;
@@ -215,7 +219,7 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
       ...(meta?.title === undefined ? {} : { title: meta.title }),
       ...(meta?.itemId === undefined ? {} : { itemId: meta.itemId }),
       attempt: state.attempt,
-      dispatchId: state.dispatchId,
+      ...(state.dispatchId === undefined ? {} : { dispatchId: state.dispatchId }),
       ...(state.childSessionId === undefined ? {} : { childSessionId: state.childSessionId }),
       ...(state.runId === undefined ? {} : { runId: state.runId }),
       state: terminalState,
