@@ -67,14 +67,9 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 
 ## 办公室视图（Office）
 
-基于上游 [Claude-Office](https://github.com/W17ant/Claude-Office)（MIT，固定 commit `ff2b52f5`，v1.3.0），以原生闭包内联进客户端，复用宿主那一份 React，不引入第二份 React。
-
-- **入口与缩放**：全局办公室与会话右侧栏两处入口共用同一份控制器状态；支持世界坐标缩放。
-- **按真实状态显示**：角色与动作由 CoHub 的 roles / runs 投影而来，反映真实模型归属与任务状态，不是静态装饰图。
-- **外置本地素材（可选）**：把素材放在 `$DSH_HOME/cohub/office-assets/community/`（社区图集）与 `$DSH_HOME/cohub/office-assets/character-animation/`（角色 idle 片段），两个目录各自带 `manifest.json` 供校验。目录缺失或校验不通过时，对应路由返回受控 404「暂无资源」，办公室其余功能照常运行，也不会发出多余请求。
-- **许可边界**：公开 npm 包里只有 `vendor/claude-office/public` 的 MIT 原生素材；私绘立绘、衍生生成的图片与视频永不随包、**不进 npm 包、不进 git**。社区图集原画许可 unknown，仅作本地试用；衍生视频与社区图不随包发布，你自己已有的私用资源仍可放在上面的外置目录里继续使用。
-- **当前支持范围**：可加载已有的三家社区图集，以及 **DeepSeek 与 GPT 的本地正面站定待机素材**——两者本版都已接入可用。Gemini 与其他角色本版无新增待机素材；AI 娘行走 / 工作仍按三视图切换，不是独立动作；默认原生角色保留其既有的步行动作。
-- **导入素材**：`scripts/save-office-local-assets.mjs` 把候选目录里的素材写入上面固定的 canonical 位置（`$DSH_HOME/cohub/office-assets/community/` 与 `.../character-animation/`）；`--source <候选包根目录>` 必填，可选 `--gpt-source <GPT 最终媒体目录>`（来源目录没有 GPT 素材只记 skipped，不算失败）。用法见脚本头部注释。
+办公室视图已拆成独立插件 [`packages/dsh-cohub-office`](../dsh-cohub-office/README.md)，随宿主另行安装
+（`cordis.patch.yml` 插入 `id: cohub-office`）。内核不依赖它，也不内联其素材与客户端代码：未安装时
+主视图与会话右侧栏都不出现办公室入口，其余功能不受影响。
 
 完整说明见下文「工作模式与 preset」。
 
