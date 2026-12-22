@@ -1,6 +1,6 @@
 # kimi-cohub —— Kimi Code 版 cohub 编排套件
 
-> **v0.1.0**（2026-12-22）—— 一句话定位：把 cohub 的中文智能体编排纪律以「agents + skills + hooks」三件套、零运行时代码地移植到 Kimi Code；18 个角色加宿主级 hook 强制，不编译插件、不改宿主安装包。
+> **v0.1.1**（2026-12-22）—— 一句话定位：把 cohub 的中文智能体编排纪律以「agents + skills + hooks」三件套、零运行时代码地移植到 Kimi Code；18 个角色文件、其中 `Agent` 工具实际可派 16 个（见 §4.1），加宿主级 hook 强制，不编译插件、不改宿主安装包。
 
 > 状态：**可行，但能力边界明确**（2026-12-22，Kimi Code 1.7.2 / KAP host 2.10.2 实测）。本包是「agents + skills + hooks」三件套，**零运行时代码**：没有自建服务、没有编译插件、不改 Kimi Code 安装包，全部依赖宿主已有的 agent 加载、frontmatter 工具白名单、hook 事件与 `[secondary_model]` 机制。
 >
@@ -36,7 +36,7 @@ packages/kimi-cohub/
 
 | 件 | 内容 | 宿主如何加载 | 角色 |
 |---|---|---|---|
-| **agents** | 18 个角色定义（frontmatter `description` / `tools` / `disallowedTools`） | 扫描项目 `.kimi-code/agents/`（也支持 `.agents/agents/`、`~/.agents/agents/`）；选中 co-orchestrator profile 时其正文成为会话纪律 | 提供角色、工具面与提示词；`co-orchestrator` 正文自带分档/委派/验收规则 |
+| **agents** | 18 个角色定义（frontmatter `description` / `tools` / `disallowedTools`）；`Agent` 工具实际只列 16 个，见 §4.1 | 扫描项目 `.kimi-code/agents/`（也支持 `.agents/agents/`、`~/.agents/agents/`）；选中 co-orchestrator profile 时其正文成为会话纪律 | 提供角色、工具面与提示词；`co-orchestrator` 正文自带分档/委派/验收规则 |
 | **skills** | `orchestrator.md`（frontmatter `name: orchestrator`） | 主会话可调用 `Skill` 加载；**不是必需入口**，co-orchestrator agent 加载即生效，不依赖 Skill | 编排纪律的参考版/主会话入口 |
 | **hooks** | 两个 Node 单文件脚本（仅内置模块 `fs`/`os`/`path`） | `~/.kimi-code/config.toml` 的 `[[hooks]]`；stdin 收 snake_case JSON，stdout 回 JSON | 宿主层强制：改工具参数、注入上下文、落诊断日志 |
 
@@ -149,13 +149,28 @@ Content-Type: application/json
 
 | 类别 | 约束 | 由谁保证 |
 |---|---|---|
-| **hook 强制（硬）** | 17 个已知角色经 `Agent` / `AgentSwarm` 派发时，实际 `model` 落到两档之一；漏传补、传错覆盖 | `inject-subagent-model.cjs` + 宿主 `updatedInput` → 重新 zod 校验 |
+| **hook 强制（硬）** | `ROLE_MODEL` 17 条中实际可派的 16 个角色（`co-team-lead` 被防嵌套过滤，见 §4.1）经 `Agent` / `AgentSwarm` 派发时，实际 `model` 落到两档之一；漏传补、传错覆盖 | `inject-subagent-model.cjs` + 宿主 `updatedInput` → 重新 zod 校验 |
 | **工具 schema / 白名单（硬）** | `Agent` 必填 `prompt`/`description`/`subagent_type`；`AgentSwarm` 的 `items` 2–128、`{{item}}`、prompt 互异、swarm 模式开启；`Invalid model` 报错；各 agent `tools`/`disallowedTools` 过滤 | Kimi Code / KAP host |
 | **上下文注入（软性强制提醒）** | co-orchestrator 会话每条用户消息看到「先声明档位 T1/T2/T3；派发带 model；resume 不传 model」 | UserPromptSubmit hook 注入 `additionalContext`；**只提醒，不校验回复、不阻断调用** |
 | **提示词约定（无运行时强制力）** | 首行声明档位、显式按表传 `model`、拆包 ≤3 诉求/≤2 模块域、单批 ≤5、时间预算 ≤5 分钟、目标 ≤8 步、先 Skill 等全部流程纪律 | `agents/*.md` / `skills/orchestrator.md` 提示词；违规只能事后审核 |
 | **不可用 / 未验证** | Tower / worktree 隔离（当前 KAP 内置工具无 `Tower*`，需实验开关且暂不可用；多写者只有串行或暂缓）；`kimi-code/*` 订阅 403（故未入池）；co-council 共识通道未验证；co-observer 在 sol 上的视觉精度未评测 | 见 §5 与 `docs/model-mapping.md` §4 |
 
 补充：Kimi Code 的主会话工具面包含 Skill，但**模型不保证主动调用 Skill**；`co-orchestrator` 的定义已改为正文自足、Skill 可选，并把旧的「启动第一步必须先 Skill 激活」删掉。Skill 若被加载，与正文冲突时以 agent 正文为准。
+
+### 4.1 可派角色与限制（16/18）
+
+本包提供 18 个角色文件，但 **`Agent` 工具的「Available agent types」只列 16 个**。原因是宿主对 `tools` 里含 `Agent` / `AgentSwarm` 的角色做**防嵌套过滤**——带这两个工具的角色（本包中是 `co-orchestrator` 与 `co-team-lead`）不出现在可选类型列表里，以免代理无限自我嵌套。
+
+| 缺失角色 | 影响 | 说明 |
+|---|---|---|
+| `co-orchestrator` | **无实际损失** | 它本身就是主代理：把 `agent_config.profile` 设为它时其正文即成为会话纪律，不需要再被另一个代理派发一次 |
+| `co-team-lead` | **真损失** | 队长无法被 orchestrator 派发，见下方「两级团队退化」 |
+
+对照事实：`profile=agent` 的会话（不绑定任何 `co-*` profile 的普通会话）**可列全 18 个**，因为它自身不在被过滤的代理集合内。也就是说过滤跟随「当前主代理是谁」变化，不是角色文件写错了。
+
+**两级团队结构退化为一级。** 设计意图是 orchestrator → `co-team-lead` → `co-team-member`：orchestrator 只拆大目标，队长再把每个大目标往下拆成成员粒度的任务。由于 `co-team-lead` 不可被派发，同一会话内实际只剩 orchestrator → 成员 的一级结构，拆包粒度只能由 orchestrator 自己一次拆到位。
+
+**绕法**：需要两级结构时，另开一个会话把 `agent_config.profile` 设为 `co-team-lead`，让队长本身当主代理（其正文直接生效），再由它派发 `co-team-member` 等成员。这样两级结构成立于**会话边界**上：上层会话的 orchestrator 只对下层会话派活，而不是在同一会话内嵌套派发队长。代价是跨会话交接要人工或外部脚本搬运上下文，宿主没有跨会话任务树。
 
 ## 5. 失败模式（为什么必须落 hook）
 

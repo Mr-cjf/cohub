@@ -2,6 +2,23 @@
 
 本包只记录面向使用者的交付内容与已知边界，不涉及运行时 API（本包无运行时代码）。
 
+## 0.1.1 (2026-12-22)
+
+**文档修订版：无代码行为变更。** `agents/`、`skills/`、`hooks/` 三个运行侧目录一字未动，两个 hook 脚本与 0.1.0 逐字节一致（哈希不变）。本版只补齐两处此前文档未写清的宿主事实，避免使用方按「18 个角色全部可派」「两级团队可用」误判。
+
+### 文档补充
+
+- **`Agent` 工具实际只列 16/18 个角色**：宿主对 `tools` 里含 `Agent` / `AgentSwarm` 的角色做**防嵌套过滤**，`Agent` 工具的「Available agent types」不列这类角色。本包 18 个角色里有 2 个带这两个工具，故实际可选 16 个：
+  - 缺 `co-orchestrator`——**无实际损失**：它本身就是主代理（`profile.bind` 到会话正文），不需要再被另一个代理派一次。
+  - 缺 `co-team-lead`——**真损失**：队长角色无法被 orchestrator 派发。
+  - `profile=agent` 的会话（不绑定任何 `co-*` profile 的普通会话）可列全 18 个，因为它自身不在被过滤的代理集合内。
+- **两级团队结构退化为一级**：设计意图是 orchestrator → `co-team-lead` → `co-team-member` 两级委派（队长把大目标再向下拆一轮），但受上一条过滤影响，`co-team-lead` 不可被派发，实际只剩 orchestrator → 成员 的一级结构，拆包粒度只能由 orchestrator 自己一次拆到位。
+  - **绕法**：另开一个会话，把 `agent_config.profile` 设为 `co-team-lead`，让队长本身当主代理（其正文直接生效），再由它派发 `co-team-member` 等成员。两级结构此时成立于**会话边界**上，而不是同一会话内的嵌套派发。
+
+### 已知限制（本版补记）
+
+- `co-team-lead` 不可被 `Agent` 派发，两级团队退化；这是宿主防嵌套过滤的行为，不是配置错误，也没有 hook 层面的绕法（hook 只能改工具入参，不能改工具面）。详见 `README.md` §4.1。
+
 ## 0.1.0 (2026-12-22)
 
 首个版本：把 cohub 的中文智能体编排纪律以「agents + skills + hooks」三件套移植到 Kimi Code（实测宿主 Kimi Code 1.7.2 / KAP host 2.10.2）。本包**零运行时代码**——没有自建服务、没有编译插件、不改宿主安装包，全部依赖宿主已有的 agent 加载、frontmatter 工具白名单、hook 事件与 `[secondary_model]` 机制。
@@ -24,4 +41,5 @@
 - **无机器可读任务树**：Kimi Code 没有任务树 / 依赖图的原生数据结构，任务分解与依赖只存在于提示词与回执文本中，无法被程序校验、无法据此续跑。
 - **Council 未实现**：`co-council` 目前只有角色定义与两档映射，多模型并行共识通道未验证；且各档同属一个供应商，不能当作多厂商交叉验证。
 - **AgentSwarm 受限**：受宿主 schema 约束（`items` 2–128、`{{item}}` 占位、prompt 互异、需开启 swarm 模式），可用规模与稳定性未做端到端评测。
+- **`co-team-lead` 不可派、两级团队退化**（0.1.1 补记）：宿主对 `tools` 含 `Agent` / `AgentSwarm` 的角色做防嵌套过滤，`Agent` 工具只列 16/18 个角色，缺 `co-orchestrator`（无妨）与 `co-team-lead`（真损失），故 orchestrator → team-lead → team-member 的两级结构实际只有一级；`profile=agent` 的会话可列全 18。绕法见 `README.md` §4.1。
 - 其他边界：hook 为 fail-open，不是安全边界；`resume` 续跑保留原子代理模型、不换档；`UserPromptSubmit` 只对真实用户来源 prompt 生效；先声明档位 / 显式传 model / 先调 Skill 等提示词层约束无运行时强制力。详见 `README.md` §4–§5 与 `docs/model-mapping.md` §4。

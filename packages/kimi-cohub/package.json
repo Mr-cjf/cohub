@@ -1,6 +1,6 @@
 {
   "name": "kimi-cohub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Kimi Code 版 CoHub 编排套件：18 个角色 agent、orchestrator skill 与两个宿主级 hook，零运行时代码。",
   "license": "MIT",
