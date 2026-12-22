@@ -1,16 +1,15 @@
 /**
- * 最小 React 18 ambient 声明（只服务本仓 typecheck）。
+ * 最小 React 18 ambient 声明（历史遗留，仅服务本仓 typecheck）。
  *
- * 为什么需要：生产 code 把 react 当宿主单实例 external（`bun build --external react`），
- * 本包不安装 react，因此 tsc 解析不到 `react`。这里只声明 OfficeRoot / vendor
- * 闭包真正用到的子集（createElement + 几个 hook + context），**不是**运行时
- * shim：浏览器/宿主里的真实 React 由宿主注入。
+ * 背景：办公室客户端闭包（OfficeRoot / vendor）原先位于本包，以宿主单实例 external 的
+ * 方式使用 React，而本包不安装 react；该闭包现已迁至独立包 dsh-cohub-office，
+ * 本包生产源码当前不引用 react。这里仅保留原最小类型声明（createElement + 几个
+ * hook + context），**不是**运行时 shim；新办公室代码的类型声明归 dsh-cohub-office 维护。
  */
 declare module "react" {
   export type ReactNode = unknown;
   /**
-   * 样式对象形状：皮肤帧（src/client/office-upstream/model-skins.ts）与
-   * vendor Character 的 sprite 层共用，只需要可赋值给 React 的 style prop。
+   * 样式对象形状：仅需可赋值给 React 的 style prop（历史用法为皮肤帧与 sprite 层共用）。
    */
   export interface CSSProperties {
     [key: string]: string | number | undefined;

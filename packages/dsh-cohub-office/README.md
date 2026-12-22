@@ -10,7 +10,9 @@ CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可�
   `ctx.inject(["cohubLifecycle"], child => child.effect(() => observer.attach(lifecycle)))` 订阅
   `delegate/start` / `delegate/bind` / `delegate/end`，分别写入 `OfficeStore.start` / `bind` / `finish`；
   返回幂等退订。内核不提供该服务或版本不兼容时，素材、日志与状态桥照常注册，只是快照为空。
-- 首期只支持 CoHub 委派事件；`dispatchId` 未知的 `delegate/end` 按容错处理（安静忽略，不抛错）。
+- 首期只支持 CoHub 委派事件。`dispatchId` 未知的 `delegate/end`（例如 start 之前就失败，
+  或服务重启后迟到的 end）：事件带根会话（或配置了兜底根会话）时补一条终态记录，不抛错；
+  拿不到根会话时安静忽略（不虚构会话）。
 
 ## 装到宿主
 
@@ -69,7 +71,8 @@ bun run test:e2e       # 真实 HTTP 传输端到端验证（隔离、127.0.0.1:
 ```
 
 客户端产物由 `scripts/build-client.js` 组装：把 `src/client/index.js` 与 `role-catalog.data.js`
-快照合并，并内联 `lib/office-upstream.js`。`lib/` 与 `assets.generated.json` 之外的构建产物不入库。
+快照合并，并内联 `lib/office-upstream.js`。`lib/` 是构建产物，不入库（见 `.gitignore`）；
+生成清单 `assets.generated.json` 则随源码入库，是素材 allowlist 的事实来源。
 
 两个渲染测试需要 React：宿主环境缺少 React 时会报明确错误而不是伪造 SKIP；
 设置 `COHUB_TEST_REACT=<react 入口路径>` 可让 `office-zoom` 在本机跑通，`office-idle-clip-mode`

@@ -2,10 +2,11 @@
  * 本地私用 Office 素材的**窄加载层**（host 侧，DSH_HOME 固定目录）。
  *
  * ── 解决的问题 ────────────────────────────────────────────────────────────────
- * 社区三张图集与角色 idle 动画目前在**包内** `assets/office-community/`、
+ * 社区三张图集与角色 idle 动画曾放在**包内** `assets/office-community/`、
  * `assets/office-character-animation/`。这些目录不进 npm（许可 unknown / 本地试用），
  * 升级或重装插件后包内目录被替换/消失，用户已有的本地素材随之"失效"。
- * 本模块把同一批素材固定到用户自己的 DSH_HOME，使升级后仍可继续供给。
+ * 本模块把这些本地试用素材固定到用户自己的 DSH_HOME，使升级后仍可继续供给（不再依赖包内目录；
+ * 公开 npm 包只带 vendor/claude-office/public 的 MIT 原生素材）。
  *
  * ── 目录规范（唯一允许的位置，均由宿主正式 helper 解析） ───────────────────────
  *   dshHomePath("cohub", "office-assets")            ← 根（respects $DSH_HOME）

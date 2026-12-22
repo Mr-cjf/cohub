@@ -1,9 +1,7 @@
 {
-  // 生产源类型门禁。办公室上游闭包（src/client/office-upstream/*.tsx 与 vendor/claude-office）
-  // 是 React/DOM 代码：需要 dom lib + jsx:react + 最小 React ambient（types/react-ambient.d.ts）；
-  // vendor 是上游原文（UMD 风格的 React.* 与 import 类型混用），因此这里沿用主树口径
-  // 关闭 verbatimModuleSyntax，避免把上游风格改写成 type-only import。
-  // strict 系列保持不变，生产源码仍由全 strict 把关。
+  // 生产源类型门禁（仅 dsh-cohub 自身源码）。办公室上游闭包（office-upstream / vendor）
+  // 已迁至独立包 dsh-cohub-office，本包源码不含 React/DOM 代码，因此 include 不再引用
+  // 已不存在的 src/client/office-upstream/*.tsx；compilerOptions 保持既有严格口径不变。
   "compilerOptions": {
     "strict": true,
     "noEmit": true,
@@ -20,5 +18,5 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false
   },
-  "include": ["src/**/*.ts", "src/client/office-upstream/**/*.tsx", "types/**/*.d.ts"]
+  "include": ["src/**/*.ts", "types/**/*.d.ts"]
 }
