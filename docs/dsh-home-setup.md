@@ -11,7 +11,7 @@
 1. `~/.dsh/profiles/*/cordis.patch.yml` 是 YAML **数组**，条目之间靠 `- ` 对齐；新增条目直接追加，不写逗号。
 2. `package.json` 是 JSON，**不能写注释**；删条目时必须同时处理前一行的逗号。
 3. 任何 `cordis.patch.yml` 改动后，`patchReload: live` 通常热生效；涉及 preset 结构（章节 1）建议重启 DSH 再验证。
-4. 本机 `~/.dsh/profiles/node_modules/@deepseek-ai/*` 指向 DSH Desktop 的 0.1.5-rc.2，**不是**运行时版本；字段名一律以 `DeepSeek Harness\resources\app.asar` 内 0.2.1-rc.2 源码为准。
+4. `@deepseek-ai/dsh-typert-protocol` 等宿主内置包由 DSH 运行时（当前 0.3.0-rc.4）提供，**不要**在 profile 的 `dependencies` 里直装；旧版直装的 `0.1.5-rc.2` 副本已清除（`~/.dsh/profiles/node_modules/@deepseek-ai/*` 为空）。字段名一律以 `DeepSeek Harness\resources\app.asar` 内 0.3.0-rc.4 源码为准。
 
 ---
 
@@ -161,7 +161,6 @@ Select-String -Path "$env:USERPROFILE\.dsh\profiles\desktop\cordis.patch.yml.bak
   "name": "dsh-profile-desktop",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.1.5-rc.2",
     "@dsh-external/dsh-clawd-bridge": "link:C:/Users/14023/.clawd/integrations/deepseek-harness/homes/d0232706eb982c76ad57de59fc8f86719874186754759c95e53876ff074ec2ac/generations/596f1f37cfc23031fa06f1ed8c3d28a10fa6c69d434ea42e18fb31396844a5cf",
     "@laoyuehanni/dsh-git-worktree": "0.4.12",
     "@liustack/modsearch": "5.10.10",
@@ -176,6 +175,8 @@ Select-String -Path "$env:USERPROFILE\.dsh\profiles\desktop\cordis.patch.yml.bak
     "upstream-radar": "0.45.0"
   },
 ```
+
+> `@deepseek-ai/dsh-typert-protocol` **不再直装**：由宿主运行时（0.3.0-rc.4）提供，profile 的 `dependencies` 中不保留该包。历史 profile 若仍留有 `"@deepseek-ai/dsh-typert-protocol": "0.1.5-rc.2"`，会不满足 `dsh-cohub@0.15.0` 的 peer 范围（`^0.2.2-rc.1 || ^0.3.0-rc.2`）并触发 unmet peer 警告；请改为与宿主一致的 `0.3.0-rc.4`，或直接删除该行。
 
 `dsh.profile.bundles` 完整现状（16 项，无 `dsh-taskboard`）：
 
