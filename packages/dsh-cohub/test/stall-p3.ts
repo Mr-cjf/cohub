@@ -108,7 +108,7 @@ function check(name: string, cond: boolean) {
   });
   const tool = createDelegateTool(ctx, () => [], {}); // 无任何 stall 配置
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("disabled: spawn=1（单次尝试）", spawnCount === 1);
   check("disabled: 抛错", !!err);
   check("disabled: cause.stopReason=aborted", err?.cause?.stopReason === "aborted");
@@ -138,7 +138,7 @@ function check(name: string, cond: boolean) {
       : abortableRun(runId, req.signal, "partial-1", "unused", 800);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 50 } } });
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("S1: spawn=2（1 初始 + 1 重试）", spawnCount === 2);
   check("S1: 最终完成", out === "OK");
   check("S1: 重试 prompt 含 [重试 #1]", prompts[1]?.includes("[重试 #1]"));
@@ -155,7 +155,7 @@ function check(name: string, cond: boolean) {
     return abortableRun("child-1", req.signal, "partial", "OK", 150);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 0, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 20 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   for (let round = 0; round < 4; round++) {
@@ -178,7 +178,7 @@ function check(name: string, cond: boolean) {
     return abortableRun("child-1", req.signal, "partial", "OK", 150);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 0, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 20 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   // 先成功一次（刷新宽限窗口），随后连续 3 次同类错误（S1 已满足但被宽限挡住）
@@ -202,7 +202,7 @@ function check(name: string, cond: boolean) {
     return abortableRun("child-" + spawnCount, req.signal, "partial-" + spawnCount, "unused", 800);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 2, retryDelayMs: 1, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 50 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   for (let attemptNo = 1; attemptNo <= 3; attemptNo++) {
     await waitUntil(() => spawnCount >= attemptNo);
     await sleep(5);
@@ -235,7 +235,7 @@ function check(name: string, cond: boolean) {
   // advisorySignals: [] = 退回「S2/S3 也直接中止」的旧行为（默认 ["S2","S3"] 只告警不中止，
   // 该新路径由本文件用例 13-16 覆盖；本用例只验证信号能走到中止 + 重试诊断）
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, reasoningWithoutAction: 3, advisorySignals: [], checkIntervalMs: 50 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   for (let i = 0; i < 3; i++) {
@@ -261,7 +261,7 @@ function check(name: string, cond: boolean) {
       : abortableRun(runId, req.signal, "partial-1", "unused", 800);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, loopCount: 3, checkIntervalMs: 50 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   for (let i = 0; i < 3; i++) {
@@ -287,7 +287,7 @@ function check(name: string, cond: boolean) {
   });
   // advisorySignals: [] = 保留 S2 的旧杀戮权（默认下 S2 只告警，需走 advisoryMaxMs 升级才中止）
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, idleMs: 100, graceMs: 0, advisorySignals: [], checkIntervalMs: 40 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   ctx._emit("child-1", { type: "tool/call", data: { name: "run_code", arguments: "a" } });
@@ -308,7 +308,7 @@ function check(name: string, cond: boolean) {
     return abortableRun("child-1", req.signal, "partial-1", "unused", 800);
   });
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 3, retryDelayMs: 1, stall: { enabled: true, consecutiveErrors: 3, recoverable: false, checkIntervalMs: 50 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   for (let i = 0; i < 3; i++) {
@@ -341,7 +341,7 @@ function check(name: string, cond: boolean) {
     // 故意没有 on（无 session/event 事件源）
   };
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { stall: { enabled: true } } });
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("降级: 无事件源仍正常完成", out === "OK");
   check("降级: spawn=1", spawnCount === 1);
 }
@@ -358,7 +358,7 @@ function check(name: string, cond: boolean) {
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { stall: { enabled: true, checkIntervalMs: 50 } } });
   const preAborted = new AbortController(); preAborted.abort();
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeToolRunContext({ agent: { id: "parent-1", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: preAborted.signal })); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeToolRunContext({ agent: { id: "parent-1", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: preAborted.signal })); } catch (e) { err = e; }
   check("T3a: start 抛错被归一为 aborted", err?.cause?.stopReason === "aborted");
   check("T3a: spawn 被调用一次（随即预中止抛错）", spawnCount === 1);
 }
@@ -373,7 +373,7 @@ function check(name: string, cond: boolean) {
   });
   const execCtl = new AbortController();
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { stall: { enabled: true, checkIntervalMs: 50 } } });
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeToolRunContext({ agent: { id: "parent-1", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: execCtl.signal }));
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeToolRunContext({ agent: { id: "parent-1", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: execCtl.signal }));
   await waitUntil(() => spawnCount >= 1);
   await sleep(5);
   execCtl.abort(); // 父中止 → 转发内部 ac → run.result 以 aborted settle
@@ -441,7 +441,7 @@ function makeAdvisoryHarness(adv: string[]) {
 /** 跑一次 delegate 并等待 settle（errBox.err 收错误） */
 function runAdvisoryDelegate(tool: any) {
   const errBox: { err: any } = { err: undefined };
-  const p = tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec())
+  const p = tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec())
     .then(() => { errBox.err = null; }, (e: any) => { errBox.err = e; });
   return { p, errBox };
 }

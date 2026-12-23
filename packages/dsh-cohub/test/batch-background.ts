@@ -1,8 +1,8 @@
 // dsh-cohub/test/batch-background.ts —— delegate_batch 后台模式（顶层 background:true）门禁
 //
 // 覆盖（对应 src/delegate_batch.ts 的 submitBackgroundBatch / DelegateBatchResult.status="submitted"）：
-//   ① 前台语义不变：省略 / 显式 false → 不触碰 jobs 服务，仍按原前台路径 spawn + 等待结果；
-//   ② 顶层 background:true → 每个合法 task 各注册 1 个独立 job，**立即返回**（返回时 job 均未结算）；
+//   ① 缺省即后台（0.17.0 固定默认）/ 显式 background:true → 每个合法 task 各注册 1 个独立 job，**立即返回**（返回时 job 均未结算）；
+//      仅显式 background:false → 不触碰 jobs 服务，仍按前台路径 spawn + 等待结果；
 //      返回文本/结构体只写「已提交」，并给出 job_output / job_kill 用法；
 //   ③ 逐项独立：部分无效（skill 写错 / 粒度超限）不启动 job；部分 jobs.start 失败（容量满）
 //      只让该项 error，其它已提交 job 不被取消、不被重启；
@@ -227,19 +227,22 @@ function byId(results: any[]): Record<string, any> {
 }
 
 async function main() {
-  // ── 用例 1：前台语义不变（省略 / 显式 false）──
+  // ── 用例 1：缺省即后台（0.17.0 固定默认）；仅显式 false 前台内联 ──
   {
-    group("用例 1：省略 background → 前台等待结果（不触碰 jobs）");
+    group("用例 1：省略 background → 默认后台提交（返 jobId，不等结果）");
     const h = makeHarness({ delayMs: 1 });
     const text: string = await h.tool.execute(
       { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }] },
       h.exec,
     );
-    check("jobs.start 未被调用", h.jobs!.started.length === 0);
-    check("仍前台 spawn 1 次", h.spawned.length === 1);
-    check("返回文本含前台结果段", text.includes("## 已完成任务") && text.includes("STUB-OUT-1"));
+    check("缺省走后台：jobs.start 被调用 1 次", h.jobs!.started.length === 1);
+    check("立即返回后台提交回执并含 jobId", text.includes("后台提交结果") && text.includes("job-1"));
+    check("返回文本不含前台完成段（未等待结果）", !text.includes("## 已完成任务") && !text.includes("STUB-OUT-1"));
+    check("仍按每任务 1 次启动子代理", h.spawned.length === 1);
+    const done = await settle(h.jobs!.started[0]);
+    check("后台 job 结算 completed 且结果带正文", done.status === "completed" && String(done.result).includes("STUB-OUT-1"));
 
-    group("用例 1b：显式 background:false → 与省略逐字同路径");
+    group("用例 1b：显式 background:false → 前台内联（不触碰 jobs）");
     const h2 = makeHarness({ delayMs: 1 });
     const text2: string = await h2.tool.execute(
       { background: false, tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }] },
@@ -247,7 +250,7 @@ async function main() {
     );
     check("jobs.start 未被调用", h2.jobs!.started.length === 0);
     check("前台 spawn 1 次", h2.spawned.length === 1);
-    check("结果与前台一致", text2.includes("STUB-OUT-1"));
+    check("前台返回文本含完成段与正文", text2.includes("## 已完成任务") && text2.includes("STUB-OUT-1"));
   }
 
   // ── 用例 2：background:true → 每项独立 job + 立即返回 ──

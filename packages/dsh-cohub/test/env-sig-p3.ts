@@ -136,7 +136,7 @@ function makeTmpDir(): string {
   const prompts: string[] = [];
   const ctx = makeCtx((req) => { prompts.push(req.prompt[0].text); return completedRun(); });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", cachePath } });
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("无缓存: 注入 DEFAULT 标记", prompts[0].includes(DELEGATE_DEFAULT_MARKER));
   check("无缓存: 含探针式文本「最小探针依次尝试候选写法」", prompts[0].includes("最小探针依次尝试候选写法"));
   check("无缓存: 含「先验证再批量」", prompts[0].includes("先验证再批量"));
@@ -152,7 +152,7 @@ function makeTmpDir(): string {
   const prompts: string[] = [];
   const ctx = makeCtx((req) => { prompts.push(req.prompt[0].text); return completedRun(); });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", cachePath } });
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("命中缓存: 注入「本环境已验证」标题", prompts[0].includes(VERIFIED_MARKER));
   check("命中缓存: 含 await import('node:fs')", prompts[0].includes("await import('node:fs')"));
   check("命中缓存: 含「无 `require`」", prompts[0].includes("无 `require`"));
@@ -171,7 +171,7 @@ function makeTmpDir(): string {
   writeEnvSignatures(makeCache({ fingerprint: { ...fp, dsh: "999.0.0" } }), cachePathA);
   let prompts: string[] = [];
   const toolA = createDelegateTool(makeCtx((req) => { prompts.push(req.prompt[0].text); return completedRun(); }), () => [], { envSignatures: { use: "auto", cachePath: cachePathA } });
-  await toolA.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await toolA.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("指纹变化: 回退 DEFAULT 标记", prompts[0].includes(DELEGATE_DEFAULT_MARKER));
   check("指纹变化: 不含「本环境已验证」", !prompts[0].includes("本环境已验证"));
 
@@ -180,7 +180,7 @@ function makeTmpDir(): string {
   writeEnvSignatures(makeCache({ updatedAt: new Date(Date.now() - 8 * 86400_000).toISOString() }), cachePathB);
   prompts = [];
   const toolB = createDelegateTool(makeCtx((req) => { prompts.push(req.prompt[0].text); return completedRun(); }), () => [], { envSignatures: { use: "auto", cachePath: cachePathB } });
-  await toolB.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await toolB.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("TTL 过期: 回退 DEFAULT 标记", prompts[0].includes(DELEGATE_DEFAULT_MARKER));
   check("TTL 过期: 不含「本环境已验证」", !prompts[0].includes("本环境已验证"));
 }
@@ -201,7 +201,7 @@ function makeTmpDir(): string {
       contract: { moduleLoading: "await-import", topLevelAwait: true, wallClockLimitMs: 600_000, hasJobTracking: true },
     },
   });
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("manual: 用 await-import 契约", prompts[0].includes("await import('node:fs')"));
   check("manual: 不用缓存的 require 契约", !prompts[0].includes("require('node:fs')"));
   check("manual: 标题为本环境已验证", prompts[0].includes(VERIFIED_MARKER));
@@ -225,7 +225,7 @@ function makeTmpDir(): string {
   const prompts: string[] = [];
   const ctx = makeCtxWithBus((req) => { prompts.push(req.prompt[0].text); return completedRun(); });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "off", cachePath } });
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("off: 走 DEFAULT 标记", prompts[0].includes(DELEGATE_DEFAULT_MARKER));
   check("off: 不读缓存（无「本环境已验证」）", !prompts[0].includes("本环境已验证"));
   check("off: 未挂任何 session/event 监听", ctx.listenerCount() === 0);
@@ -250,7 +250,7 @@ function makeTmpDir(): string {
     return { id: runId, result: Promise.resolve({ output: [{ type: "text", text: "OK" }], stopReason: "completed" }), dispose() {} };
   });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath } });
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("自动写: 正常完成", out === "OK");
   check("自动写: 缓存文件已写出", existsSync(cachePath));
   const cached = readEnvSignatures(cachePath);
@@ -272,7 +272,7 @@ function makeTmpDir(): string {
     return { id: runId, result: Promise.resolve({ output: [{ type: "text", text: "OK" }], stopReason: "completed" }), dispose() {} };
   });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath } });
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("不达标: 正常完成", out === "OK");
   check("不达标: 未写出缓存文件", !existsSync(cachePath));
 }
@@ -292,7 +292,7 @@ function makeTmpDir(): string {
     return { id: runId, result: Promise.resolve({ output: [{ type: "text", text: "OK" }], stopReason: "completed" }), dispose() {} };
   });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath } });
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   const cached = readEnvSignatures(cachePath);
   check("推断: 写缓存且 moduleLoading=await-import", cached?.contract?.moduleLoading === "await-import");
 }
@@ -307,7 +307,7 @@ function makeTmpDir(): string {
   // 读失败
   let prompts: string[] = [];
   const toolR = createDelegateTool(makeCtx((req) => { prompts.push(req.prompt[0].text); return completedRun(); }), () => [], { envSignatures: { use: "auto", cachePath: badPath } });
-  await toolR.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await toolR.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("读失败: 不抛错且走 DEFAULT", prompts[0].includes(DELEGATE_DEFAULT_MARKER));
   // 写失败
   const ctx = makeCtxWithBus(async (req, c) => {
@@ -319,7 +319,7 @@ function makeTmpDir(): string {
     return { id: runId, result: Promise.resolve({ output: [{ type: "text", text: "OK" }], stopReason: "completed" }), dispose() {} };
   });
   const toolW = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath: badPath } });
-  const out = await toolW.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await toolW.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("写失败: 不抛错且正常完成", out === "OK");
 }
 

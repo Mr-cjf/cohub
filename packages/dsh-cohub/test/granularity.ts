@@ -141,6 +141,7 @@ const textOut: any = await batchTool.execute({
     { id: "A", skill: "co-fixer", prompt: "任务 A：声明了超限的粒度", scope: { demands: 4 } },
     { id: "B", skill: "co-fixer", prompt: "任务 B：正常任务" },
   ],
+  background: false,
 }, exec);
 
 const results: any[] = Array.isArray(envelope?.results) ? envelope.results : [];
@@ -190,6 +191,7 @@ await batchTool2.execute({
     { id: "A", skill: "co-fixer", prompt: "任务 A：未声明粒度" },
     { id: "B", skill: "co-fixer", prompt: "任务 B：正常任务" },
   ],
+  background: false,
 }, exec2);
 const results2: any[] = Array.isArray(envelope2?.results) ? envelope2.results : [];
 check("对照组：不声明 scope → 两个 task 都 completed",

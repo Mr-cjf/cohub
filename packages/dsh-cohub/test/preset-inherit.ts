@@ -333,7 +333,7 @@ group("用例 8：delegate_batch 前台（纯调度父 + 禁用独立子预设 �
   const { exec } = batchExec(made.ctx);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], { delegateSubagentPreset: { enabled: false } });
   const text: string = await tool.execute(
-    { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }] },
+    { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }], background: false },
     exec,
   );
   check("前台 batch：**没有**派发任何子代理", made.activations() === 0);
@@ -346,7 +346,7 @@ group("用例 9：delegate_batch 前台（普通执行父 + 显式 preset 被拒
   const { exec } = batchExec(made.ctx);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], {});
   const text: string = await tool.execute(
-    { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }] },
+    { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }], background: false },
     exec,
   );
   check("前台 batch：恰好尝试两次（1 次显式 preset + 1 次继承）", made.activations() === 2);
@@ -359,7 +359,7 @@ group("用例 9b：delegate_batch 前台（只读任务 + 执行父 + 禁用 →
   const { exec } = batchExec(made.ctx);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], { delegateSubagentPreset: { enabled: false } });
   const text: string = await tool.execute(
-    { tasks: [{ id: "a", skill: "co-explorer", prompt: "只查不改" }] },
+    { tasks: [{ id: "a", skill: "co-explorer", prompt: "只查不改" }], background: false },
     exec,
   );
   check("前台 batch 只读任务：**没有**派发任何子代理", made.activations() === 0);
@@ -373,7 +373,7 @@ group("用例 9c：delegate_batch 前台（只读任务 + 只读 preset 被拒 �
   const { exec } = batchExec(made.ctx);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], {});
   const text: string = await tool.execute(
-    { tasks: [{ id: "a", skill: "co-explorer", prompt: "只查不改" }] },
+    { tasks: [{ id: "a", skill: "co-explorer", prompt: "只查不改" }], background: false },
     exec,
   );
   check("前台 batch 只读任务被拒：恰好尝试一次（不继承重试）", made.activations() === 1);

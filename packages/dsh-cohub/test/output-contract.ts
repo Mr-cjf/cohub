@@ -299,7 +299,7 @@ function hasPath(errors: string[], path: string): boolean {
     };
     const tool: any = createDelegateTool(ctx, () => options.routes, { delegateEnvContract: { enabled: false } });
     const text: string = await tool.execute(
-      { skill: "co-explorer", prompt: "查一下 src/a.ts" },
+      { skill: "co-explorer", prompt: "查一下 src/a.ts", background: false },
       {
         agent: { id: "p-contract", session: { header: { delegationDepth: 0 } } },
         signal: new AbortController().signal,

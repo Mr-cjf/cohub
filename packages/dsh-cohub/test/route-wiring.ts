@@ -217,7 +217,7 @@ group("A2. delegate 前台：成功回执按 dispatchId + attempt 入账");
   const ledger = new RouteReceiptLedger();
   const stub = makeStubCtx(SAME_PROVIDER);
   const tool: any = createDelegateTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
-  const text = String(await tool.execute({ skill: "co-fixer", prompt: "前台任务" }, makeExec()));
+  const text = String(await tool.execute({ skill: "co-fixer", prompt: "前台任务", background: false }, makeExec()));
   const match = /dispatch=([^\s·\]]+)/.exec(text);
   check("前台回执文本带上 dispatch= 与 attempt=1", match !== null && text.includes("attempt=1"), text);
   const receipt: RouteReceipt | undefined = match === null ? undefined : ledger.get(match[1]);
@@ -270,6 +270,7 @@ group("A4. delegate_batch 前台：每个任务按各自 dispatchId + attempt �
       { id: "t1", skill: "co-fixer", prompt: "任务一" },
       { id: "t2", skill: "co-fixer", prompt: "任务二" },
     ],
+    background: false,
   }, makeExec((envelope: any) => envelopes.push(envelope)));
   const e0 = resultOf(envelopes[0], 0);
   const e1 = resultOf(envelopes[0], 1);
@@ -468,7 +469,12 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   check("批5：delegate_control 安装并随 dispose 释放",
     source.includes("installDelegateControlTool(ctx, {")
     && source.includes("return () => control.dispose();")
-    && source.includes("readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl))"));
+    && !source.includes("readEnabled: () => isDelegateControlEnabled")
+    && !source.includes("isDelegateControlEnabled")
+    && !source.includes("config.delegateControl"));
+  check("0.17.0：delegate_control 安装不再传开关，Config 中已移除 delegateControl / delegateBackground 键",
+    !/delegateControl\s*:/.test(source.slice(source.indexOf("export const Config"), source.indexOf("export { ScheduleConfig")))
+    && !/delegateBackground\s*:/.test(source.slice(source.indexOf("export const Config"), source.indexOf("export { ScheduleConfig"))));
   const btLines = source.match(/^\s+backgroundTasks,\s*$/gm) ?? [];
   // 0.16.0：1 处 delegate_batch 工具 + 1 处 delegate_control 安装 = 2；routeReceipts 恰 1 处。
   check("delegate_batch 注入 backgroundTasks（1 处工具 + 1 处 delegate_control 安装 = 2）且 routeReceipts 恰 1 处",
@@ -477,12 +483,14 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   const orchestratorMd = readFileSync(path.join(root, "skills/orchestrator.md"), "utf8");
   const readme = readFileSync(path.join(root, "README.md"), "utf8");
   const changelog = readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
-  check("B1：orchestrator 提示词与 README 同步为配置驱动口径（省略 background 看 delegateBackground.enabled + defaultFor 全命中），不再写「只认显式 true / 不会被自动打开」",
-    orchestratorMd.includes("省略时看全局 `delegateBackground` 配置") && orchestratorMd.includes("enabled: true") && orchestratorMd.includes("defaultFor` 命中本批**全部**角色")
-    && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
-    && readme.includes("破坏性变更") && readme.includes("省略 `background` 的判定") && !readme.includes("不会把普通批量自动转成后台"));
-  check("B1/S1：CHANGELOG 记录破坏性变更与默认安装行为不变；仅台账说明同步到 README/CHANGELOG",
-    /^## \[(?:Unreleased|0\.15\.0|0\.16\.0|0\.16\.1)\]/m.test(changelog) && changelog.includes("破坏性变更：开启 `delegateBackground` 的部署") && changelog.includes("默认安装（`enabled: false`）行为不变")
+  check("B1：orchestrator 提示词与 README 同步为 0.17.0 固定默认口径（缺省即后台 / 显式 false 前台内联），不再写 delegateBackground 配置判定",
+    orchestratorMd.includes("缺省或 `true` = 后台") && orchestratorMd.includes("显式 `false` = 前台内联等待整批结果")
+    && orchestratorMd.includes("原 `delegateBackground` 已移除，残留也不再读取")
+    && !orchestratorMd.includes("省略时看全局 `delegateBackground` 配置") && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
+    && readme.includes("0.17.0 迁移（破坏性）") && readme.includes("配置键已移除、不再读取") && readme.includes("显式 `background: false` 才前台内联")
+    && readme.includes("`delegate_control` 与后台委派是固定能力，**没有开关**") && !readme.includes("delegateControl:\n      enabled"));
+  check("B1/S1：CHANGELOG 记录 0.17.0 破坏性变更（默认后台 / delegate_control 无需开关 / 旧键不再读取）；仅台账说明同步到 README/CHANGELOG",
+    /^## \[(?:Unreleased|0\.17\.0)\]/m.test(changelog) && changelog.includes("破坏性变更：后台委派默认启用") && changelog.includes("`delegate_control` 默认可见可用，无需开关") && changelog.includes("配置里残留的旧键不再读取")
     && readme.includes("仅台账") && changelog.includes("通知中继本版只做台账"));
 }
 

@@ -130,7 +130,7 @@ function check(name: string, cond: boolean) {
 
   // enabled=true（默认）
   const toolOn = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "deepseek-official", model: "m1" }]);
-  await toolOn.execute({ skill: "co-fixer", prompt: "测试任务" }, makeExec());
+  await toolOn.execute({ skill: "co-fixer", prompt: "测试任务", background: false }, makeExec());
   check("enabled=true 注入 delegate 契约标记", captured[0].includes(DELEGATE_CONTRACT_MARKER));
   check("enabled=true 注入「先验证再批量」", captured[0].includes("先验证再批量"));
   check("enabled=true 注入「探测流程」", captured[0].includes("探测流程"));
@@ -147,7 +147,7 @@ function check(name: string, cond: boolean) {
   // enabled=false：技能内容本身（P0）可能已含契约段落，只要求不含 delegate 注入标记
   captured = [];
   const toolOff = createDelegateTool(ctx, () => [], { delegateEnvContract: { enabled: false } });
-  await toolOff.execute({ skill: "co-fixer", prompt: "测试任务" }, makeExec());
+  await toolOff.execute({ skill: "co-fixer", prompt: "测试任务", background: false }, makeExec());
   check("enabled=false 不含 delegate 契约标记", !captured[0].includes(DELEGATE_CONTRACT_MARKER));
   check("enabled=false 不含「--- 你的具体任务 ---」外的额外分隔（任务正常拼接）", captured[0].includes("--- 你的具体任务 ---"));
 
@@ -156,7 +156,7 @@ function check(name: string, cond: boolean) {
   const toolCustom = createDelegateTool(ctx, () => [], {
     delegateEnvContract: { enabled: true, text: "部署自定义契约文本 ABC123" },
   });
-  await toolCustom.execute({ skill: "co-fixer", prompt: "测试任务" }, makeExec());
+  await toolCustom.execute({ skill: "co-fixer", prompt: "测试任务", background: false }, makeExec());
   check("text 覆盖生效（不再用默认探测文本）", captured[0].includes("部署自定义契约文本 ABC123"));
   check("text 覆盖后不含默认探测短语", !captured[0].includes("最小探针依次尝试候选写法"));
 }
@@ -171,7 +171,7 @@ function check(name: string, cond: boolean) {
   };
   const tool = createDelegateTool(makeCtx(start), () => [], { delegateRetry: { maxRetries: 0 } });
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("抛错", !!err);
   check("spawn 次数 = 1（不重试）", spawnCount === 1);
   check("err.cause.stopReason === aborted", err?.cause?.stopReason === "aborted");
@@ -192,7 +192,7 @@ function check(name: string, cond: boolean) {
   };
   const tool = createDelegateTool(makeCtx(start), () => [], { delegateRetry: { maxRetries: 2, retryDelayMs: 1 } });
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("spawn 次数 = 3（1 初始 + 2 重试）", spawnCount === 3);
   check("重试 prompt #1 含 [重试 #1]", prompts[1]?.includes("[重试 #1]"));
   check("重试 prompt #2 含 [重试 #2]", prompts[2]?.includes("[重试 #2]"));
@@ -211,7 +211,7 @@ function check(name: string, cond: boolean) {
   };
   const tool = createDelegateTool(makeCtx(start), () => [], { delegateRetry: { maxRetries: 3, retryDelayMs: 1 } });
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("spawn 次数 = 1（未知 reason 不重试）", spawnCount === 1);
   check("err.cause.stopReason === error", err?.cause?.stopReason === "error");
   check("err.cause.retries === 0", err?.cause?.retries === 0);
@@ -224,7 +224,7 @@ function check(name: string, cond: boolean) {
     return { id: "ok", result: Promise.resolve({ output: [{ type: "text", text: "完成结果" }], stopReason: "completed" }), dispose() {} };
   };
   const tool = createDelegateTool(makeCtx(start), () => []);
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("返回完成结果", out === "完成结果");
 }
 
@@ -239,7 +239,7 @@ function check(name: string, cond: boolean) {
   const tool = createDelegateTool(makeCtx(start, [{ id: "deepseek-official" }]), () => [
     { name: "co-fixer", provider: "deepseek-official", model: "deepseek-v4-flash", maxTokens: 4000 },
   ]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("agentOptions.provider 覆盖", captured?.agentOptions?.provider === "deepseek-official");
   check("agentOptions.model 覆盖", captured?.agentOptions?.model === "deepseek-v4-flash");
   check("agentOptions.maxTokens 覆盖", captured?.agentOptions?.maxTokens === 4000);
@@ -257,7 +257,7 @@ function check(name: string, cond: boolean) {
   const tool = createDelegateTool(makeCtx(start, [{ id: "other-provider" }]), () => [
     { name: "co-fixer", provider: "not-available", model: "m1" },
   ]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("provider 不可用 → 不传 agentOptions（继承父模型）", captured?.agentOptions === undefined);
 }
 
@@ -277,7 +277,7 @@ function check(name: string, cond: boolean) {
     ],
   });
   const tool = createDelegateTool(ctx, () => [{ name: "co-explorer", provider: "tokenproto" }]);
-  await tool.execute({ skill: "co-explorer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-explorer", prompt: "任务", background: false }, makeExec());
   check("agentOptions.provider = tokenproto", captured?.agentOptions?.provider === "tokenproto");
   check("agentOptions.model 回退为首个目录模型", captured?.agentOptions?.model === "deepseek-v4-flash");
   check("不再把 model 留空（避免继承父模型 deepseek-flash）", captured?.agentOptions?.model !== undefined);
@@ -293,7 +293,7 @@ function check(name: string, cond: boolean) {
   };
   const ctx = makeCtx(start, [{ id: "ghost" }], { ghost: new Error("listModels boom") });
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "ghost" }]);
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   // 路由回执（0.13.34）会在正文后追加 `\n\n[路由回执 …]` 尾段：正文语义不变，断言行首即可。
   check("listModels 抛错时委派仍成功",
     out === "OK" || (typeof out === "string" && out.startsWith("OK\n\n[路由回执")));
@@ -310,7 +310,7 @@ function check(name: string, cond: boolean) {
   };
   const ctx = makeCtx(start, [{ id: "empty-provider" }], { "empty-provider": [] });
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "empty-provider", maxTokens: 1234 }]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("空目录 → 不传 model", captured?.agentOptions?.model === undefined);
   check("maxTokens 仍被保留", captured?.agentOptions?.maxTokens === 1234);
 }
@@ -336,13 +336,13 @@ function check(name: string, cond: boolean) {
 
   // ① provider + model + reasoningEffort：全部传给子代理
   let tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "p1", model: "m1", reasoningEffort: "low" }]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("provider/model/reasoningEffort 同时传递",
     captured?.agentOptions?.provider === "p1" && captured?.agentOptions?.model === "m1" && captured?.agentOptions?.reasoningEffort === "low");
 
   // ② 只配 reasoningEffort（不配 provider/model）→ 交出部分 options，provider/model 由 DSH 继承父会话
   tool = createDelegateTool(ctx, () => [{ name: "co-explorer", reasoningEffort: "high" }]);
-  await tool.execute({ skill: "co-explorer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-explorer", prompt: "任务", background: false }, makeExec());
   check("只配 reasoningEffort → agentOptions = { reasoningEffort }",
     JSON.stringify(captured?.agentOptions) === JSON.stringify({ reasoningEffort: "high" }));
   check("只配强度时不写入 provider/model 键",
@@ -350,7 +350,7 @@ function check(name: string, cond: boolean) {
 
   // ③ 目标模型不支持该档位 → fail-soft 丢弃强度 + 告警，委派照常成功
   tool = createDelegateTool(ctx, () => [{ name: "co-planner", provider: "p1", model: "m2", reasoningEffort: "low" }]);
-  const outUnsupported = await tool.execute({ skill: "co-planner", prompt: "任务" }, makeExec());
+  const outUnsupported = await tool.execute({ skill: "co-planner", prompt: "任务", background: false }, makeExec());
   check("模型无 reasoning 元数据 → 丢弃强度但保留 provider/model",
     (outUnsupported === "OK"
       || (typeof outUnsupported === "string" && outUnsupported.startsWith("OK\n\n[路由回执")))
@@ -360,35 +360,35 @@ function check(name: string, cond: boolean) {
 
   // ④ 档位不在模型 efforts 里 → 同样丢弃
   tool = createDelegateTool(ctx, () => [{ name: "co-oracle", provider: "p1", model: "m1", reasoningEffort: "ultra" }]);
-  await tool.execute({ skill: "co-oracle", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-oracle", prompt: "任务", background: false }, makeExec());
   check("档位不在 efforts 列表 → 丢弃强度", captured?.agentOptions?.reasoningEffort === undefined);
 
   // ⑤ 目录查询抛错（无法判定）→ 放行，不因查询失败丢用户配置
   tool = createDelegateTool(ctx, () => [{ name: "co-oracle", provider: "p1", model: "m3", reasoningEffort: "high" }]);
-  await tool.execute({ skill: "co-oracle", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-oracle", prompt: "任务", background: false }, makeExec());
   check("resolveModelInfo 抛错 → 强度照传（fail-open）", captured?.agentOptions?.reasoningEffort === "high");
 
   // ⑥ 空串 / 纯空白 = 未配置（设置页清空字段会写回 ""）
   tool = createDelegateTool(ctx, () => [{ name: "co-fixer", reasoningEffort: "" }, { name: "co-explorer", reasoningEffort: "   " }]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   // 归一化（normalizeReasoningEffort）把空串/纯空白折成 undefined；co-fixer 无分层默认
   // （2026-09 起实施类不再设 maxTokens 上限，完全继承 provider 默认），也未配 provider，
   // 故最终不交出任何 agentOptions 字段。
   check("空串 reasoningEffort 归一为未配置（不传 reasoningEffort 键）",
     !("reasoningEffort" in (captured?.agentOptions ?? {})));
-  await tool.execute({ skill: "co-explorer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-explorer", prompt: "任务", background: false }, makeExec());
   check("纯空白 reasoningEffort 归一为未配置（回落到分层默认 low，不把空白串传给 DSH）",
     captured?.agentOptions?.reasoningEffort === "low");
 
   // ⑦ provider 配了但不可用 + 配了强度 → 连强度一起继承（保守，避免父模型不支持的硬失败）
   tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "not-available", reasoningEffort: "low" }]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("provider 不可用 → 不传 agentOptions（强度一并忽略）", captured?.agentOptions === undefined);
   check("provider 不可用时记录强度被忽略的告警", warns.some(w => w.includes("一并忽略")));
 
   // ⑧ maxTokens 与强度并存（既有覆盖不回归）
   tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "p1", model: "m1", maxTokens: 900, reasoningEffort: "high" }]);
-  await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("maxTokens 与 reasoningEffort 同时保留",
     captured?.agentOptions?.maxTokens === 900 && captured?.agentOptions?.reasoningEffort === "high");
 
@@ -401,14 +401,14 @@ function check(name: string, cond: boolean) {
   });
   tool = createDelegateTool(ctx, () => []);
   captured = null;
-  await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  await tool.execute({ skill: "co-explorer", prompt: "查证", background: false }, exec);
   check("父模型不支持 low 时探索者仍然被派发，不沿用创建时的模型",
     captured !== null && captured.agentOptions === undefined);
   currentModel = "m1";
-  await tool.execute({ skill: "co-explorer", prompt: "再次查证" }, exec);
+  await tool.execute({ skill: "co-explorer", prompt: "再次查证", background: false }, exec);
   check("切回支持 low 的父模型时保留探索档位", captured?.agentOptions?.reasoningEffort === "low");
   tool = createDelegateTool(ctx, () => [{ name: "co-explorer", reasoningEffort: "ultra" }]);
-  const unsupported = await tool.execute({ skill: "co-explorer", prompt: "查证" }, exec);
+  const unsupported = await tool.execute({ skill: "co-explorer", prompt: "查证", background: false }, exec);
   check("显式指定了父模型不支持的强度时，委派继续且回执说明原因",
     captured?.agentOptions === undefined && String(unsupported).includes("不支持推理强度 ultra"));
 }
@@ -437,7 +437,7 @@ function check(name: string, cond: boolean) {
   check("桩里提供 startActivation", typeof (ctx as any).subagents.startActivation === "function");
 
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "deepseek-official", model: "m1" }]);
-  const out = await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("delegate 正常返回结果",
     out === "0.2.1 完成" || (typeof out === "string" && out.startsWith("0.2.1 完成\n\n[路由回执")));
   check("spawn 次数 = 1", spawnCount === 1);
@@ -479,7 +479,7 @@ function check(name: string, cond: boolean) {
 
   const tool = createDelegateTool(ctx, () => []);
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("老运行时抛错而非静默返回", !!err);
   check("错误信息点名 startActivation 缺失", String(err?.message ?? "").includes("startActivation"));
   check("未调用 start（不回退静默降级）", spawnCount === 0 && rawRequests.length === 0);
@@ -490,7 +490,7 @@ function check(name: string, cond: boolean) {
   console.log("===== 用例 14：缺 subagents 服务时 fail loud =====");
   const tool = createDelegateTool({ llm: { listProviders: () => [] } } as any, () => []);
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   check("缺 subagents 抛错", !!err);
   check("错误信息点名 startSubagentRun 需要 subagents 服务",
     String(err?.message ?? "").includes("startSubagentRun requires the subagents service"));
@@ -511,7 +511,7 @@ function check(name: string, cond: boolean) {
   });
   const tool = createDelegateTool(makeCtx(start), () => [], { delegateRetry: { maxRetries: 0 } });
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   const msg = String(err?.message ?? "");
   check("抛错", !!err);
   // 新契约：人话错误 = 公开原文本身（本例宿主诊断原文 DIAG）；不再套 generic 模板。
@@ -531,7 +531,7 @@ function check(name: string, cond: boolean) {
   });
   const tool2 = createDelegateTool(makeCtx(startNoDiag), () => [], { delegateRetry: { maxRetries: 0 } });
   let err2: any = null;
-  try { await tool2.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err2 = e; }
+  try { await tool2.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err2 = e; }
   check("无 diagnostic 时消息不含 diagnostic 字样", !String(err2?.message ?? "").includes("diagnostic"));
   check("无 diagnostic 时 cause 不含该字段", err2?.cause?.diagnostic === undefined);
 }
@@ -550,7 +550,7 @@ function check(name: string, cond: boolean) {
   });
   const tool = createDelegateTool(makeCtx(start), () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1 } });
   let err: any = null;
-  try { await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec()); } catch (e) { err = e; }
+  try { await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec()); } catch (e) { err = e; }
   // 若 diagnostic 被拼进 lastReason，RETRYABLE.has("aborted; diagnostic: ...") 会为 false → 不重试
   check("aborted + diagnostic 仍按可重试处理（cause.retries === 1）", err?.cause?.retries === 1);
   check("cause.stopReason 保持纯 aborted", err?.cause?.stopReason === "aborted");

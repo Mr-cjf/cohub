@@ -92,7 +92,7 @@ async function runDelegate(options: CtxOptions & { routes: SkillRouteConfig[]; s
   const { ctx, spawned } = makeStubCtx(options);
   const tool: any = createDelegateTool(ctx, () => options.routes);
   const text: string = await tool.execute(
-    { skill: options.skill ?? "co-fixer", prompt: "测试任务" },
+    { skill: options.skill ?? "co-fixer", prompt: "测试任务", background: false },
     makeExec(),
   );
   return { text, agentOptions: spawned[0]?.agentOptions, spawns: spawned.length };
@@ -104,7 +104,7 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
   const envelopes: any[] = [];
   const tool: any = createDelegateBatchTool(ctx, () => options.routes, {});
   const text: string = await tool.execute(
-    { tasks: options.tasks },
+    { tasks: options.tasks, background: false },
     {
       agent: { id: "p-route-degrade", session: { header: makeSessionHeader({ delegationDepth: 0 }) } },
       signal: new AbortController().signal,

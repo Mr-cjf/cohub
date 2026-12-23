@@ -2,6 +2,17 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.17.0] - 2026-12-23
+
+本版把后台委派与 `delegate_control` 固定为默认能力，移除两个配置开关。**破坏性变更**：省略 `background` 的委派默认后台提交。
+
+### 变更（含破坏性变更）
+
+- **破坏性变更：后台委派默认启用。** `delegate_batch`（内部单发实现 `delegate` 同规则）省略 `background` 时一律后台提交：每个合法 task 各自注册独立后台 job 并立即返回 `submitted` + 各自 `jobId`；显式 `background: true` 同后台；显式 `background: false` 仍前台内联等待。后台判定不再按角色 / `defaultFor`，也不再读取 `delegateBackground.enabled` / `delegateBackground.defaultFor`。迁移：需要同步等结果请显式传 `background: false`。
+- **`delegate_control` 默认可见可用，无需开关。** 工具始终注册；非子代理会话（主代理 / 纯调度队长）默认可见并可调用，子代理按角色 / 会话判定仍不可见、不可执行。`delegateControl.enabled` 配置键与 `isDelegateControlEnabled` 读取逻辑已删除。
+- 配置键 `delegateBackground` 与 `delegateControl` 已从 `Config`、`CohubSettingsSchema` 移除，配置里残留的旧键不再读取（不报错、不生效）。
+- 保留：显式 `background` 参数；`delegate_batch` 后台提交失败逐项返回 error、不回退前台；内部单发 `delegate` 仅在运行体尚未启动时丢弃草稿回退前台，运行体已启动时不重复派发并报错。`delegate_control` 的 `pause` / `resume` 语义不变（仍受宿主能力门控，宿主不支持时返回 `CAPABILITY_UNAVAILABLE`）。
+
 ## [0.16.1] - 2026-12-23
 
 本版修复 `delegate_control` 后台控制面的协议缺陷。
