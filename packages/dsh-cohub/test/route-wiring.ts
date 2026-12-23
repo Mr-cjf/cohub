@@ -449,7 +449,9 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   check("provide cohubRouteReceipts 服务", source.includes("ctx.provide(COHUB_ROUTE_RECEIPTS_SERVICE, routeReceipts)"));
   check("dispose 时释放台账", source.includes("ctx.effect(() => () => routeReceipts.dispose(), \"cohub: route-receipts\")"));
   const injected = source.match(/^\s+routeReceipts,\s*$/gm) ?? [];
-  check("两个工具（delegate / delegate_batch）的 options 都注入 routeReceipts", injected.length === 2, injected.length);
+  // 0.16.0：delegate 单发工具已移除，工具面只剩 delegate_batch → 注入点恰 1 处。
+  check("唯一派发工具（delegate_batch）的 options 注入 routeReceipts（delegate 已移除）",
+    injected.length === 1 && !source.includes("createDelegateTool("), injected.length);
   check("批2/3：backgroundTasks / lifecycle / background-notices 的 provide 与 dispose 仍在",
     source.includes("ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks)")
     && source.includes("ctx.effect(() => () => backgroundTasks.dispose(), \"cohub: background-tasks\")")
@@ -468,8 +470,9 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && source.includes("return () => control.dispose();")
     && source.includes("readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl))"));
   const btLines = source.match(/^\s+backgroundTasks,\s*$/gm) ?? [];
-  check("两工具的 options 都注入 backgroundTasks（2 处工具 + 1 处 delegate_control 安装 = 3）且 routeReceipts 恰 2 处",
-    btLines.length === 3 && (source.match(/^\s+routeReceipts,\s*$/gm) ?? []).length === 2, btLines.length);
+  // 0.16.0：1 处 delegate_batch 工具 + 1 处 delegate_control 安装 = 2；routeReceipts 恰 1 处。
+  check("delegate_batch 注入 backgroundTasks（1 处工具 + 1 处 delegate_control 安装 = 2）且 routeReceipts 恰 1 处",
+    btLines.length === 2 && (source.match(/^\s+routeReceipts,\s*$/gm) ?? []).length === 1, btLines.length);
   const root = path.join(here, "..");
   const orchestratorMd = readFileSync(path.join(root, "skills/orchestrator.md"), "utf8");
   const readme = readFileSync(path.join(root, "README.md"), "utf8");

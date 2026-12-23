@@ -28,15 +28,17 @@ function tool(name: string): ToolDefinition {
   };
 }
 
-for (const name of ["delegate", "delegate_batch", "timeline_reply", "cua_run_code", "read", "timeline_unknown"]) {
+for (const name of ["delegate_batch", "timeline_reply", "cua_run_code", "read", "timeline_unknown"]) {
   registry.register(tool(name));
 }
 const original = tool("timeline_read");
 const dispose = registry.register(original);
-assert.deepEqual(registry.getAll(lead).map(t => t.name), ["delegate", "delegate_batch", "timeline_reply", "timeline_read"]);
+assert.deepEqual(registry.getAll(lead).map(t => t.name), ["delegate_batch", "timeline_reply", "timeline_read"]);
 assert.equal(registry.get("cua_run_code", lead), undefined);
 assert.equal(registry.get("timeline_unknown", lead), undefined);
-assert.equal(registry.get("delegate", lead), tools.get("delegate"));
+// 0.16.0：delegate 单发工具已从工具面移除 → 白名单里查不到
+assert.equal(registry.get("delegate", lead), undefined);
+assert.equal(registry.get("delegate_batch", lead), tools.get("delegate_batch"));
 assert.equal(registry.get("timeline_reply", lead), tools.get("timeline_reply"));
 assert.equal(registry.get("timeline_read", child), original);
 assert.equal(registry.get("read", child), tools.get("read"));

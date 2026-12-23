@@ -234,7 +234,8 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
   // 团队通常只加载队长 brief，入口和参数约束不能只写在完整技能里。
   const prefix = leadOnly
     ? persona + "\n\n需要查看附件、查证、修改或验证时，直接把任务派给上面列出的队员。"
-      + "单项用 delegate({skill:队员名,prompt:自包含任务书})，多项独立任务用 delegate_batch({tasks:[{id,skill,prompt},…]})。"
+      + "单项任务也用 delegate_batch：tasks 只放一个元素，如 delegate_batch({tasks:[{skill:队员名,prompt:自包含任务书}]})；"
+      + "多项独立任务一次调用放多个元素（需要时加 id 便于对账，如 {id,skill,prompt}）。"
       + "不要用 skill 加载队员指令，它不会启动子代理。验收每项回执，失败项单独处理，不重复派发已完成项。"
       + "\n多步任务由你维护面板，队员只汇报。Timeline 可用时，按系统提供的 Timeline 任务规划指引使用原生 timeline_* 工具并按其要求收尾，本处不重复其用法；"
       + "仅在 Timeline 不可用且有 todo_write 时用它整表更新。面板参数有误时不要重复同一调用，继续派发或验收。只使用当前可见工具。"
@@ -254,7 +255,7 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
         // 宿主 dsh-tool-subagent 的模型参数 agent_preset 仅在 preset 行配置 allowedAgentPresets
         // 时启用；纯调度队长的组合里没有它，模型省略 → 宿主按「Omit to inherit the parent
         // agent's current preset」复制父组合，而纯调度父没有执行工具 → 空壳子代理。
-        // 因此纯调度队长不注册这两个精确入口，派活统一走 cohub 的 delegate / delegate_batch。
+        // 因此纯调度队长不注册这两个精确入口，派活统一走 cohub 的 delegate_batch（单任务同样如此）。
         ...(leadOnly
           ? []
           : [

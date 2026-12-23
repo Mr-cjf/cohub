@@ -58,7 +58,7 @@ export type DelegateControlAction = (typeof DELEGATE_CONTROL_ACTIONS)[number];
 
 /**
  * M2「开关试用」配置：`delegateControl.enabled` 默认 false。
- * 只控制 delegate_control 工具面对非子代理会话的可见性；不改变 delegate / delegate_batch 的既有行为。
+ * 只控制 delegate_control 工具面对非子代理会话的可见性；不改变 delegate_batch 的既有行为。
  */
 export const DelegateControlConfig = z.object({
   /** 总开关；默认 false（关闭时 delegate_control 对模型不可见，默认行为逐字不变） */
@@ -653,7 +653,7 @@ export async function executeDelegateControl(
 // ── 工具定义 + 可见性安装 ────────────────────────────────────────────────────
 
 const DESCRIPTION = [
-  "后台任务控制面（delegate_control）：查看并控制本会话经 delegate / delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
+  "后台任务控制面（delegate_control）：查看并控制本会话经 delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
   "【每个新用户轮先发现】每收到一条新的用户消息（新的一轮）时，先调用 delegate_control({action:\"list\"}) 查看本会话仍活跃的后台任务（默认只列未终态；includeTerminal:true 含终态），再决定是否 status / steer / cancel；不要沿用上一轮记忆里的 jobId。",
   "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
   "【动作】",
@@ -679,7 +679,7 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
         description: "操作：list（列出后台任务，含新用户轮发现）| status（单任务状态）| steer（给运行中子代理追加方向）| pause | resume（受能力门控，当前宿主恒拒 CAPABILITY_UNAVAILABLE）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
       },
       taskId: { type: "string", description: "后台任务 id（status / steer / pause / resume / cancel 单任务时用；来自 list 或 status 结果）" },
-      jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / steer / pause / resume / cancel 单任务；来自 delegate / delegate_batch 的后台回执）" },
+      jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / steer / pause / resume / cancel 单任务；来自 delegate_batch 的后台回执）" },
       batchId: { type: "string", description: "批次 id：cancel 整批或成员取消时必填；list 时可按批次过滤；不能与 taskId 同时用于 cancel" },
       itemId: { type: "string", description: "批次成员 id：与 batchId 同用，cancel 只取消该成员；list 时可按成员过滤" },
       message: { type: "string", description: "steer 的新方向消息（非空；只对 running 且已绑定子代理的后台任务生效）" },

@@ -123,11 +123,11 @@ check("每档 deny 非空且无重复",
     return deny.length > 0 && new Set(deny).size === deny.length;
   }));
 check("只读档位裁掉 write / edit / shell 与再委派",
-  ["write", "edit", SHELL_TOOL, "delegate", "delegate_batch", "subagent", "subagent_fork"]
+  ["write", "edit", SHELL_TOOL, "delegate_batch", "subagent", "subagent_fork"]
     .every((tool) => TIER_TOOLS.ro.deny.includes(tool) && TIER_TOOLS["ro-net"].deny.includes(tool)));
 check("写类档位保留 write / edit，仅裁再委派与工作树",
   ["write", "edit"].every((tool) => !TIER_TOOLS["rw-shell"].deny.includes(tool))
-  && ["delegate", "delegate_batch", "subagent", "subagent_fork", "create_worktree", "workflow"]
+  && ["delegate_batch", "subagent", "subagent_fork", "create_worktree", "workflow"]
     .every((tool) => TIER_TOOLS["rw-shell"].deny.includes(tool)));
 // 批次 2 修正：rw 档不裁 shell —— 以接线前 delegate.ts 的 WRITE_DENY 为基准（co-designer 旧行为
 // 的 deny 列表里没有 shell），「无 shell」由 preset 层保证。因此这里断言的是「rw 与 rw-shell

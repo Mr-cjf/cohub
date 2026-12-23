@@ -20,12 +20,11 @@ import { COHUB_SKILLS } from "./skills";
 import { renderLeadSection } from "./roles.ts";
 import { CUSTOM_ROLE_POLL_MS, createCustomSkillRegistry } from "./custom-skills.ts";
 import { createCouncilTool } from "./council";
-import { createDelegateTool } from "./delegate";
 import { createDelegateBatchTool } from "./delegate_batch.ts";
 // 内核生命周期服务（T2）：版本化公开服务 cohubLifecycle —— 只发布委派生命周期事件与只读配置快照。
 // 内核不再内联办公室：办公室等可选功能由外部插件经 ctx.inject(["cohubLifecycle"], …) 订阅。
 import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts";
-// 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate / delegate_batch 的后台任务登记与控制面。
+// 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate_batch 的后台任务登记与控制面。
 import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
 import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
 // 整合接线 a：路由回执台账（cohubRouteReceipts）——按 taskId+attempt / dispatchId 对回执做准入与新旧判定。
@@ -96,7 +95,7 @@ const Councillor = z.object({
   prompt: z.string(),
 });
 
-/** 单个 skill 的路由配置（delegate 工具使用） */
+/** 单个 skill 的路由配置（delegate_batch 使用） */
 const SkillRoute = z.object({
   name: z.string(),
   provider: z.string(),
@@ -140,7 +139,7 @@ const SkillRoute = z.object({
  *
  * 定位：内置角色（co-orchestrator + 各专职代理，见 src/skills.ts）之外的**用户自带角色**，
  * 让用户在 profile patch 里声明「某个名字 + 该角色干什么 + 用哪些工具」，
- * 由后续批次的注册逻辑映射为一个可被 delegate({ skill }) 引用的 runtime skill。
+ * 由后续批次的注册逻辑映射为一个可被 delegate_batch({ tasks: [{ skill }] }) 引用的 runtime skill。
  *
  * **工具与模型解耦**：`tools`（自由绑定工具插件 id）优先于 `tier`（快捷组合）；
  * 角色专属模型由 `Config.skills` 的路由（按角色名匹配）单独配置，不放在这里。
@@ -165,7 +164,7 @@ const SkillRoute = z.object({
  * （内置角色表 / 已注册技能目录），由后续批次的注册逻辑负责。
  */
 const CustomRole = z.object({
-  /** 角色名：kebab-case，未来作为 delegate({ skill }) 的取值 */
+  /** 角色名：kebab-case，未来作为 delegate_batch 子任务 skill 的取值 */
   name: z
     .string()
     .pattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
@@ -382,8 +381,8 @@ const ResultBudgetConfig = z.object({
   warnMessageTokens: z.number().default(DEFAULT_CONTEXT_WARN_TOKENS),
 }).default({});
 
-/** delegate 后台 job 模式（background delegate）：默认关闭 = 完全保持前台同步行为。
- *  开启后 delegate spawn 完子代理即把这次运行注册为 DSH 后台 job 并**立即返回 jobId**，
+/** 委派后台 job 模式（background delegation，delegate_batch 的显式/配置驱动后台共用）：默认关闭 = 完全保持前台同步行为。
+ *  开启后 delegate_batch 提交完子代理即把这次运行注册为 DSH 后台 job 并**立即返回 jobId**，
  *  主代理默认等完成通知，缺正文再非阻塞读一次 job_output；
  *  等待期间可以并行推进其他工作。jobs 服务不可用 / start() 拒绝时自动降级回前台同步，
  *  降级对该次调用完全透明（绝不因后台不可用而失败）。
@@ -405,7 +404,7 @@ const ToolFilterConfig = z.object({
 
 /** 子代理独立精简 preset（按 skill 映射 cohub-subagent-readonly / cohub-subagent-write）。
  *  默认开启：子代理不再继承父 preset co-orchestrator（省下每子代理 ≈2.4k tokens 的
- *  错位人设），工具表也不再带 delegate / subagent / workflow 等委派类工具。
+ *  错位人设），工具表也不再带 delegate_batch / subagent / workflow 等委派类工具。
  *  preset 缺失或挂载失败时自动降级为「继承父 preset」，绝不阻断委派。 */
 const DelegateSubagentPresetConfig = z.object({
   /** 总开关；默认 true。设为 false = 回到子代理完整继承父 preset 的旧行为 */
@@ -462,7 +461,7 @@ export const Config = z.object({
   councilTimeoutMs: z.number().default(COUNCIL_TIMEOUT_MS),
   /** 子代理 provider（spawn 为内置进程内后端） */
   councilProvider: z.string().default("spawn"),
-  /** skill 路由表（delegate 工具）：按 skill 名覆盖 provider/model/maxTokens/reasoningEffort，缺省继承父模型。
+  /** skill 路由表（delegate_batch）：按 skill 名覆盖 provider/model/maxTokens/reasoningEffort，缺省继承父模型。
    *  角色专属模型即由此配置（按角色名给一条路由，如 { name: my-auditor, provider, model }），
    *  与 customRoles(工具绑定) 解耦；不配 provider/model 时只覆盖推理强度，provider/model 仍继承父会话。
    *  volatile：DSH 0.2 起由 Loader 按活动 profile entry id 投影为设置页可编辑字段，
@@ -494,7 +493,7 @@ export const Config = z.object({
   /** 子代理结果预算（P1-3）：单次/批单任务/批总量上限与总开关；默认值即生效。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   resultBudget: volatileSchema(ResultBudgetConfig),
-  /** delegate 后台 job 模式：默认关闭；开启后 delegate 立即返回 jobId，主代理默认等待完成通知。
+  /** 委派后台 job 模式：默认关闭；开启后 delegate_batch 立即返回 jobId，主代理默认等待完成通知。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   delegateBackground: volatileSchema(DelegateBackgroundConfig),
   /** delegate_control 控制面开关（批5 / M2「开关试用」）：默认关闭。
@@ -502,7 +501,7 @@ export const Config = z.object({
    *  对模型不可见、不进 schema、不可执行；现有默认工具面与行为逐字不变（仍前台、仍按既有配置）。
    *  开启：对非子代理会话（主代理 / 纯调度队长）暴露 delegate_control（list/status/steer/pause/resume/cancel），
    *  由 cohubBackgroundTasks 服务执行；pause/resume 仍集中由 native-capabilities 门控（rc.4 恒返
-   *  CAPABILITY_UNAVAILABLE）。本开关不改变 delegate / delegate_batch 的委派与后台提交判定
+   *  CAPABILITY_UNAVAILABLE）。本开关不改变 delegate_batch 的委派与后台提交判定
    *  （仍由 delegateBackground 与显式 background 参数决定）。
    *  volatile：设置页可改、热生效（when / include 每次读取开关快照）。 */
   delegateControl: volatileSchema(DelegateControlConfig),
@@ -531,7 +530,7 @@ export const Config = z.object({
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。
    *  「该 id 必须存在于 teams」的检查在运行时（schema 只能表达 string）。 */
   /** 250K 自动上下文预算（用户本轮授权）：父会话当前输入（含 cached / 投影）≥ cap 时 pre-step 自动压缩，
-   *  委派前统一准入（delegate / delegate_batch 单发、批发、前台、后台共用一个 assert）。
+   *  委派前统一准入（delegate_batch 单任务、批发、前台、后台共用一个 assert）。
    *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
   delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
   /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
@@ -772,7 +771,7 @@ export function apply(ctx: any, config: any) {
     }
   }
 
-// ④ delegate 工具（核心）：按 skill 名路由到配置的 provider/model 并委派专职代理
+// ④ delegate_batch 工具（核心，0.16.0 起唯一派发入口）：按 skill 名路由到配置的 provider/model 并委派专职代理（单任务用 tasks 单元素）
   //    始终注册，不依赖 councillors 是否配置。路由表可由 DSH 0.2 设置页（按活动 profile entry
   //    id 投影的 volatile 字段）实时修改，组合层（cordis.patch.yml 的 skills）作为初始值。
   // DSH 0.2 语义：Config 的 skills/schedule/delegateRetry 是 .volatile() 字段，apply 收到的是
@@ -896,37 +895,11 @@ export function apply(ctx: any, config: any) {
   // get(name, false) 不走 inject 强校验，缺失返回 undefined，于是我们落到自己的明确错误。
   const subagentsService = ctx.reflect?.get?.('subagents', false);
   if (!subagentsService) {
-    throw new Error("cohub: delegate tool requires the subagents service (@deepseek-ai/dsh-subagent)");
+    throw new Error("cohub: delegate_batch tool requires the subagents service (@deepseek-ai/dsh-subagent)");
   }
-  // 注册段保持「配置对象直接内联在 register 调用里」的原形式（B 基线写法）：
-  // 抽成局部变量不会改变运行时语义，但会让源码级接线断言（配置必须与注册同段）失效，
-  // 且容易在后续改动中漏掉某个字段 —— observer 是内核生命周期服务（不再创建办公室 store）。
-  ctx.tools.register(createDelegateTool(ctx, () => currentSkills(), {
-    delegateEnvContract: config.delegateEnvContract,
-    delegateRetry: config.delegateRetry,
-    envSignatures: config.envSignatures,
-    toolFilter: config.toolFilter,
-    delegateSubagentPreset: config.delegateSubagentPreset,
-    // 角色池与字段级覆盖：不传这两项时 delegate 内部的 resolveSkillSnapshot /
-    // resolveSkillToolFilter / resolveSkillAgentPreset 永远看不到 customRoles 与 roleOverrides，
-    // 于是「co-fixer 覆盖成 ro」只改了提示词、preset 仍挂写类组合（权限错配的根因）。
-    // 与 currentSkills() 同源：注册时取一次快照，保持与既有 volatile 字段一致的读法。
-    customRoles: readVolatile(config.customRoles),
-    roleOverrides: readVolatile(config.roleOverrides),
-    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
-    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
-    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
-    delegationContextBudget: config.delegationContextBudget,
-    // 内核生命周期事件：只搬运事件，绝不改变派发 / 取消语义（观察者由外部插件订阅）。
-    observer: lifecycle.observer,
-    // 批2：后台任务控制表（提交前 taskId → jobId → childSessionId 绑定；取消/终态结算统一入口）。
-    backgroundTasks,
-    // 整合接线 a：路由回执台账（回执按 taskId+attempt / dispatchId 入账；观测设施，异常不影响派发）。
-    routeReceipts,
-  }, () => currentSettings()));
-
-  // ④c delegate_batch 工具（批量并行委派）：一次调用并行启动多个子代理
-  //    复用 delegate 的共享函数（skill 匹配、路由、契约注入），跳过 stalled 和重试。
+  // ④c delegate_batch 工具（批量并行委派：0.16.0 起唯一派发入口，单任务用 tasks 单元素）：
+  //    一次调用并行启动多个子代理；复用 delegate.ts 的共享实现（skill 匹配、路由、契约注入），
+  //    跳过 stalled 和重试。
   //    始终注册，不依赖任何可选配置。
   ctx.tools.register(createDelegateBatchTool(ctx, () => currentSkills(), {
     delegateEnvContract: config.delegateEnvContract,
@@ -934,8 +907,8 @@ export function apply(ctx: any, config: any) {
     envSignatures: config.envSignatures,
     toolFilter: config.toolFilter,
     delegateSubagentPreset: config.delegateSubagentPreset,
-    // 同 delegate：批量路径的 skill 快照 / toolFilter / agentPreset 读的也是这两项，
-    // 漏传会让同一角色在单发与批量之间得到两份不同的有效权限。
+    // 同一份口径：批量路径的 skill 快照 / toolFilter / agentPreset 读的也是这两项，
+    // 漏传会让同一角色在不同调用之间得到两份不同的有效权限。
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
     // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
@@ -972,7 +945,7 @@ export function apply(ctx: any, config: any) {
   //    · 不接收模型自报路径：workspace 由 workingDirectory 服务 / 会话 header 的可信 cwd 决定。
   ctx.effect(() => {
     // ⑤ Graphify「查代码优先」短提示的开关来源：与工具共用同一份 volatile 配置，
-    //   单发（delegate）与批发（delegate_batch）经 buildDelegatePrompt 共用同一条拼接路径，
+    //   委派（delegate_batch）经 buildDelegatePrompt 共用同一条拼接路径，
     //   故不需要在批发工具里再判定一次（见 src/graphify-guidance.ts）。
     setGraphifyGuidanceEnabledSource(() => readVolatile(config.graphify).enabled === true);
     const graphTools = installGraphifyTools(ctx, () => readVolatile(config.graphify));
@@ -990,7 +963,7 @@ export function apply(ctx: any, config: any) {
 
   // ⑤ council_session 工具（M4）：配置了 councillors 时注册
   if ((config.councillors ?? []).length > 0) {
-    // 防御性检测：同上一处（delegate 工具）。cordis:include 等包装 loader 可能剥离 inject，
+    // 防御性检测：同上一处（委派工具）。cordis:include 等包装 loader 可能剥离 inject，
     // 直接读 ctx.subagents 会抛 cordis 框架错误；用 reflect.get 走非强校验通道。
     if (!ctx.reflect?.get?.('subagents', false)) {
       throw new Error("cohub: council tool requires the subagents service (@deepseek-ai/dsh-subagent)");
@@ -1000,7 +973,7 @@ export function apply(ctx: any, config: any) {
         councillors: config.councillors,
         councilTimeoutMs: config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS,
         councilProvider: config.councilProvider ?? "spawn",
-        // T3：councillor 父组合判定与 delegate 共用同一份快照（否则团队型纯调度父被判成 exec）
+        // T3：councillor 父组合判定与委派工具共用同一份快照（否则团队型纯调度父被判成 exec）
         parentSnapshot: () => currentSettings(),
       },
       ctx,

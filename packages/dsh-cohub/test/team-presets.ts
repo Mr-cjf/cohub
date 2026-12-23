@@ -123,7 +123,7 @@ for (const team of [defs1[0], defs1[1], sample]) {
   const excluded = team.plugins.find((line: any) => line.id === "tool-skill").config.excludedSkills;
   check(`${team.id} 队长直接委派，队员不能被当作普通技能加载`,
     team.plugins.some((line: any) => line.name === "dsh-cohub/lead-tools")
-    && prefix.includes("delegate({skill:") && prefix.includes("delegate_batch({tasks:")
+    && prefix.includes("delegate_batch({tasks:")
     && ["co-fixer", "co-explorer", "co-writer"].every(name => excluded.includes(name))
     && !excluded.includes("co-orchestrator"));
 }

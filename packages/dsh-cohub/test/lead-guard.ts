@@ -176,7 +176,7 @@ function makePluginCtx(presetId: string | undefined) {
   check("白名单无通配 / 无前缀许可（不含 * / mcp__ / cohub_）",
     [...allow].every(name => !name.includes("*") && !name.startsWith("mcp__") && !name.startsWith("cohub_")));
   for (const name of [
-    "delegate", "delegate_batch", "delegate_control", ...panelTools, "skill", "ask_user_question",
+    "delegate_batch", "delegate_control", ...panelTools, "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
     "workflow", "ralph", "present",
@@ -185,14 +185,14 @@ function makePluginCtx(presetId: string | undefined) {
     check("调度类工具在白名单：" + name, allow.has(name));
   // 联网检索：主代理**不得**亲自联网（查事实是 co-librarian 的本职）。三处必须同时成立：
   // ① 不在白名单（restrict 会把它裁掉）；② isSchedulerToolName 为 false（dispatch 守卫会拒）；
-  // ③ 拒绝文案明确指向 delegate → co-librarian（模型知道下一步该派谁）。
+  // ③ 拒绝文案明确指向 delegate_batch → co-librarian（模型知道下一步该派谁）。
   for (const name of LEAD_DENIED_WEB_TOOL_NAMES) {
     check("联网工具不在白名单：" + name, !allow.has(name));
     check("isSchedulerToolName(" + name + ") → false", isSchedulerToolName(name) === false);
     check("isSchedulerToolName 对带空白的 " + name + " 也不放行", isSchedulerToolName(" " + name + " ") === false);
     const reason = leadDenyReason(name);
     check("拒绝文案指向 delegate → co-librarian：" + name,
-      reason.includes("delegate") && reason.includes("co-librarian") && reason.includes("联网"));
+      reason.includes("delegate_batch") && reason.includes("co-librarian") && reason.includes("联网"));
     check("拒绝文案不再退化为通用「不在调度白名单内」：" + name, !reason.includes("不在调度白名单内"));
   }
   check("联网拒绝名单恰好是 web_search / web_fetch",
@@ -212,7 +212,7 @@ function makePluginCtx(presetId: string | undefined) {
     check("isSchedulerToolName 对带空白的 " + name + " 也不放行", isSchedulerToolName(" " + name + " ") === false);
     const reason = leadDenyReason(name);
     check("拒绝文案指向 delegate → co-explorer / co-fixer：" + name,
-      reason.includes("delegate") && reason.includes("co-explorer") && reason.includes("co-fixer"));
+      reason.includes("delegate_batch") && reason.includes("co-explorer") && reason.includes("co-fixer"));
     check("拒绝文案说明分工「只读排查 → 写入才升级」：" + name,
       reason.includes("只读排查") && reason.includes("写入"));
     check("拒绝文案不再退化为通用「不在调度白名单内」：" + name, !reason.includes("不在调度白名单内"));
@@ -228,7 +228,7 @@ function makePluginCtx(presetId: string | undefined) {
   check("会话检索工具同时登记在执行黑名单（诊断日志能点出被裁掉的 session_* 工具）",
     LEAD_DENIED_SESSION_TOOL_NAMES.every(name => deny.has(name)));
   check("委派 / 结果 / todo 等调度能力不受会话工具收窄影响",
-    ["delegate", "delegate_batch", "todo_write", "skill", "job_list", "job_output", "ask_user_question"]
+    ["delegate_batch", "todo_write", "skill", "job_list", "job_output", "ask_user_question"]
       .every(name => allow.has(name) && isSchedulerToolName(name)));
   check("兄弟 / 子代理不因本清单被裁（清单只约束主代理白名单，不含 co-* 工具名）",
     LEAD_DENIED_SESSION_TOOL_NAMES.every(name => !name.startsWith("co-")));
@@ -237,8 +237,8 @@ function makePluginCtx(presetId: string | undefined) {
   for (const name of ["subagent", "subagent_fork"]) {
     check("原生创建入口不在白名单：" + name, !allow.has(name));
     check("isSchedulerToolName(" + name + ") → false（非通配，精确拒绝）", isSchedulerToolName(name) === false);
-    check("拒绝文案引导 delegate / delegate_batch：" + name,
-      leadDenyReason(name).includes("delegate") && leadDenyReason(name).includes("纯调度"));
+    check("拒绝文案引导 delegate_batch：" + name,
+      leadDenyReason(name).includes("delegate_batch") && leadDenyReason(name).includes("纯调度"));
   }
   check("子代理管理控制仍在白名单（list_agents / interrupt_agent）",
     allow.has("list_agents") && allow.has("interrupt_agent") && allow.has("list_subagent_models"));
@@ -247,7 +247,7 @@ function makePluginCtx(presetId: string | undefined) {
     LEAD_DENIED_TRANSPORT_TOOL_NAMES.includes("run_code")
     && LEAD_DENIED_TRANSPORT_TOOL_NAMES.every(name => !allow.has(name)));
   check("isSchedulerToolName(todo_write) → true", isSchedulerToolName("todo_write") === true);
-  check("isSchedulerToolName(delegate) → true", isSchedulerToolName("delegate") === true);
+  check("isSchedulerToolName(delegate) → false（0.16.0 移除的单发工具）", isSchedulerToolName("delegate") === false);
   check("isSchedulerToolName(run_code) → false（PTC 传输不是调度工具）",
     isSchedulerToolName("run_code") === false);
   check("isSchedulerToolName 对带空白的 run_code 也不放行", isSchedulerToolName(" run_code ") === false);
@@ -268,8 +268,8 @@ function makePluginCtx(presetId: string | undefined) {
     check("白名单不含 read / write / grep / pwsh",
       !(calls[0]?.allow ?? []).includes("read") && !(calls[0]?.allow ?? []).includes("write")
       && !(calls[0]?.allow ?? []).includes("grep") && !(calls[0]?.allow ?? []).includes("pwsh"));
-    check("白名单含 delegate / delegate_batch / todo_write / skill",
-      ["delegate", "delegate_batch", "todo_write", "skill"].every(n => (calls[0]?.allow ?? []).includes(n)));
+    check("白名单含 delegate_batch / todo_write / skill",
+      ["delegate_batch", "todo_write", "skill"].every(n => (calls[0]?.allow ?? []).includes(n)));
     check("施加成功后挂上 dispatch 守卫", guards.length === 1);
   }
   for (const scope of ["global", "inherited"]) {
@@ -280,13 +280,13 @@ function makePluginCtx(presetId: string | undefined) {
       round++;
       seen.push(filter);
       if (round === 1) {
-        throw new Error(`tools.restrict() names unknown ${scope} tools "delegate_batch", "ralph"; known ${scope} tools: delegate, todo_write, skill, read`);
+        throw new Error(`tools.restrict() names unknown ${scope} tools "delegate_batch", "ralph"; known ${scope} tools: todo_write, skill, read`);
       }
     });
     applyLeadToolRestriction(agent);
     check(`${scope} 被拒后自愈重试成功（restrict 共调用 2 次）`, round === 2);
-    check(`${scope} 重试的 allow 是与可裁清单的交集（仅 delegate/todo_write/skill）`,
-      JSON.stringify((seen[1]?.allow ?? []).slice().sort()) === JSON.stringify(["delegate", "skill", "todo_write"]));
+    check(`${scope} 重试的 allow 是与可裁清单的交集（仅 todo_write/skill）`,
+      JSON.stringify((seen[1]?.allow ?? []).slice().sort()) === JSON.stringify(["skill", "todo_write"]));
   }
   for (const scope of ["global", "inherited"]) {
     // 交集为空 = 本 scope 没有任何白名单工具 → **仍须下发 { allow: [] }** 全裁继承层
@@ -296,7 +296,7 @@ function makePluginCtx(presetId: string | undefined) {
       round++;
       seen.push(filter);
       if (round === 1) {
-        throw new Error(`tools.restrict() names unknown ${scope} tool "delegate"; known ${scope} tools: (none)`);
+        throw new Error(`tools.restrict() names unknown ${scope} tool "delegate_batch"; known ${scope} tools: (none)`);
       }
     });
     let thrown: any;
@@ -346,7 +346,8 @@ function makePluginCtx(presetId: string | undefined) {
     check("guard(mcp__x__y) 返回拒绝原因", typeof guard?.({ name: "mcp__x__y" }) === "string");
     check("guard(browser_click) 返回拒绝原因", typeof guard?.({ name: "browser_click" }) === "string");
     check("guard(todo_write) 放行", guard?.({ name: "todo_write" }) === undefined);
-    check("guard(delegate) 放行", guard?.({ name: "delegate" }) === undefined);
+    check("guard(delegate_batch) 放行", guard?.({ name: "delegate_batch" }) === undefined);
+    check("guard(delegate) 被拒（0.16.0 移除的单发工具不在白名单）", typeof guard?.({ name: "delegate" }) === "string");
     let runCodeExecuted = 0;
     const runCodeReason = guard?.({ name: "run_code" });
     if (runCodeReason === undefined) runCodeExecuted++;
@@ -486,7 +487,7 @@ function makePluginCtx(presetId: string | undefined) {
   await tick();
   await tick();
   const globalToolNames = ["read", "write", "edit", "bash", "pwsh", "mcp__demo__search", "browser_click",
-    "delegate", "delegate_batch", "todo_write", "skill", "ask_user_question",
+    "delegate_batch", "todo_write", "skill", "ask_user_question",
     // 宿主全局注册的会话检索工具：主代理视图必须被裁掉，兄弟 agent 不受影响
     "session_search", "session_event_search", "session_event_read", "session_event_trace", "session_trace"];
   for (const name of globalToolNames) (ctx as any).tools.register(mkTool(name));
@@ -523,8 +524,8 @@ function makePluginCtx(presetId: string | undefined) {
     LEAD_DENIED_SESSION_TOOL_NAMES.every(name => !leadNames.includes(name)));
   check("会话检索工具在兄弟 agent 视图里仍可见（restrict 只裁主代理 scope）",
     LEAD_DENIED_SESSION_TOOL_NAMES.every(name => namesOf(siblingTools, sibling).includes(name)));
-  check("调度保留：delegate / delegate_batch / todo_write / skill / ask_user_question",
-    ["delegate", "delegate_batch", "todo_write", "skill", "ask_user_question"].every(n => leadNames.includes(n)));
+  check("调度保留：delegate_batch / todo_write / skill / ask_user_question",
+    ["delegate_batch", "todo_write", "skill", "ask_user_question"].every(n => leadNames.includes(n)));
   check("全局视图未被污染（read 仍在）", namesOf((ctx as any).tools, undefined).includes("read"));
   check("兄弟 agent 仍可见 read / bash（restrict 不跨 scope 泄漏）",
     namesOf(siblingTools, sibling).includes("read") && namesOf(siblingTools, sibling).includes("bash"));
@@ -707,9 +708,9 @@ function makePluginCtx(presetId: string | undefined) {
   check("own 层工具在纯调度主代理上被拒（函数未执行）",
     typeof dispatch({ name: "own_exec", agent: existingLead.agent }) === "string" && executed === 0);
   check("todo_write 放行", dispatch({ name: "todo_write", agent: existingLead.agent }) === undefined);
-  check("delegate / delegate_batch 放行",
-    dispatch({ name: "delegate", agent: existingLead.agent }) === undefined
-    && dispatch({ name: "delegate_batch", agent: existingLead.agent }) === undefined);
+  check("delegate_batch 放行",
+    dispatch({ name: "delegate_batch", agent: existingLead.agent }) === undefined);
+    // 0.16.0：delegate 单发工具已移除，只剩 delegate_batch 一个派发入口
   const runCodeExecuted = executed;
   check("run_code 传输被拒（await import 可触达 node:fs / node:child_process）",
     typeof dispatch({ name: "run_code", agent: existingLead.agent }) === "string");
@@ -777,7 +778,7 @@ function makePluginCtx(presetId: string | undefined) {
   ctx.plugin(ToolRuntime);
   await tick();
   await tick();
-  const scheduled = [...panelTools, "delegate", "delegate_batch"];
+  const scheduled = [...panelTools, "delegate_batch"];
   const globalNames = ["read", "bash", "mcp__demo__search", "subagent", "timeline_delete", ...scheduled,
     // 宿主全局注册的会话检索工具：同样必须被真实 restrict layer 裁出主代理视图
     "session_search", "session_trace"];
@@ -826,7 +827,7 @@ function makePluginCtx(presetId: string | undefined) {
 
   const namesOf = (tools: any, agent: any): string[] => tools.schemas(agent).map((schema: any) => schema.name);
   const leadNames: string[] = namesOf(leadTools, lead);
-  check("真实视图：主代理只有面板工具和两种委派工具",
+  check("真实视图：主代理只有面板工具和一种委派工具（delegate_batch）",
     leadNames.length === scheduled.length && scheduled.every((name) => leadNames.includes(name)));
   check("真实视图：全局 read 不在主代理视图", !leadNames.includes("read"));
   check("真实视图：任意 MCP（mcp__demo__search）不在主代理视图", !leadNames.includes("mcp__demo__search"));
@@ -852,7 +853,7 @@ function makePluginCtx(presetId: string | undefined) {
   };
 
   const allowed = await run(lead, scheduled.map(name => call(`allowed-${name}`, name)));
-  check("真实 pipeline 允许六种任务面板工具和两种委派工具",
+  check("真实 pipeline 允许六种任务面板工具和一种委派工具",
     allowed.length === scheduled.length && allowed.every((item) => !item.err));
   check("白名单调用真实执行到工作体（计数各 1）",
     scheduled.every(name => hits[name] === 1));

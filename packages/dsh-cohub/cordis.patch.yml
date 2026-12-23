@@ -11,10 +11,10 @@
         #   { enabled: true, capTokens: 250000, autoCompact: true, maxModelRequests: 2 }
         #   capTokens 是「父会话当前输入（含 cached / 投影）」上限：≥ cap 时 pre-step 自动压缩
         #   （native 直调 compactIfNeeded；外部 ACP 追加一次正常模型输入），未实测降下来前
-        #   delegate / delegate_batch 一律拒绝 spawn（不在工具里强压 busy 父 agent）。
+        #   delegate_batch 一律拒绝 spawn（不在工具里强压 busy 父 agent）。
         councillors: []
         councilTimeoutMs: 180000
-        # skills: delegate 委派路由，按 skill 名覆盖子代理的 provider/model/maxTokens/reasoningEffort。
+        # skills: delegate_batch 委派路由，按 skill 名覆盖子代理的 provider/model/maxTokens/reasoningEffort。
         # DSH 0.2 起本字段是 volatile：设置页按 profile entry id（cohub）投影并实时提交
         # （loader/volatile-update），无需重启；此处为组合层初始值。未配置则继承父模型。示例：
         # skills:
@@ -106,13 +106,13 @@
         #   activeTeam: ""             # 已废弃：旧的团队选择字段，保留仅为旧配置兼容
         teams: []
         activeTeam: ""
-        # delegateEnvContract: delegate 委派时是否在子代理 prompt 前注入「执行器环境契约」
+        # delegateEnvContract: delegate_batch 委派时是否在子代理 prompt 前注入「执行器环境契约」
         # （通用原则 + 探测式自适应，避免子代理在陌生执行环境现场盲试）。默认开；可关闭/可覆盖文本：
         #   delegateEnvContract: { enabled: true }                    # 默认
         #   delegateEnvContract: { enabled: false }                   # 关闭注入
         #   delegateEnvContract: { enabled: true, text: "..." }       # 部署覆盖为已知环境契约
         # 缺省文本为「通用原则 + 探测流程」（不写死 await import()/require/600s 等环境断言）。
-        # delegateRetry: delegate 中止/失败后的自动重试。默认不重试（保持现状）：
+        # delegateRetry: 委派中止/失败后的自动重试（作用于 delegate_batch）。默认不重试（保持现状）：
         #   delegateRetry: { maxRetries: 0, retryDelayMs: 1000, retryableReasons: ["aborted"] }
         #   - maxRetries: 0 = 不重试；>0 时仅对 retryableReasons 中的 reason 重试
         #   - retryableReasons: 默认仅 "aborted"；未知 stopReason 一律不重试（保守，跨版本安全）
@@ -166,7 +166,7 @@
         #   每轮新用户消息由工具说明引导先 list 发现仍活跃的后台任务。
         #   只有任务 owner 或真实存活的祖先会话可控制；整批/成员取消仅 owner。
         #   pause / resume 仍集中受 native-capabilities 门控：rc.4 宿主恒返 CAPABILITY_UNAVAILABLE（不支持暂停/恢复）。
-        # 本开关不改变 delegate / delegate_batch 的委派与后台提交判定（仍由 delegateBackground 与显式 background 参数决定）。
+        # 本开关不改变 delegate_batch 的委派与后台提交判定（仍由 delegateBackground 与显式 background 参数决定）。
         # 示例（启用）：
         #   delegateControl:
         #     enabled: true

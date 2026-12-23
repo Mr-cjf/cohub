@@ -211,7 +211,7 @@ console.log('planner brief 并行判据(独立验收/非文件数/写冲突/批�
 // 正文 orchestrator.md 的细粒度并行语义由 ③e 断言（子代理内部聚合 / 独立验收并行 / 写冲突精确限定）。
 const orchBrief = COHUB_SKILLS.find((x: any) => x.name === 'co-orchestrator')!.brief;
 const okOrchBrief = orchBrief.includes('并行省墙钟')                    // 并行是为了省墙钟而非凑数
-  && orchBrief.includes('无第二个独立任务时单 delegate 即推荐')          // 反向：无独立任务不并行
+  && orchBrief.includes('无第二个独立任务时 tasks 单元素即推荐')          // 反向：无独立任务不并行
   && orchBrief.includes('单批≤maxParallelBatch')                        // 批次上限语义完整
   && orchBrief.includes('纯调度')                                       // 纯调度禁止保留
   && orchBrief.includes('ask_user_question')                            // 审批工具保留

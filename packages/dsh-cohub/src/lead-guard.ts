@@ -146,29 +146,29 @@ export function leadDenyReason(name: string): string {
   if (NATIVE_SPAWN_TOOL_SET.has(tool)) {
     return "cohub: 纯调度主代理不得使用原生 \"" + tool + "\" 创建子代理"
       + "（该工具在本组合里未启用 agent_preset 模型参数，省略就会继承你这个纯调度组合，派出的子代理没有执行工具）。"
-      + "要派活请用 delegate({ skill, prompt }) 或 delegate_batch —— 它们会给子代理显式独立预设。";
+      + "要派活请用 delegate_batch({ tasks: [{ skill, prompt }] })（单任务也用它，tasks 只放一个元素）—— 它会为每个子代理指定显式独立预设。";
   }
   if (DENIED_WEB_TOOL_SET.has(tool)) {
     return "cohub: 纯调度主代理不得亲自联网 \"" + tool + "\""
       + "（联网查事实是 co-librarian 的本职，主代理只负责编排，避免绕过来源甄别与引用纪律）。"
-      + "要查官方文档 / API / GitHub / 网页原文请委派：delegate({ skill: \"co-librarian\", prompt })"
-      + "（可配合 delegate_batch 并行多路）；要本地改动请委派 co-explorer / co-fixer。";
+      + "要查官方文档 / API / GitHub / 网页原文请委派：delegate_batch({ tasks: [{ skill: \"co-librarian\", prompt }] })"
+      + "（多路调研就在 tasks 里放多个元素并行）；要本地改动请委派 co-explorer / co-fixer。";
   }
   if (DENIED_SESSION_TOOL_SET.has(tool)) {
     return "cohub: 纯调度主代理不得亲自检索历史会话 \"" + tool + "\""
       + "（会话历史是证据源，和 files / web 一样：只读排查统一委派 co-explorer，"
       + "确认需要落盘改动才升级 co-fixer——主代理只编排，避免产出未经甄别的零散历史结论）。"
-      + "要查历史 / 配置证据请委派：delegate({ skill: \"co-explorer\", prompt })"
-      + "（只读；它的 preset 若没挂会话工具，让它如实回报「证据不可得」；可配合 delegate_batch 并行多路）；"
+      + "要查历史 / 配置证据请委派：delegate_batch({ tasks: [{ skill: \"co-explorer\", prompt }] })"
+      + "（只读；它的 preset 若没挂会话工具，让它如实回报「证据不可得」；多路排查就在 tasks 里放多个元素）；"
       + "需要写入再派 co-fixer。";
   }
   if (DENIED_TRANSPORT_TOOL_SET.has(tool)) {
     return "cohub: 纯调度主代理不得使用 \"" + tool + "\" 传输通道"
       + "（该运行时支持 await import，可直接加载 node:fs / node:child_process，绕过工具白名单）。"
-      + "要事实 / 要改动请走委派：delegate({ skill, prompt }) 或 delegate_batch。";
+      + "要事实 / 要改动请走委派：delegate_batch({ tasks: [{ skill, prompt }] })。";
   }
   return "cohub: 纯调度主代理不得执行 \"" + tool + "\"（不在调度白名单内）。"
-    + "要事实 / 要改动请走委派：delegate({ skill, prompt }) 或 delegate_batch。";
+    + "要事实 / 要改动请走委派：delegate_batch({ tasks: [{ skill, prompt }] })。";
 }
 
 /**

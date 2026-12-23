@@ -152,7 +152,6 @@ const READ_ONLY_DENY: readonly string[] = [
   SHELL_TOOL,
   "create_worktree",
   "workflow",
-  "delegate",
   "delegate_batch",
   "delegate_control",
   "subagent",
@@ -163,7 +162,6 @@ const READ_ONLY_DENY: readonly string[] = [
 const WRITE_DENY: readonly string[] = [
   "create_worktree",
   "workflow",
-  "delegate",
   "delegate_batch",
   "delegate_control",
   "subagent",
@@ -483,7 +481,7 @@ export function presetForTier(tier: Tier): string {
 // ── 统一技能快照（内置 ∪ 自定义角色，同一解析路径） ─────────────────────────
 //
 // 接线前：delegate.ts 只查 COHUB_SKILLS（内置 13 个），delegate_batch.ts 的白名单再从它派生；
-// config.customRoles 在配置层存在却无法被 delegate({ skill }) 引用。本批把两者折算成同一份
+// config.customRoles 在配置层存在却无法被 delegate_batch 的 tasks[].skill 引用。本批把两者折算成同一份
 // 快照：自定义角色被包装成与内置同形的 CoHubSkill（brief = 其 prompt），从而复用同一条
 // 「解析 → 档位 → preset → 工具裁剪 → 提示词注入」链路，不新增分支。
 

@@ -119,7 +119,7 @@ export interface SkillRouteConfig {
   outputContract?: OutputContractLevel;
 }
 
-/** delegate 工具运行时路由源：返回当前生效的 skill 路由表 */
+/** 委派工具运行时路由源：返回当前生效的 skill 路由表 */
 export type SkillRouteSource = () => SkillRouteConfig[];
 
 /** N2 停滞检测配置（P3-1）：默认关闭（保守），跨环境三态（探测/配置/降级） */
@@ -287,7 +287,7 @@ export function resolveOfficeRootSessionId(parent: any): string {
   });
 }
 
-/** delegate 工具配置（来自插件 Config 的 delegateEnvContract / delegateRetry；未配置时用内置保守默认） */
+/** 委派工具配置（来自插件 Config 的 delegateEnvContract / delegateRetry；未配置时用内置保守默认） */
 export interface DelegateConfig {
   /** P6（办公室）观测者：宿主注入；缺省 = 完全零行为变化。 */
   observer?: DelegateObserver;
@@ -2672,7 +2672,9 @@ export function buildDelegatePrompt(params: {
 }
 
 /**
- * 创建 delegate 工具。
+ * @internal 0.16.0 起不再注册工具面，由 delegate_batch 取代；仅内部/测试使用，后续迁移测试后删除。
+ *
+ * 创建委派工具实现。
  * 按 skill 名精确匹配 COHUB_SKILLS，注入该 skill 的精简指令（brief）+（可选）执行器环境契约 + 用户具体任务；
  * 通过 ctx.subagents.startActivation({ provider: "spawn", ... }) 自包含地 spawn 子代理。
  * 路由经 getRoutes() 读取（组合层或 settings 解析后的当前值）：配了可用 provider 时覆盖
