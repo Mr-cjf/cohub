@@ -448,15 +448,17 @@ async function main() {
     }
     assert.ok(indexSrc.includes("registerDelegationBudgetGate("), "index.ts 必须安装 pre-step 自动检查");
     assert.ok(indexSrc.includes("delegationContextBudget"), "index.ts 必须暴露 cap 配置项");
-    // 两个工具配置对象都必须**透传原始 volatile 引用**：漏传时 capTokensFromConfig 只能 fallback
+    // 工具配置对象必须**透传原始 volatile 引用**：漏传时 capTokensFromConfig 只能 fallback
     // 250000，而 pre-step 从完整 config 读 → 同一配置两个真值（本任务修的正是这条）。
-    const delegateToolAt = indexSrc.indexOf("createDelegateTool(");
+    // 0.16.0：delegate 单发工具已移除，index.ts 只注册 delegate_batch，且不得再引用
+    // createDelegateTool（工具面收敛，内核保留为内部实现）。
     const batchToolAt = indexSrc.indexOf("createDelegateBatchTool(");
-    assert.ok(delegateToolAt > 0 && batchToolAt > 0, "index.ts 必须注册 delegate / delegate_batch");
-    for (const [name, at] of [["delegate", delegateToolAt], ["delegate_batch", batchToolAt]] as const) {
-      const block = indexSrc.slice(at, indexSrc.indexOf("() => currentSettings()", at));
+    assert.ok(batchToolAt > 0, "index.ts 必须注册 delegate_batch");
+    assert.ok(!indexSrc.includes("createDelegateTool"), "index.ts 不得再引用已移除的 createDelegateTool");
+    {
+      const block = indexSrc.slice(batchToolAt, indexSrc.indexOf("() => currentSettings()", batchToolAt));
       assert.ok(block.includes("delegationContextBudget: config.delegationContextBudget"),
-        name + " 工具配置必须透传 config.delegationContextBudget（原始 volatile 引用，不是解析后的数值）");
+        "delegate_batch 工具配置必须透传 config.delegationContextBudget（原始 volatile 引用，不是解析后的数值）");
     }
     // pre-step 必须每次读当前快照（enabled/cap/auto/maxRequests 热改立即生效），不能在挂载时固定
     assert.ok(indexSrc.includes("readBudget: () => resolveDelegationContextBudget(readVolatile(config.delegationContextBudget))"),

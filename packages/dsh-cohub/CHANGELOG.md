@@ -2,6 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]（0.16.0）
+
+本版移除 `delegate` 单发工具，派发面收敛为 `delegate_batch`：单任务用 `tasks` 单元素，多项独立任务仍一次批量并行。
+
+### 变更（含破坏性变更）
+
+- **破坏性变更：移除 `delegate` 工具。** 工具表不再注册 `delegate`；单任务改用 `delegate_batch({ tasks: [{ skill, prompt }] })`，后台化加顶层 `background: true`。纯调度白名单、只读 / 写类 deny 列表、`lead-guard` 拒绝文案、团队预设 persona、技能文档与 README 同步改为 `delegate_batch` 口径。
+- `createDelegateTool` 与 `DelegateConfig` 保留为内部实现与测试夹具（不再注册工具面），`delegateEnvContract` / `delegateRetry` / `delegateBackground` / 路由回执 / `delegate_control` 的语义不变，继续作用于 `delegate_batch`。
+- 迁移口径：原 `delegate({ skill, prompt })` 返回子代理正文；`delegate_batch` 单元素返回逐项 `{ status, result, error }`（后台提交为 `submitted` + 各自 `jobId`）。旧的重试 / 停滞检测行为改由派发方按项重派。
+
 ## [0.15.0] - 2026-12-23
 
 本版将 DSH 原生能力整合到 CoHub 的委派、后台任务、生命周期、提醒与客户端入口，共六个批次，并包含发版审查后的门控修复。默认由 DSH 原生能力接管提醒、压缩确认与 jobs 视图；CoHub 旧入口只在对应恢复开关显式为 `true` 时启用。

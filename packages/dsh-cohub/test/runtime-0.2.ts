@@ -284,7 +284,7 @@ function check(name: string, cond: boolean) {
   const lib: any = await import("../lib/index.js");
   lib.apply(stubCtx, parsed);
   check("apply 挂载不抛错（installPresets=false 不触用户 preset root）", registered.length >= 0);
-  check("delegate 工具注册", registered.includes("delegate"));
+  check("delegate 单发工具不再注册（0.16.0 移除）", !registered.includes("delegate"));
   check("delegate_batch 工具注册", registered.includes("delegate_batch"));
   check("councillors 空 → 不注册 council", !registered.includes("council_session"));
 

@@ -5,12 +5,12 @@
 // 分层说明（真实组件 + stub 边界标注，不冒称完整宿主）：
 //   ✓ 真实层：cordis-plugin-loader 真实 Loader + 真实 Include 树（mountRootInclude 官方 API）；
 //     cohub 插件行真实挂载（entry.fiber.runtime.Config = 本包 Config）；真实 entry.update({config})
-//     → Loader 私有 _commitVolatile 提交 volatile 引用 → get() 见新值；真实已注册 delegate 工具
-//     （tools.get("delegate")）下一 execute 见新值；真实 dsh-settings SettingsForms.describe()
+//     → Loader 私有 _commitVolatile 提交 volatile 引用 → get() 见新值；真实已注册 delegate_batch 工具
+//     （tools.get("delegate_batch")）下一 execute 见新值；真实 dsh-settings SettingsForms.describe()
 //     投影真实 volatile 表单（schema/value 可读）；真实 dsh-subagent SubagentRuntime + 注册
 //     可控 in-memory provider（capabilities 真实校验，start/result/dispose 真实链路）；
 //     mid-flight 取消：start 已发布后由真实 signal abort 驱动受控 result settle（stopReason=
-//     aborted 传播，非仅断言 signal.aborted），并验证 dispose 资源清理；delegate 工具 execution
+//     aborted 传播，非仅断言 signal.aborted），并验证 dispose 资源清理；delegate 内核 execution
 //     的取消链（父 exec.signal → run.result 停止 → 结构化 cause）；
 //     app-boot evaluatePluginCompatibility 官方 helper 真实执行 peer 核验。
 //   ✗ 边界（stub / 未覆盖，注释标注）：profileContext/configEditor 为内存最小边界（指向临时目录，
@@ -24,6 +24,8 @@ import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import SkillRegistry from "@deepseek-ai/dsh-skill";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
 import SubagentRuntime from "@deepseek-ai/dsh-subagent";
+// 0.16.0：delegate 单发工具已从工具面移除；取消链用例改为直接驱动内部 createDelegateTool（测试夹具）。
+import { createDelegateTool } from "../src/delegate.ts";
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import LlmRuntime from "@deepseek-ai/dsh-llm";
 // 0.2.2-rc.1 服务注入图：SubagentRuntime.inject = ["workingDirectory","sessionProjections"]，
@@ -221,30 +223,31 @@ async function registerParentAgent(root: any, id: string) {
   });
   await mountRootInclude(root, cordisPath, [], undefined, "host");
   await root.loader.await();
-  // delegate 的 exec.agent 必须是 ctx.agents 里的「精确活父」：0.2.2-rc.1 的
+  // delegate_batch 的 exec.agent 必须是 ctx.agents 里的「精确活父」：0.2.2-rc.1 的
   // SubagentRuntime.startActivation 用 `ctx.agents.get(parent.id) === parent` 授权建子代理
   // （dsh-subagent lib/index.js:3060），传一个临时对象会被 UNAUTHORIZED 拒绝。
   const parentAgent = await registerParentAgent(root, "parent-1");
   const entry = [...root.loader.entries()].find(e => e.options.id === "cohub");
   if (!entry) throw new Error("host 层 2：cohub entry 未挂载");
-  const delegate = root.tools.get("delegate");
-  check("delegate 工具已注册（tools.get）", !!delegate);
-  if (!delegate) throw new Error("delegate 工具未注册（tools.get 返回 undefined）");
+  const batch = root.tools.get("delegate_batch");
+  check("delegate_batch 工具已注册（tools.get）", !!batch);
+  check("delegate 单发工具未注册（0.16.0 移除）", root.tools.get("delegate") === undefined);
+  if (!batch) throw new Error("delegate_batch 工具未注册（tools.get 返回 undefined）");
 
-  const out1 = await delegate.execute(
-    { skill: "co-fixer", prompt: "任务甲" },
+  const out1 = await batch.execute(
+    { tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务甲" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
-  // 子代理真实输出必须原样回传；其后的 `[...]` 降级提示是本测试 provider 的既有边界：
+  // 子代理真实输出必须原样回传（delegate_batch 前台返回逐任务正文段）；其后的 `[...]` 降级
+  // 提示是本测试 provider 的既有边界：
   // in-memory provider（external、无 prepareContinuable）不会在 ctx.agents 里留下子 Agent，
-  // 故 delegate 的 toolFilter 施加路径如实登记「裁剪未生效」（src/delegate.ts:734-739）。
-  // 这是被测代码的 fail-soft 语义，不是环境红；关键是首行必须是子代理输出，
+  // 故 toolFilter 施加路径如实登记「裁剪未生效」（src/delegate.ts:734-739）。
+  // 这是被测代码的 fail-soft 语义，不是环境红；关键是正文里必须出现子代理输出，
   // 且**不得**出现 preset 降级（provider 已如实声明 agentPreset 能力）。
   const out1Text = String(out1);
   check("真实 execute 返回子代理结果",
-    out1Text.startsWith("ok-child") && !out1Text.includes("preset 未生效")
-    && (!out1Text.includes("[") || out1Text.includes("工具裁剪未生效")));
-  check("子代理 start 收到委派 label", calls[0]?.label === "delegate:co-fixer");
+    out1Text.includes("ok-child") && !out1Text.includes("preset 未生效"));
+  check("子代理 start 收到委派 label", String(calls[0]?.label ?? "").startsWith("delegate_batch:t1:"));
 
   // volatile 更新：schedule batch 5→9（模拟设置卡片提交）
   await entry.update({ config: {
@@ -253,17 +256,14 @@ async function registerParentAgent(root: any, id: string) {
     schedule: { maxParallelBatch: 9, wallClockBudgetMs: 123 },
   } });
   check("提交后 schedule.get().batch=9", (entry.fiber?.effectiveConfig as any)?.schedule?.get?.()?.maxParallelBatch === 9);
-  await delegate.execute(
-    { skill: "co-fixer", prompt: "任务乙" },
+  await batch.execute(
+    { tasks: [{ id: "t2", skill: "co-fixer", prompt: "任务乙" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
   check("更新后下一 execute 仍正常（spawn 第二次）", calls.length === 2);
-  // delegate 的 resolveRuntimeConfig 读取 settingsNow.schedule（getSettings() = currentSettings()），
-  // 更新后的 batch=9 被真实读到并打印——证明 volatile 提交后下次 execute 即见新值
-  // delegate 的 resolveRuntimeConfig 读取 settingsNow.schedule（getSettings() = currentSettings()），
-  // 更新后的 batch=9 被真实读到并打印——证明 volatile 提交后下次 execute 即见新值
-  const scheduleLog = logs.some(l => l.includes("[cohub schedule]") && l.includes("batch=9"));
-  check("下一 execute 读到新 schedule（日志含 batch=9）", scheduleLog);
+  // 0.16.0：delegate 单发工具已移除，原「[cohub schedule] batch=9」日志打点随工具面消失。
+  // volatile 生效证据由两条注册面断言承担：上一条 effectiveConfig 现读（schedule.get().batch=9）
+  // 与下一条 reasoningEffort 转发（同一 volatile 提交链路、同一 execute 读法）。
 
   // reasoningEffort 路由：只配强度（不配 provider/model）→ 真实 SubagentRuntime 把
   // 部分 agentOptions 转发到 provider start（provider/model 由 DSH 继承父会话）
@@ -271,8 +271,8 @@ async function registerParentAgent(root: any, id: string) {
     installPresets: false, councillors: [],
     skills: [{ name: "co-fixer", reasoningEffort: "low" }],
   } });
-  await delegate.execute(
-    { skill: "co-fixer", prompt: "任务丙" },
+  await batch.execute(
+    { tasks: [{ id: "t3", skill: "co-fixer", prompt: "任务丙" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
   check("提交 reasoningEffort 后下一 execute 转发 agentOptions.reasoningEffort",
@@ -595,9 +595,27 @@ async function registerParentAgent(root: any, id: string) {
   // 同层 2：exec.agent 必须是 ctx.agents 里的精确活父，否则 startActivation 在
   // `ctx.agents.get(parent.id) === parent` 处就以 UNAUTHORIZED 拒绝，provider 根本收不到 spawn
   const parentAgent = await registerParentAgent(root, "parent-delegate");
-  const delegate = root.tools.get("delegate");
-  check("delegate 工具已注册（取消链前置）", !!delegate);
-  if (!delegate) throw new Error("delegate 工具未注册（取消链用例前置）");
+  check("delegate 单发工具未注册（0.16.0 移除；取消链改驱动内部 createDelegateTool）",
+    root.tools.get("delegate") === undefined);
+  // 0.16.0：工具面只剩 delegate_batch（前台批量语义是「逐项返回文本、不整体抛错」，
+  // 与本用例要验的「父 abort → 子代理停止 → 结构化 cause」抛错取消链不同构）。
+  // 取消链是 delegate 内核语义：直接驱动内部 createDelegateTool（真实 root 的
+  // subagents / agents 服务），原有真实取消链覆盖保持不变。
+  // ctx 必须取**插件 ctx**（entry.fiber.ctx = index.ts apply 收到的那个 ctx）：路由回执的
+  // RouteEpochObserver 订阅的是插件作用域上的 session/event，用 root 订阅收不到子作用域
+  // 的 request/header。
+  // 路由源也按 fixture 配置（cordis.yml 的 `skills: [{ name: co-fixer, provider: p1, model: m1 }]`）
+  // 传入：回执的「预选」视图来自本次 dispatch 的 skill 路由，缺了它回执退化为 undefined，
+  // 就验不到「按本 run 的 childId 归属」。
+  const ownerEntry = [...root.loader.entries()].find(e => e.options.id === "cohub");
+  if (!ownerEntry) throw new Error("host 层 7：cohub entry 未挂载");
+  const pluginCtx: any = (ownerEntry as any).fiber?.ctx;
+  if (!pluginCtx) throw new Error("host 层 7：插件 ctx 不可取");
+  const delegate = createDelegateTool(
+    pluginCtx,
+    () => [{ name: "co-fixer", provider: "p1", model: "m1" }],
+    {} as any,
+  );
 
   const parentAc = new AbortController();
   const execPromise = delegate.execute(
@@ -693,10 +711,10 @@ async function registerParentAgent(root: any, id: string) {
       return null;
     },
   };
-  const delegate = root.tools.get("delegate");
   const batch = root.tools.get("delegate_batch");
-  check("delegate / delegate_batch 均真实注册", !!delegate && !!batch);
-  if (!delegate || !batch) throw new Error("host 层 8：delegate / delegate_batch 未注册（预算接线用例前置）");
+  check("delegate_batch 真实注册（0.16.0 起唯一派发工具）", !!batch);
+  check("delegate 单发工具未注册（0.16.0 移除）", root.tools.get("delegate") === undefined);
+  if (!batch) throw new Error("host 层 8：delegate_batch 未注册（预算接线用例前置）");
   const runCtx = () => makeToolRunContext({ agent, signal: new AbortController().signal });
   const gateReject = async (tool: any, args: any) => {
     try { await tool.execute(args, runCtx()); return null; } catch (e) { return e; }
@@ -704,12 +722,9 @@ async function registerParentAgent(root: any, id: string) {
   const nextDecision = async () => ({ kind: "enter", messages: [] });
   const runHook = (step: number) => pluginCtx.waterfall("agent/pre-step", { agent, messages: [], step }, nextDecision);
 
-  // ① cap=200000 / input=220000：single 与 batch 准入都按同一 cap 拒绝
-  const singleErr: any = await gateReject(delegate, { skill: "co-fixer", prompt: "甲" });
-  check("cap=200000 input=220000：delegate 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
-    String(singleErr?.message ?? "").includes("context-gate") && String(singleErr?.message ?? "").includes("200000"));
-  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "乙" }] });
-  check("cap=200000 input=220000：delegate_batch 准入拒绝（同 source）",
+  // ① cap=200000 / input=220000：delegate_batch（单任务 tasks 单元素）准入按同一 cap 拒绝
+  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }] });
+  check("cap=200000 input=220000：delegate_batch 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
     String(batchErr?.message ?? "").includes("context-gate") && String(batchErr?.message ?? "").includes("200000"));
   check("超额时未 spawn 子代理", spawnCalls.length === 0);
 
@@ -719,11 +734,9 @@ async function registerParentAgent(root: any, id: string) {
   check("hook 保持既有先 next 结构（kind=enter、无注入消息）",
     hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
 
-  // ③ 压缩后实测 100000：single + batch 均放行（同一测量源 / 同一 cap）
-  const singleOk = await delegate.execute({ skill: "co-fixer", prompt: "丙" }, runCtx());
-  check("压缩后 delegate 放行（真实 spawn）", String(singleOk).startsWith("ok-child") && spawnCalls.length === 1);
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丁" }] }, runCtx());
-  check("压缩后 delegate_batch 放行（同一准入）", spawnCalls.length === 2);
+  // ③ 压缩后实测 100000：delegate_batch 放行（同一测量源 / 同一 cap；单任务 tasks 单元素）
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丙" }] }, runCtx());
+  check("压缩后 delegate_batch 放行（真实 spawn）", spawnCalls.length === 1);
 
   // ④ volatile 热更新 cap 200000→300000：输入 260000 时 hook 与准入同步（不压 / 不拦）
   pressure.projected = 260_000;
@@ -739,11 +752,8 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut2 = await runHook(1);
   check("hot update 后 hook 用新 cap：260000 < 300000 → 不压缩", compactions === beforeHot);
   check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
-  const singleOk2 = await delegate.execute({ skill: "co-fixer", prompt: "戊" }, runCtx());
-  check("hot update 后 delegate 用新 cap 放行（260000 < 300000）",
-    String(singleOk2).startsWith("ok-child") && spawnCalls.length === 3);
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "己" }] }, runCtx());
-  check("hot update 后 delegate_batch 同步放行", spawnCalls.length === 4);
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "戊" }] }, runCtx());
+  check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000）", spawnCalls.length === 2);
 
   // ⑤ disable（enabled=false）：立即不 auto 也不 gate（400000 也照放行，不留旧状态误挡）
   pressure.projected = 400_000;
@@ -757,11 +767,8 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut3 = await runHook(2);
   check("disable 后 hook 不 auto（400000 也不压）", compactions === beforeOff);
   check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
-  const singleOk3 = await delegate.execute({ skill: "co-fixer", prompt: "庚" }, runCtx());
-  check("disable 后 delegate 准入不拦（超 cap 仍放行）",
-    String(singleOk3).startsWith("ok-child") && spawnCalls.length === 5);
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "辛" }] }, runCtx());
-  check("disable 后 delegate_batch 准入不拦", spawnCalls.length === 6);
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "庚" }] }, runCtx());
+  check("disable 后 delegate_batch 准入不拦（超 cap 仍放行）", spawnCalls.length === 3);
   await root.fiber.dispose();
 }
 

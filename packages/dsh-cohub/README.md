@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.15.0**（含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.16.0**（移除 `delegate` 单发工具，派发统一走 `delegate_batch`；含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -104,7 +104,7 @@ dsh plugin --profile web add dsh-cohub-office@0.1.0
 
 `co-orchestrator` 负责拆分任务、委派、跟踪进度和验收。开发团队、写作团队和自定义团队的纯调度队长都可以维护任务面板。
 
-- 查看附件、查证或改动文件时，队长用 `delegate` 派给一名队员，多项独立任务用 `delegate_batch` 并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
+- 查看附件、查证或改动文件时，队长用 `delegate_batch` 派活：单任务时 `tasks` 只放一个元素，多项独立任务一次调用并行派发。队员名填入 `skill` 参数，由委派工具注入角色指令。DSH 0.3 的纯调度队长不会在技能目录中看到其他队员，也不会收到 `cua_run_code` 等执行工具。
 - 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
 - 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
 - 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用。CoHub 的委派返回提醒与收尾闸门是**可选的恢复入口**：只有 `nativeTakeover.todoReminder: true` 才启用（默认 `false`，由原生提醒接管）；启用后优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
@@ -134,7 +134,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 
 ### cohub-cordis（创造模式）
 
-`presets/cohub-cordis/` 是 **DSH 官方「创造模式」（`cordis` preset）的骨架 + cohub 中文身份与委派指引**：标准模式的全部工具面、`present` 产物交付、组合创作技能，加上直接可用的 cohub `delegate` / `delegate_batch`。
+`presets/cohub-cordis/` 是 **DSH 官方「创造模式」（`cordis` preset）的骨架 + cohub 中文身份与委派指引**：标准模式的全部工具面、`present` 产物交付、组合创作技能，加上直接可用的 cohub `delegate_batch`（单任务与批量同一入口）。
 
 **⚠️ 本 preset 不含运行时自改能力（`cordis_*` 工具由官方「创造模式」提供）；需要读写 harness 组合请直接用官方创造模式。**
 
@@ -142,11 +142,11 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 
 | preset | 工具模式 | 委派 | 运行时自改 | 适用场景 |
 |---|---|---|---|---|
-| co-orchestrator | 纯调度（不挂 fs/shell/web + persona 软约束） | ✅ delegate | ✗ | 长链调度 / 多模型共识 / 严格自律 |
-| **cohub-cordis** | **标准模式 + 中文身份 + 组合创作技能** | ✅ delegate | ✗（用官方创造模式） | 直接动手 + 委派混合、插件开发日常 |
-| 官方 **创造模式**（`cordis`） | 标准 + **Cordis 自指工具面** | ✅ delegate（host plane，同样可用） | ✅ | 自改 harness / preset 创作 / 插件实验 |
+| co-orchestrator | 纯调度（不挂 fs/shell/web + persona 软约束） | ✅ delegate_batch | ✗ | 长链调度 / 多模型共识 / 严格自律 |
+| **cohub-cordis** | **标准模式 + 中文身份 + 组合创作技能** | ✅ delegate_batch | ✗（用官方创造模式） | 直接动手 + 委派混合、插件开发日常 |
+| 官方 **创造模式**（`cordis`） | 标准 + **Cordis 自指工具面** | ✅ delegate_batch（host plane，同样可用） | ✅ | 自改 harness / preset 创作 / 插件实验 |
 
-**cohub 能力从哪来**：全部 co-* 技能与 `delegate` / `delegate_batch` 工具由 dsh-cohub bundle 在 **host plane 全局注册**，与 preset 解耦——所以本 preset 不需要（也没有）额外的委派工具行。已实测确认：`delegate` 与 `delegate_batch` 都出现在会话工具表中，任何 preset 的会话（含创造模式）都能直接用，只要 dsh-cohub 挂在该 profile 上。
+**cohub 能力从哪来**：全部 co-* 技能与 `delegate_batch` 工具由 dsh-cohub bundle 在 **host plane 全局注册**，与 preset 解耦——所以本 preset 不需要（也没有）额外的委派工具行。已实测确认：`delegate_batch` 出现在会话工具表中，任何 preset 的会话（含创造模式）都能直接用，只要 dsh-cohub 挂在该 profile 上。
 
 **使用方式**：agent preset 在会话**首次 turn 之后即锁定**（`agent-preset/locked: session has already started; its agent preset is fixed`），所以创造模式只能**新建会话**时选择，不能中途切换。
 
@@ -157,12 +157,12 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 ### 子代理 preset（读写硬隔离）
 
 `cohub-subagent-readonly` 与 `cohub-subagent-write` 是 0.8.0 起新增的支撑性 preset，服务于委派机制本身，用户不需要也无需手动选择。
-DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate` / `delegate_batch` 会按目标技能的读写需求自动挂载对应 preset。
+DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_batch` 会按目标技能的读写需求自动挂载对应 preset。
 只读类代理（co-explorer / co-oracle / co-librarian / co-observer / co-rule-* 等）的工具面**不含 write / shell**；只有写类代理（co-fixer / co-designer / co-cordis）才具备文件写入与 build / test 能力。
 因此「只读代理不写文件」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
 手动 `subagent` 委派时也可显式指定这两个 preset 之一，但常规链路无需关心。
 
-**档位独立、失败不降级（0.13.32）**：`delegate` / `delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、只读父、取不到 preset 身份的父，以及**只读任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让只读任务凭空多出写盘权限——两者都不做静默降级。
+**档位独立、失败不降级（0.13.32）**：`delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、只读父、取不到 preset 身份的父，以及**只读任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让只读任务凭空多出写盘权限——两者都不做静默降级。
 
 ### 内部预设
 
@@ -188,9 +188,11 @@ co-editor（事实/逻辑/标点审校，只读）
 
 `delegate_batch` 默认等整批结果返回。顶层 `background: true` 语义为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
 
-- **省略 `background` 的判定**：与单发 `delegate` 共用同一规则——仅当 `delegateBackground.enabled === true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名，兜底后为 `co-fixer` 等）时才自动后台；否则前台等待。配置缺省 `enabled: false` → 始终前台。
+> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；后台化把 `background: true` 写在顶层）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
+
+- **省略 `background` 的判定**：单任务（`tasks` 单元素）与批量共用同一规则——仅当 `delegateBackground.enabled === true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名，兜底后为 `co-fixer` 等）时才自动后台；否则前台等待。配置缺省 `enabled: false` → 始终前台。
 - **破坏性变更（开启 `delegateBackground` 的部署必读）**：0.14.x 及以前批量只认显式 `background: true`，不读 `config.delegateBackground`。升级后，已开启 `delegateBackground` 且 `defaultFor` 命中的部署里，省略 `background` 的批量调用会从「前台等结果」变成「立刻返回 `submitted` + `jobId`」。不想自动后台请显式写 `background: false`，或调整 `defaultFor`；默认安装（`enabled: false`）行为不变。
-- **降级差异**：单发 `delegate` 后台 start 失败且尚未开始运行时会丢弃草稿、回退前台同步执行；`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响。
+- **降级差异**：`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响。
 - 结果用 `job_output` 取，取消用 `job_kill`（开启 `delegateControl` 后也可用 `delegate_control` 查看/取消后台任务）；失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
 - 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
 - 前台批量行为不变（`background: false` 强制前台；默认配置下省略同样走前台）。
@@ -223,7 +225,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 生效链路：Config 的 `skills` 等字段标为 `.volatile()`。模型路由经本页 `mutate` 写入 profile patch 后，
 由 Loader 以 `loader/volatile-update` 提交到运行中的同一 Volatile 引用（无需重挂载）；
-插件每次 delegate 工具 execute 时 `get()` 当前快照，因此下一次工具调用即见更新，正在执行的一次使用起始快照。
+插件每次 delegate_batch 工具 execute 时 `get()` 当前快照，因此下一次工具调用即见更新，正在执行的一次使用起始快照。
 `test/host-integration.ts` 用真实 Loader + `SettingsForms.describe()` 验证了 volatile 字段的投影与提交链路（含提交后 describe 的 value 与 `config.get()` 一致）。
 **不要把「volatile」理解为每个字段都会自动出现在官方设置页**：官方表单只投影它支持的 schema 形状；`nativeTakeover` 三个键在 CoHub 设置页和官方表单中都不渲染，必须按下节在 profile 模板里显式配置。
 
@@ -237,7 +239,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
   config:
     councillors: []          # 为空则不注册 council_session 工具
     councilTimeoutMs: 180000
-    skills: []               # delegate 委派路由（DSH 0.2 起由设置页按 profile entry id 投影此 volatile 字段，实时生效）
+    skills: []               # delegate_batch 委派路由（DSH 0.2 起由设置页按 profile entry id 投影此 volatile 字段，实时生效）
                              # 每条路由可配 provider/model/maxTokens/reasoningEffort，见下节「skills 字段」
     customRoles: []          # 用户自定义团队角色（内置角色之外）。默认 [] = 只用内置角色；
                              # volatile：设置页可改、热生效。每项字段：
@@ -334,7 +336,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
     # 开启后仅非子代理会话（主代理 / 纯调度队长）可见并可调用 delegate_control：
     #   list / status / steer / pause / resume / cancel（含整批与成员取消，owner 校验）。
     # pause / resume 受宿主能力门控，当前 rc.4 一律返回 CAPABILITY_UNAVAILABLE。
-    # 本开关不改变 delegate / delegate_batch 的后台提交判定。
+    # 本开关不改变 delegate_batch 的后台提交判定。
     delegateControl: { enabled: false }
     # 原生接管（入口瘦身）：三个键默认 false = 由 DSH 原生能力接管；
     # 显式置 true 才恢复 cohub 旧入口（严格 === true，字符串 "true" / 1 不算）。
@@ -344,7 +346,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
       jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
 ```
 
-`delegateBackground` 的默认配置仍是 `enabled: false`（单发与批量的配置驱动后台都关闭）。
+`delegateBackground` 的默认配置仍是 `enabled: false`（单任务与批量的配置驱动后台都关闭）。
 
 三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
 
@@ -429,7 +431,7 @@ graphify:
 | `co-rule-*` / `co-librarian` / `co-observer` | — | 读规则文件 / 外部研究 / 视觉观察，不查代码图 |
 
 - 上表是**内置默认档位**；若 `roleOverrides` / `customRoles` 改了某角色档位，提示按**委派实际最终档位**（`ResolvedRole.tier`）生成——把写类覆盖成 `ro` 后不会再提示 refresh。档位未知时宁可不注入。
-- 提示是**一段集中短文案**（当前实测写类 209 字符、只读 222 字符，都落在 180–260 字口径内），由 `src/graphify-guidance.ts` 生成；单发 `delegate` 与批发 `delegate_batch` 都经 `buildDelegatePrompt` 注入（同一拼接点），不存在按角色维护的第二份模板。
+- 提示是**一段集中短文案**（当前实测写类 209 字符、只读 222 字符，都落在 180–260 字口径内），由 `src/graphify-guidance.ts` 生成；单任务与批发（同一个 `delegate_batch`）都经 `buildDelegatePrompt` 注入（同一拼接点），不存在按角色维护的第二份模板。
 - 策略口径是「**优先**用 query 拿小结果」，不是「所有任务都先查图 / 读整图」——后者反而更费 token：已知文件的精确行内容直接 `read`；图命中**不等于**源码最新或完整；索引缺失 / 未建图 / 过期 / 无结果时用 `grep` / `read` 回退。
 - 工具权限仍由子代理 preset 决定（见上表档位），提示本身不扩大任何权限。
 - 实测口径：本仓真实 887 个代码文件首次建图 107.6 秒——**只代表这一仓样本**，换仓库规模不同；**尚无 CPU 占用率与 token 节省的对照实测**，这两个数不要当性能宣传。
@@ -560,7 +562,7 @@ npm run build
 ### 测试
 
 ```bash
-node test/unit.ts          # 基础集成（13 技能 + 内容 + brief + delegate 注入 + council）
+node test/unit.ts          # 基础集成（13 技能 + 内容 + brief + 委派注入 + council）
 node test/delegate-p1.ts   # P1：环境契约注入 + 重试
 node test/stall-p3.ts      # 停滞检测（35 用例）
 node test/schedule-p3.ts   # 调度参数（24 用例）
@@ -585,7 +587,7 @@ src/
   index.ts              插件行入口（apply、Config schema、三切片 schema、preset 安装接线）
   co-cordis-plugin.ts   co-cordis 专用插件
   preset-install.ts     内置 preset 安装/升级台账（未改动则更新、用户改动则跳过、孤儿清理）
-  delegate.ts           delegate 工具 + StallWatchdog
+  delegate.ts           委派内核（createDelegateTool 仅内部/测试用）+ StallWatchdog
   delegate_batch.ts     delegate_batch 批量并行派发工具
   council.ts            多模型共识（council_session 工具）
   env-contract.ts       注入子代理的执行器环境契约文本（含「工具批处理」通用原则）

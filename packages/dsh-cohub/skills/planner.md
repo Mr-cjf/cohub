@@ -8,9 +8,9 @@
 
 ## 禁止再委派（硬约束）
 
-- **禁止调用 `delegate` / `delegate_batch` / `subagent` / `subagent_fork` / `task` 类工具委派子代理**——包括「先让 explorer 帮我找文件」这种看似省事的用法。
+- **禁止调用 `delegate_batch` / `subagent` / `subagent_fork` / `task` 类工具委派子代理**——包括「先让 explorer 帮我找文件」这种看似省事的用法。
 - 需要文件信息时**自己用 `read` / `grep` / `glob` 读**：定向读，带 `offset` / `limit`，单次 `≤200` 行；不要全文通读，不要为了「了解全貌」多次往返。
-- 理由：嵌套委派会让每个中间层各自重建完整上下文（系统提示 + 工具表 + skill brief）。实测一条 4 层链 `main→planner→oracle→explorer→更深` 的最深层跑 59s **只调了一次 skill 就结束**，是纯开销；机制上 `delegate` 在 `depth ≥ 1` 时会直接拒绝。
+- 理由：嵌套委派会让每个中间层各自重建完整上下文（系统提示 + 工具表 + skill brief）。实测一条 4 层链 `main→planner→oracle→explorer→更深` 的最深层跑 59s **只调了一次 skill 就结束**，是纯开销；机制上 `delegate_batch` 在 `depth ≥ 1` 时会直接拒绝。
 
 ## 输出上限（写作目标，非硬截断）
 

@@ -2,7 +2,7 @@
  * 纯调度主代理**允许**持有的工具（精确白名单，`tools.restrict({ allow })` 的唯一输入）。
  *
  * 分组说明（每一组都必须能在「不亲自操作」的前提下完成调度）：
- *   · 委派面：delegate / delegate_batch（cohub 派发）、council_session（多模型共识）、
+ *   · 委派面：delegate_batch（cohub 派发，0.16.0 起单任务也用 tasks 单元素）、council_session（多模型共识）、
  *     workflow / ralph（宿主原生编排）；
  *   · 子代理控制：list_agents / send_message / wait_agent / interrupt_agent /
  *     list_subagent_models；
@@ -34,7 +34,6 @@
  */
 export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   // cohub 委派面（host 层注册，对本 agent 是 global 层，可裁可留）
-  "delegate",
   "delegate_batch",
   "delegate_control",
   "council_session",
