@@ -235,7 +235,7 @@ async function registerParentAgent(root: any, id: string) {
   if (!batch) throw new Error("delegate_batch 工具未注册（tools.get 返回 undefined）");
 
   const out1 = await batch.execute(
-    { tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务甲" }] },
+    { tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务甲" }], background: false },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
   // 子代理真实输出必须原样回传（delegate_batch 前台返回逐任务正文段）；其后的 `[...]` 降级
@@ -257,7 +257,7 @@ async function registerParentAgent(root: any, id: string) {
   } });
   check("提交后 schedule.get().batch=9", (entry.fiber?.effectiveConfig as any)?.schedule?.get?.()?.maxParallelBatch === 9);
   await batch.execute(
-    { tasks: [{ id: "t2", skill: "co-fixer", prompt: "任务乙" }] },
+    { tasks: [{ id: "t2", skill: "co-fixer", prompt: "任务乙" }], background: false },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
   check("更新后下一 execute 仍正常（spawn 第二次）", calls.length === 2);
@@ -272,7 +272,7 @@ async function registerParentAgent(root: any, id: string) {
     skills: [{ name: "co-fixer", reasoningEffort: "low" }],
   } });
   await batch.execute(
-    { tasks: [{ id: "t3", skill: "co-fixer", prompt: "任务丙" }] },
+    { tasks: [{ id: "t3", skill: "co-fixer", prompt: "任务丙" }], background: false },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
   check("提交 reasoningEffort 后下一 execute 转发 agentOptions.reasoningEffort",
@@ -619,7 +619,7 @@ async function registerParentAgent(root: any, id: string) {
 
   const parentAc = new AbortController();
   const execPromise = delegate.execute(
-    { skill: "co-fixer", prompt: "长任务" },
+    { skill: "co-fixer", prompt: "长任务", background: false },
     makeToolRunContext({ agent: parentAgent, signal: parentAc.signal }),
   ).then(
     (v: any) => ({ ok: true, value: v }),
@@ -723,7 +723,7 @@ async function registerParentAgent(root: any, id: string) {
   const runHook = (step: number) => pluginCtx.waterfall("agent/pre-step", { agent, messages: [], step }, nextDecision);
 
   // ① cap=200000 / input=220000：delegate_batch（单任务 tasks 单元素）准入按同一 cap 拒绝
-  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }] });
+  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }], background: false });
   check("cap=200000 input=220000：delegate_batch 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
     String(batchErr?.message ?? "").includes("context-gate") && String(batchErr?.message ?? "").includes("200000"));
   check("超额时未 spawn 子代理", spawnCalls.length === 0);
@@ -735,7 +735,7 @@ async function registerParentAgent(root: any, id: string) {
     hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
 
   // ③ 压缩后实测 100000：delegate_batch 放行（同一测量源 / 同一 cap；单任务 tasks 单元素）
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丙" }] }, runCtx());
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丙" }], background: false }, runCtx());
   check("压缩后 delegate_batch 放行（真实 spawn）", spawnCalls.length === 1);
 
   // ④ volatile 热更新 cap 200000→300000：输入 260000 时 hook 与准入同步（不压 / 不拦）
@@ -752,7 +752,7 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut2 = await runHook(1);
   check("hot update 后 hook 用新 cap：260000 < 300000 → 不压缩", compactions === beforeHot);
   check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "戊" }] }, runCtx());
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "戊" }], background: false }, runCtx());
   check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000）", spawnCalls.length === 2);
 
   // ⑤ disable（enabled=false）：立即不 auto 也不 gate（400000 也照放行，不留旧状态误挡）
@@ -767,7 +767,7 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut3 = await runHook(2);
   check("disable 后 hook 不 auto（400000 也不压）", compactions === beforeOff);
   check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "庚" }] }, runCtx());
+  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "庚" }], background: false }, runCtx());
   check("disable 后 delegate_batch 准入不拦（超 cap 仍放行）", spawnCalls.length === 3);
   await root.fiber.dispose();
 }

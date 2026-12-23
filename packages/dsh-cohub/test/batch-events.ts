@@ -78,7 +78,7 @@ async function runBatch(options: {
   };
   const tool: any = createDelegateBatchTool(ctx, () => options.routes ?? [], options.config ?? {});
   const text: string = await tool.execute(
-    { tasks: options.tasks },
+    { tasks: options.tasks, background: false },
     {
       agent: { id: "p-batch-events", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,

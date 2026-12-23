@@ -1,15 +1,17 @@
 // test/background-tasks.ts —— 批 2「delegate / delegate_batch 统一后台适配 + 后台任务控制表」回归测试。
 //
 // 覆盖：
-//   A. 统一后台判定矩阵 decideBackgroundMode（显式 true/false、配置 enabled/defaultFor、batch 全角色命中）；
+//   A. 统一后台判定矩阵 decideBackgroundMode（0.17.0：缺省一律后台；显式 true 后台、显式 false 前台；不再有配置开关/ defaultFor）；
 //   B. 控制表登记与绑定：提交前 taskId → jobId → attempt/dispatchId/childSessionId/runId，事件全部合契约；
 //   C. steer：原生 ctx.subagents.sendMessage 成功/失败/缺失/非 owner/终态/方向过时；
 //   D. cancel / cancelBatch / releaseSession：先结算后副作用、取消↔自然完成竞态只结算一次、成员隔离；
 //   E. pause/resume：rc.4 经 backgroundControlDenial 返回 CAPABILITY_UNAVAILABLE，绝不宣称支持；
 //   F. 清理：终态保留与上限淘汰、dispose、订阅者/发布者抛错隔离；
-//   G. 工具集成（createDelegateTool / createDelegateBatchTool）：默认仍前台、配置 defaultFor 命中才后台、
-//      显式 false 强制前台、已启动运行体后提交失败不回退前台（不重复派发）、jobId/childSessionId 绑定、
+//   G. 工具集成（createDelegateTool）：缺省即后台、显式 false 才前台内联、
+//      已启动运行体后提交失败不回退前台（不重复派发；未提交时丢弃草稿回退前台一次）、jobId/childSessionId 绑定、
 //      自然完成结算、成员取消不误伤同批其他成员。
+//   H. 工具集成（createDelegateBatchTool）：缺省即后台（逐项 jobId）、显式 false 前台内联、显式 true 后台、
+//      提交失败逐项 error 不回退前台、成员隔离/整批取消、遗留 delegateBackground 配置不再读取。
 // 用法：node test/background-tasks.ts（node >= 24 类型剥离；离线、不写盘）。
 import assert from "node:assert";
 import {
@@ -298,69 +300,35 @@ function makeBatchHarness(options: any = {}): any {
 
 async function main(): Promise<void> {
   // ═════════════════════════════════════════════════════════════════════════
-  group("A. 统一后台判定矩阵 decideBackgroundMode");
+  group("A. 统一后台判定矩阵 decideBackgroundMode（0.17.0：缺省一律后台，显式 false 才前台）");
 
   await check("常量与服务名稳定", () => {
     assert.strictEqual(COHUB_BACKGROUND_TASKS_VERSION, 1);
     assert.strictEqual(COHUB_BACKGROUND_TASKS_SERVICE, "cohubBackgroundTasks");
-    assert.ok(Object.isFrozen(decideBackgroundMode({ explicit: undefined, skills: ["co-fixer"] })));
+    assert.ok(Object.isFrozen(decideBackgroundMode({ explicit: undefined })));
   });
-  await check("显式 true 强制后台（即使配置缺省/关闭/defaultFor 不含）", () => {
-    assert.deepStrictEqual(
-      (({ background, source, reason }) => ({ background, source, reason }))(decideBackgroundMode({ explicit: true, skills: ["co-fixer"] })),
-      { background: true, source: "explicit", reason: "explicit-true" },
-    );
-    assert.strictEqual(decideBackgroundMode({ explicit: true, config: { enabled: false, defaultFor: [] }, skills: ["co-fixer"] }).background, true);
-    assert.strictEqual(decideBackgroundMode({ explicit: true, config: { enabled: true, defaultFor: ["co-other"] }, skills: ["co-fixer"] }).background, true);
-    assert.strictEqual(decideBackgroundMode({ explicit: true, skills: [] }).background, true);
+  await check("显式 true → 后台（explicit-true）", () => {
+    assert.deepStrictEqual(decideBackgroundMode({ explicit: true }), { background: true, source: "explicit", reason: "explicit-true" });
   });
-  await check("显式 false 强制前台（即使配置 enabled 且 defaultFor 命中）", () => {
-    const decision = decideBackgroundMode({ explicit: false, config: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] }, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, false);
-    assert.strictEqual(decision.source, "explicit");
-    assert.strictEqual(decision.reason, "explicit-false");
+  await check("显式 false → 前台内联（explicit-false）", () => {
+    assert.deepStrictEqual(decideBackgroundMode({ explicit: false }), { background: false, source: "explicit", reason: "explicit-false" });
   });
-  await check("缺省 + 无配置 → 前台（config-disabled，默认行为仍前台）", () => {
-    const decision = decideBackgroundMode({ explicit: undefined, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, false);
-    assert.strictEqual(decision.source, "config");
-    assert.strictEqual(decision.reason, "config-disabled");
-    assert.strictEqual(decision.enabled, false);
+  await check("缺省（undefined）→ 后台（default-background；不按角色、无配置开关）", () => {
+    assert.deepStrictEqual(decideBackgroundMode({ explicit: undefined }), { background: true, source: "default", reason: "default-background" });
+    assert.deepStrictEqual(decideBackgroundMode({}), { background: true, source: "default", reason: "default-background" });
   });
-  await check("缺省 + enabled:false（哪怕 defaultFor 命中）→ 前台", () => {
-    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: false, defaultFor: ["co-fixer"] }, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, false);
-    assert.strictEqual(decision.reason, "config-disabled");
+  await check("null / 非布尔缺省同样 → 后台（只有显式 false 才前台）", () => {
+    assert.strictEqual(decideBackgroundMode({ explicit: null as any }).background, true);
+    assert.strictEqual(decideBackgroundMode({ explicit: null as any }).reason, "default-background");
+    assert.strictEqual(decideBackgroundMode({ explicit: "false" as any }).background, true);
   });
-  await check("缺省 + enabled:true 但 defaultFor 为空 → 前台", () => {
-    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: [] }, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, false);
-    assert.strictEqual(decision.reason, "config-no-default-for");
-  });
-  await check("缺省 + enabled:true + defaultFor 命中 → 后台（config-default-for）", () => {
-    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] }, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, true);
-    assert.strictEqual(decision.source, "config");
-    assert.strictEqual(decision.reason, "config-default-for");
-  });
-  await check("batch：全部成员命中 defaultFor 才后台；部分命中 → 前台并列出未命中成员", () => {
-    const config = { enabled: true, defaultFor: ["co-fixer", "co-explorer"] };
-    assert.strictEqual(decideBackgroundMode({ explicit: undefined, config, skills: ["co-fixer", "co-explorer"] }).background, true);
-    const partial = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer"] }, skills: ["co-fixer", "co-explorer"] });
-    assert.strictEqual(partial.background, false);
-    assert.strictEqual(partial.reason, "config-not-in-default-for");
-    assert.deepStrictEqual(partial.unmatched, ["co-explorer"]);
-    assert.deepStrictEqual(partial.skills, ["co-fixer", "co-explorer"]);
-  });
-  await check("缺省 + enabled:true + skills 为空 → 前台（不凭空后台）", () => {
-    const decision = decideBackgroundMode({ explicit: undefined, config: { enabled: true, defaultFor: ["co-fixer"] }, skills: [] });
-    assert.strictEqual(decision.background, false);
-    assert.strictEqual(decision.reason, "config-empty-skills");
-  });
-  await check("defaultFor 清洗：非字符串/空串被忽略；null 视为缺省", () => {
-    const decision = decideBackgroundMode({ explicit: null, config: { enabled: true, defaultFor: ["co-fixer", "", 42 as any, null as any] }, skills: ["co-fixer"] });
-    assert.strictEqual(decision.background, true);
-    assert.deepStrictEqual(decision.defaultFor, ["co-fixer"]);
+  await check("旧配置字段 config.enabled/defaultFor 与 skills 不再参与判定（传入也不影响结果；返回值不含 enabled/defaultFor/skills/unmatched）", () => {
+    const legacy: any = { explicit: undefined, config: { enabled: false, defaultFor: [] }, skills: ["co-fixer", "co-explorer"] };
+    const decision: any = decideBackgroundMode(legacy);
+    assert.deepStrictEqual(decision, { background: true, source: "default", reason: "default-background" });
+    for (const key of ["enabled", "defaultFor", "skills", "unmatched"]) assert.strictEqual(key in decision, false, key);
+    const explicitFalse: any = decideBackgroundMode({ explicit: false, config: { enabled: true, defaultFor: ["co-fixer"] }, skills: ["co-fixer"] } as any);
+    assert.deepStrictEqual(explicitFalse, { background: false, source: "explicit", reason: "explicit-false" });
   });
 
   // ═════════════════════════════════════════════════════════════════════════
@@ -1092,10 +1060,10 @@ async function main(): Promise<void> {
   // ═════════════════════════════════════════════════════════════════════════
   group("G. delegate 工具集成：默认前台；显式/配置统一判定；绑定与结算；已启动不回退");
 
-  await check("delegate 默认（无 background / 无配置）→ 前台结果，不触 jobs，无控制表记录", async () => {
+  await check("delegate 显式 background:false → 前台内联等待结果，不触 jobs，无控制表记录（0.17.0：缺省已改为后台）", async () => {
     const { reg } = newRegistry();
     const h = makeDelegateHarness({ config: { backgroundTasks: reg } });
-    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "做点事" }, h.exec);
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "做点事", background: false }, h.exec);
     assert.ok(text.includes("OK-DELEGATE-1"), "应返回前台子代理正文：" + text.slice(0, 120));
     assert.ok(!text.includes("后台"));
     assert.strictEqual(h.records.length, 0);
@@ -1105,9 +1073,9 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate 配置 enabled:true + defaultFor 命中 co-fixer → 省略参数也后台；立即返回 jobId，绑定 jobId→childSessionId，完成结算 completed", async () => {
+  await check("delegate 默认（缺省 background / 无 delegateBackground 配置）→ 后台提交；立即返回 jobId，绑定 jobId→childSessionId，完成结算 completed", async () => {
     const { reg, events } = newRegistry();
-    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg } });
     const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "后台干活" }, h.exec);
     assert.ok(text.includes("后台") && text.includes("djob-1"), "应立即返回后台回执与 jobId：" + text.slice(0, 200));
     assert.ok(!text.includes("OK-DELEGATE-1"), "提交回执不得冒充完成");
@@ -1145,8 +1113,19 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate 矩阵：显式 false 压过命中配置；defaultFor 未命中/仅通配符 * → 前台；显式 true 压过关闭配置；settings 覆盖 config", async () => {
-    // 显式 false
+  await check("delegate 矩阵（0.17.0）：缺省一律后台（不按角色/defaultFor）；显式 false 才前台；显式 true 仍后台；遗留 delegateBackground 配置（含 settings 热配置）不再参与判定", async () => {
+    // 缺省 + 无任何 delegateBackground 配置：任意角色都后台
+    for (const skill of ["co-fixer", "co-explorer"]) {
+      const { reg } = newRegistry();
+      const h = makeDelegateHarness({ config: { backgroundTasks: reg } });
+      const text: string = await h.tool.execute({ skill, prompt: "x" }, h.exec);
+      assert.ok(text.includes("后台") && text.includes("djob-1"), "缺省应后台返回 jobId：" + text.slice(0, 200));
+      assert.ok(!text.includes("OK-DELEGATE-1"), "提交回执不得冒充完成");
+      assert.strictEqual(h.records.length, 1);
+      await h.records[0].done;
+      reg.dispose();
+    }
+    // 显式 false（即使带旧配置 enabled:true + defaultFor 命中）→ 前台内联
     {
       const { reg } = newRegistry();
       const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
@@ -1156,34 +1135,7 @@ async function main(): Promise<void> {
       assert.strictEqual(reg.list().length, 0);
       reg.dispose();
     }
-    // defaultFor 未命中
-    {
-      const { reg } = newRegistry();
-      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-explorer"] } } });
-      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
-      assert.ok(text.includes("OK-DELEGATE-1") && !text.includes("后台提交"));
-      assert.strictEqual(h.records.length, 0);
-      reg.dispose();
-    }
-    // enabled:false 且 defaultFor 为 "*"（不是通配符，且总开关关闭）→ 前台
-    {
-      const { reg } = newRegistry();
-      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: ["*"] } } });
-      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
-      assert.ok(text.includes("OK-DELEGATE-1"));
-      assert.strictEqual(h.records.length, 0);
-      reg.dispose();
-    }
-    // enabled:true 但 defaultFor 只有 "*" → 不命中（不展开通配符）→ 前台
-    {
-      const { reg } = newRegistry();
-      const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["*"] } } });
-      const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
-      assert.ok(text.includes("OK-DELEGATE-1"));
-      assert.strictEqual(h.records.length, 0);
-      reg.dispose();
-    }
-    // 显式 true 压过关配置
+    // 显式 true（带旧配置 enabled:false + 空 defaultFor）→ 后台
     {
       const { reg } = newRegistry();
       const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
@@ -1193,26 +1145,26 @@ async function main(): Promise<void> {
       await h.records[0].done;
       reg.dispose();
     }
-    // settings 热配置覆盖静态 config
+    // 遗留 delegateBackground（静态 config 与 settings 热配置）不再读取：缺省仍后台，defaultFor 为空/通配符也不影响
     {
       const { reg } = newRegistry();
       const h = makeDelegateHarness({
         config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } },
-        settings: { delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } },
+        settings: { delegateBackground: { enabled: false, defaultFor: ["*"] } },
       });
       const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
-      assert.ok(text.includes("后台") && text.includes("djob-1"));
+      assert.ok(text.includes("后台") && text.includes("djob-1"), "遗留 delegateBackground 不得把默认拉回前台：" + text.slice(0, 200));
       assert.strictEqual(h.records.length, 1);
       await h.records[0].done;
       reg.dispose();
     }
   });
 
-  await check("delegate 提交失败且 run 尚未启动 → 确认未提交才回退前台（附原因），草稿被清理", async () => {
+  await check("delegate 默认后台提交失败且 run 尚未启动 → 确认未提交才回退前台（附原因），草稿被清理", async () => {
     const { reg } = newRegistry();
     const jobs = { start() { throw new Error("jobs capacity full"); }, kill() {} };
     const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
-    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
     assert.ok(text.includes("后台不可用，已回退前台同步执行"), "应回退前台并注明原因：" + text.slice(0, 200));
     assert.ok(text.includes("jobs capacity full"));
     assert.ok(text.includes("OK-DELEGATE-1"));
@@ -1223,11 +1175,11 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate start() 未返回 jobId 且未启动 run → 未提交才回退前台，草稿清理", async () => {
+  await check("delegate 默认后台 start() 未返回 jobId 且未启动 run → 未提交才回退前台，草稿清理", async () => {
     const { reg } = newRegistry();
     const jobs = { start() { return undefined; }, kill() {} };
     const h = makeDelegateHarness({ config: { backgroundTasks: reg }, jobs });
-    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x", background: true }, h.exec);
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "x" }, h.exec);
     assert.ok(text.includes("后台不可用，已回退前台同步执行"));
     assert.ok(text.includes("未返回 jobId"));
     assert.ok(text.includes("OK-DELEGATE-1"));
@@ -1293,7 +1245,7 @@ async function main(): Promise<void> {
 
   await check("delegate 后台任务经控制表 cancel：jobs.kill/abort 被调用，取消先结算 cancelled，job done 为 killed 且不覆盖终态", async () => {
     const { reg, events } = newRegistry();
-    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } }, delayMs: 50 });
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, delayMs: 50 });
     const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "长任务" }, h.exec);
     assert.ok(text.includes("djob-1"));
     const taskId = reg.list({ ownerSessionId: "p-del" })[0]!.taskId;
@@ -1319,7 +1271,7 @@ async function main(): Promise<void> {
 
   await check("delegate 后台任务 cancel 时 jobs.kill 失败 → 不 abort 本地运行体，任务自然完成并结算 completed", async () => {
     const { reg, events, warns } = newRegistry();
-    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } }, delayMs: 60 });
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg }, delayMs: 60 });
     const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "长任务" }, h.exec);
     assert.ok(text.includes("djob-1"), text.slice(0, 200));
     const taskId = reg.list({ ownerSessionId: "p-del" })[0]!.taskId;
@@ -1360,25 +1312,35 @@ async function main(): Promise<void> {
   });
 
   // ═════════════════════════════════════════════════════════════════════════
-  group("H. delegate_batch 工具集成：统一判定（defaultFor 全角色命中）/ 绑定 / 结算 / 成员隔离");
+  group("H. delegate_batch 工具集成：默认后台（缺省即后台，无配置开关）/ 绑定 / 结算 / 成员隔离");
 
-  await check("delegate_batch 缺省无配置 → 仍前台等待两任务结果（既有默认不变）", async () => {
+  await check("delegate_batch 缺省（无 background / 无 delegateBackground 配置）→ 默认后台：单任务也立即返回 jobId，不等待前台结果", async () => {
     const { reg } = newRegistry();
     const h = makeBatchHarness({ config: { backgroundTasks: reg } });
-    const text: string = await h.tool.execute({ tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }, { id: "b", skill: "co-explorer", prompt: "看看" }] }, h.exec);
-    assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
-    assert.strictEqual(h.records.length, 0);
-    assert.strictEqual(h.spawned.length, 2);
-    assert.strictEqual(reg.list().length, 0);
+    const text: string = await h.tool.execute({ tasks: [{ id: "solo", skill: "co-fixer", prompt: "改一处" }] }, h.exec);
+    assert.ok(text.includes("后台提交结果") && text.includes("bjob-1"), text.slice(0, 240));
+    assert.ok(text.includes("不等待结果"), "应提示后台提交不等待结果：" + text.slice(0, 240));
+    assert.ok(!text.includes("STUB-OUT"), "提交回执不得含前台正文");
+    assert.strictEqual(h.records.length, 1, "默认应提交一个后台 job");
+    assert.strictEqual(h.envelopes.length, 1);
+    assert.deepStrictEqual(h.envelopes[0].results.map((r: any) => r.status), ["submitted"]);
+    assert.strictEqual(h.envelopes[0].results[0].jobId, "bjob-1");
+    const tasks = reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" });
+    assert.strictEqual(tasks.length, 1);
+    assert.strictEqual(tasks[0].jobId, "bjob-1");
+    assert.strictEqual(tasks[0].skill, "co-fixer");
+    assert.strictEqual(tasks[0].itemId, "solo");
+    await h.records[0].done;
+    assert.ok(await waitFor(() => reg.get(tasks[0].taskId)?.state === "completed", 500), "默认后台任务应结算 completed");
     reg.dispose();
   });
 
-  await check("N5：delegate_batch 缺省判定按规范化后的实际角色名（skill 空白裁剪为 co-fixer）与单发同口径 → 命中 defaultFor 走后台", async () => {
+  await check("N5：delegate_batch 缺省走后台（0.17.0 默认后台，不依赖 delegateBackground）；按规范化后的实际角色名（skill 空白裁剪为 co-fixer）登记", async () => {
     const { reg } = newRegistry();
-    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
+    const h = makeBatchHarness({ config: { backgroundTasks: reg } });
     const text: string = await h.tool.execute({ tasks: [{ id: "fb", skill: "  co-fixer  ", prompt: "带空白的角色名" }] }, h.exec);
     assert.ok(text.includes("后台提交结果") && text.includes("不等待结果"), text.slice(0, 240));
-    assert.strictEqual(h.records.length, 1, "应按规范化后的 co-fixer 命中 defaultFor 并提交为后台 job");
+    assert.strictEqual(h.records.length, 1, "应按规范化后的 co-fixer 提交为后台 job");
     const tasks = reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" });
     assert.strictEqual(tasks.length, 1);
     assert.strictEqual(tasks[0].skill, "co-fixer");
@@ -1386,9 +1348,9 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate_batch 配置 enabled:true 且 defaultFor 命中全部成员 → 省略参数也走后台（逐项 job，立即返回）并完整绑定/结算", async () => {
+  await check("delegate_batch 缺省即后台 → 逐项 job，立即返回并完整绑定/结算（不需要任何配置开关）", async () => {
     const { reg, events } = newRegistry();
-    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
+    const h = makeBatchHarness({ config: { backgroundTasks: reg } });
     const text: string = await h.tool.execute({ tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务一" }, { id: "t2", skill: "co-explorer", prompt: "任务二" }] }, h.exec);
     assert.ok(text.includes("后台提交结果") && text.includes("不等待结果"), text.slice(0, 160));
     assert.ok(!text.includes("STUB-OUT"), "提交回执不得含正文");
@@ -1443,30 +1405,43 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate_batch 矩阵：部分角色命中 defaultFor → 前台；显式 false 压过全命中配置；显式 true 压过关闭配置；settings 覆盖 config", async () => {
+  await check("delegate_batch 矩阵（0.17.0）：缺省一律后台（不按角色/defaultFor 命中数判定）；显式 false 才前台内联；显式 true 仍后台；遗留 delegateBackground 配置（含 settings）不再读取", async () => {
     const twoTasks = [{ id: "a", skill: "co-fixer", prompt: "改一处" }, { id: "b", skill: "co-explorer", prompt: "看看" }];
-    // enabled:true 但只命中 co-fixer（batch 要求全部命中）→ 前台
+    // 缺省 + 旧配置只命中一个角色：不再按 defaultFor 判定 → 仍然整批后台
     {
       const { reg } = newRegistry();
       const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
       const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
-      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
-      assert.strictEqual(h.records.length, 0, "部分命中不得后台");
-      assert.strictEqual(h.spawned.length, 2);
-      assert.strictEqual(reg.list().length, 0);
+      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"), text.slice(0, 240));
+      assert.ok(!text.includes("STUB-OUT"), "默认后台提交回执不得含正文");
+      assert.strictEqual(h.records.length, 2, "缺省一律后台，不看 defaultFor 是否命中");
+      await h.records[0].done;
+      await h.records[1].done;
       reg.dispose();
     }
-    // 显式 false 压过全命中配置
+    // 缺省 + 旧配置 enabled:false / defaultFor 为空 → 仍然默认后台
+    {
+      const { reg } = newRegistry();
+      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
+      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
+      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"), text.slice(0, 240));
+      assert.strictEqual(h.records.length, 2);
+      await h.records[0].done;
+      await h.records[1].done;
+      reg.dispose();
+    }
+    // 显式 false：前台内联等待整批结果（即使带旧配置 enabled:true 且全命中）
     {
       const { reg } = newRegistry();
       const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
       const text: string = await h.tool.execute({ tasks: twoTasks, background: false }, h.exec);
-      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1"));
+      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
       assert.strictEqual(h.records.length, 0);
+      assert.strictEqual(h.spawned.length, 2);
       assert.strictEqual(reg.list().length, 0);
       reg.dispose();
     }
-    // 显式 true 压过关闭配置
+    // 显式 true：后台（带旧配置 enabled:false 也不影响）
     {
       const { reg } = newRegistry();
       const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
@@ -1477,39 +1452,28 @@ async function main(): Promise<void> {
       await h.records[1].done;
       reg.dispose();
     }
-    // enabled:true 但 defaultFor 为空 → 前台
-    {
-      const { reg } = newRegistry();
-      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: [] } } });
-      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
-      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1"));
-      assert.strictEqual(h.records.length, 0);
-      reg.dispose();
-    }
-    // settings 热配置覆盖静态 config
+    // 遗留 settings 热配置 delegateBackground 也不再读取：缺省仍后台；显式 false 才前台内联
     {
       const { reg } = newRegistry();
       const h = makeBatchHarness({
         config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } },
-        settings: { delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } },
+        settings: { delegateBackground: { enabled: false, defaultFor: ["co-fixer"] } },
       });
-      // settings 仅命中 co-fixer；改用单项 co-fixer 才能后台
       const bgText: string = await h.tool.execute({ tasks: [{ id: "solo", skill: "co-fixer", prompt: "x" }] }, h.exec);
-      assert.ok(bgText.includes("后台提交结果") && bgText.includes("bjob-1"));
+      assert.ok(bgText.includes("后台提交结果") && bgText.includes("bjob-1"), bgText.slice(0, 240));
       await h.records[0].done;
-      // 再加 co-explorer → 部分命中 → 前台
-      const fgText: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
+      const fgText: string = await h.tool.execute({ tasks: twoTasks, background: false }, h.exec);
       assert.ok(fgText.includes("## 已完成任务") && fgText.includes("STUB-OUT-2") && fgText.includes("STUB-OUT-3"));
-      assert.strictEqual(h.records.length, 1);
+      assert.strictEqual(h.records.length, 1, "缺省仍后台（1 个 solo job），显式 false 才前台内联");
       reg.dispose();
     }
   });
 
   await check("delegate_batch 提交阶段失败（无效角色/start 抛错/无 jobId）→ 该项 error 不回退前台，其余成员不受影响，预检失败不登记", async () => {
     const { reg, events } = newRegistry();
-    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
-    // 注：显式 true 强制后台（配置 defaultFor 模式下，不在 defaultFor 内的角色会让整批判定为前台）。
-    const text: string = await h.tool.execute({ background: true, tasks: [{ id: "ok", skill: "co-fixer", prompt: "合法" }, { id: "bad", skill: "co-not-a-role", prompt: "非法" }] }, h.exec);
+    const h = makeBatchHarness({ config: { backgroundTasks: reg } });
+    // 注：0.17.0 缺省即后台（不再有 defaultFor 整批判定）；预检失败的非法项直接 error，不回退前台。
+    const text: string = await h.tool.execute({ tasks: [{ id: "ok", skill: "co-fixer", prompt: "合法" }, { id: "bad", skill: "co-not-a-role", prompt: "非法" }] }, h.exec);
     assert.ok(text.includes("后台提交结果") && text.includes("## 未提交"));
     assert.ok(text.includes("bjob-1"));
     assert.strictEqual(h.records.length, 1, "只提交合法项");
@@ -1525,7 +1489,7 @@ async function main(): Promise<void> {
 
   await check("delegate_batch 成员隔离（真实工具）：cancel 一项只取消该成员 job，另一项继续运行并自然完成", async () => {
     const { reg, events } = newRegistry();
-    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } }, delayMs: 40 });
+    const h = makeBatchHarness({ config: { backgroundTasks: reg }, delayMs: 40 });
     await h.tool.execute({ tasks: [{ id: "one", skill: "co-fixer", prompt: "一" }, { id: "two", skill: "co-explorer", prompt: "二" }] }, h.exec);
     assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch" }).length === 2 && reg.list({ ownerSessionId: "p-batch" }).every((task) => task.state === "running" && task.childSessionId !== undefined), 600));
     const list = reg.list({ ownerSessionId: "p-batch" });
@@ -1558,7 +1522,7 @@ async function main(): Promise<void> {
 
   await check("delegate_batch cancelBatch（整批）经控制表取消同批所有在途成员，各自 done 为 killed，终态只结算一次", async () => {
     const { reg, events } = newRegistry();
-    const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } }, delayMs: 60 });
+    const h = makeBatchHarness({ config: { backgroundTasks: reg }, delayMs: 60 });
     await h.tool.execute({ tasks: [{ id: "x1", skill: "co-fixer", prompt: "一" }, { id: "x2", skill: "co-explorer", prompt: "二" }] }, h.exec);
     assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch" }).length === 2 && reg.list({ ownerSessionId: "p-batch" }).every((task) => task.childSessionId !== undefined), 600));
     const list = reg.list({ ownerSessionId: "p-batch" });

@@ -233,7 +233,7 @@ async function runDelegate(options: StubOptions & { routes: SkillRouteConfig[]; 
   let error: any;
   try {
     text = await tool.execute(
-      { skill: options.skill ?? "co-fixer", prompt: "测试任务", ...(options.args ?? {}) },
+      { skill: options.skill ?? "co-fixer", prompt: "测试任务", background: false, ...(options.args ?? {}) },
       makeExec(),
     );
   } catch (thrown) {
@@ -247,7 +247,7 @@ async function runBatch(options: StubOptions & { routes: SkillRouteConfig[]; tas
   const envelopes: any[] = [];
   const tool: any = createDelegateBatchTool(bucket.ctx, () => options.routes, {});
   const text: string = await tool.execute(
-    { tasks: options.tasks, ...(options.args ?? {}) },
+    { tasks: options.tasks, background: false, ...(options.args ?? {}) },
     makeToolRunContext({
       agent: {
         id: "p-route-receipt",
@@ -714,9 +714,9 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   });
   let routes: SkillRouteConfig[] = [{ name: "co-fixer", provider: "pa", model: "m1" }];
   const tool: any = createDelegateTool(bucket.ctx, () => routes);
-  const first: string = await tool.execute({ skill: "co-fixer", prompt: "第一次" }, makeExec());
+  const first: string = await tool.execute({ skill: "co-fixer", prompt: "第一次", background: false }, makeExec());
   routes = [{ name: "co-fixer", provider: "pb", model: "m2" }];
-  const second: string = await tool.execute({ skill: "co-fixer", prompt: "第二次" }, makeExec());
+  const second: string = await tool.execute({ skill: "co-fixer", prompt: "第二次", background: false }, makeExec());
   check("第一次归属 h1 且实际 pa/m1", first.includes("child=h1") && first.includes("实际 pa/m1"));
   check("第二次归属 h2 且实际 pb/m2", second.includes("child=h2") && second.includes("实际 pb/m2"));
   check("第一次结果没有被第二次污染", first.includes("pb/m2") === false);

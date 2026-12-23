@@ -435,14 +435,7 @@ export function createDelegateBatchTool(
       customRoles: roleTables.customRoles,
       disabledSkills: config.disabledSkills,
     };
-    // 批2：后台判定配置与 delegate 单发同口径：settings 优先，config 兜底；enabled 缺省 false。
-    const bgCfg = settingsNow.delegateBackground ?? config.delegateBackground;
-    const background = {
-      enabled: bgCfg?.enabled === true,
-      defaultFor: Array.isArray(bgCfg?.defaultFor)
-        ? bgCfg.defaultFor.filter((name: unknown): name is string => typeof name === "string" && name.length > 0)
-        : ([] as string[]),
-    };
+    // 0.17.0：后台委派是固定默认，无 delegateBackground 配置可读（残留配置键不再读取）。
     // 批4 入口瘦身：cohub 待办提醒（批量结果回来后催回写任务面板）默认停用，由原生提醒接管；
     // settings 优先、config 兜底；缺省（含旧调用方不带该字段）→ false = 不注入 deferContext。
     const todoReminder = resolveNativeTakeover(settingsNow.nativeTakeover ?? config.nativeTakeover).todoReminder;
@@ -454,7 +447,6 @@ export function createDelegateBatchTool(
       presetEnabled,
       teamFilter,
       roleTables,
-      background,
       todoReminder,
     };
   }
@@ -978,8 +970,8 @@ export function createDelegateBatchTool(
    *     结果预算都在**各自的 job.run() 内**执行，job 之间互不取消、互不阻塞。
    *
    * 硬约束（对应实施合同）：
- *   1. 后台判定统一走 `decideBackgroundMode`（批2）：显式 `true`/`false` 强制；缺省时才看
- *      `delegateBackground` 配置（enabled && defaultFor 命中本批**全部成员**才后台；缺省关闭 → 前台）。
+   *   1. 后台判定统一走 `decideBackgroundMode`：缺省或显式 `true` → 后台提交；显式 `false` → 前台内联。
+ *      0.17.0 起无 `delegateBackground` 配置开关，也不按角色/defaultFor 判定（残留配置键不再读取）。
    *   2. 无效 task（skill 非法 / 团队越界 / 粒度超限）**不启动 job**，只在自身条目返回 error。
    *   3. jobs 服务缺失、owner 无法解析、`jobs.start` 抛错（容量满 / 无 controller 服务该 owner）
    *      → **该项明确失败**，绝不悄悄回退前台（否则调用方会以为「已后台」而白等 jobId）。
@@ -1535,19 +1527,19 @@ export function createDelegateBatchTool(
     name: "delegate_batch",
     description: "并发执行多个子代理任务：一次调用并行派发 N 个无依赖任务，返回各自结果。"
       + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批默认 5（上限 20），不重试。"
-      + "background:true 时改为「每项各自注册一个独立后台 job」并立即返回各自 jobId（默认等完成通知；缺正文再非阻塞读一次 job_output），不等结果；"
-      + "background:false 强制前台等待结果；省略时由 delegateBackground 配置决定（缺省关闭，即前台；开启后须全部角色命中 defaultFor 才后台）。"
+      + "默认后台：每项各自注册一个独立后台 job 并立即返回各自 jobId（默认等完成通知；缺正文再非阻塞读一次 job_output），不等结果；"
+      + "background:true 同默认后台；background:false 前台内联等待结果（不按角色判定，无配置开关）。"
       + "降级差异（与单发 delegate 不同）：单发后台 start 失败且尚未开始运行时会丢弃草稿并回退前台同步执行；delegate_batch 某项后台提交失败不回退前台，只在该项返回 error，其余已提交 job 不受影响。",
 
     parameters: {
-      // 后台批量开关（仅本批生效）。批2 起与 delegate 单发统一：显式 true/false 强制；
-      // 省略时看 delegateBackground 配置（enabled 缺省 false → 仍是前台；开启后须全部角色命中 defaultFor）。
+      // 显式 background 参数（仅本批生效）。0.17.0 起与 delegate 单发统一：缺省或 true → 后台提交；
+      // false → 前台内联等待。无配置开关、不按角色判定。
       background: {
         type: "boolean",
-        description: "可选，仅作用于本批。true = 每个合法 task 各自注册为一个独立后台 job 并尽快返回汇总"
+        description: "可选，仅作用于本批。缺省或 true = 每个合法 task 各自注册为一个独立后台 job 并尽快返回汇总"
           + "（含原 id/skill/提交状态/jobId；默认等完成通知，缺正文再非阻塞读一次 job_output，取消用 job_kill），"
-          + "本次调用不等待完成；任务不会因本轮正常结束而被中止。false = 强制前台等待结果。"
-          + "省略 = 若配置 delegateBackground.enabled 且 defaultFor 命中本批全部角色（按解析后的实际角色名，与单发同口径）则后台，否则前台（配置缺省关闭 → 前台）。"
+          + "本次调用不等待完成；任务不会因本轮正常结束而被中止。false = 前台内联等待结果（每项在本次调用内完成）。"
+          + "省略 = 默认后台（与 true 同路径）；不按角色/defaultFor 判定，也没有配置开关。"
           + "后台批量不会悄悄回退前台：单项提交失败直接在该项返回 error（单发 delegate 在尚未开始运行时失败会回退前台同步执行）。",
       },
       tasks: {
@@ -1615,7 +1607,7 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables, background, todoReminder } = resolveRuntimeConfig();
+      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables, todoReminder } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
       // 角色表来自上面这一次 resolveRuntimeConfig（读 currentSettings() 的 volatile 快照），
@@ -1688,38 +1680,16 @@ export function createDelegateBatchTool(
         });
       }
 
-      // ★ 批2：统一后台判定（与 delegate 单发同一 helper decideBackgroundMode）。
-      //   - 显式 true 强制后台；显式 false 强制前台；
-      //   - 缺省走 settings/config 的 delegateBackground：enabled 且 defaultFor 命中**全部成员**才后台
-      //     （enabled 缺省 false → 仍为前台，既有默认行为不变）；
-      //   - 只有确认尚未提交（未启动任何子代理/job）才允许回退前台：submitBackgroundBatch 对
-      //     提交失败的项直接返回 error，绝不回退；分支点仍在所有 task 规范化之后，无效 task 同样
-      //     走「不启动、单独报错」的通道。
-      //   - N5：defaultFor 比对的角色名与单发同口径 —— 取解析后的实际角色名 skill.name。
-      //     resolveSkillAndRoute 的 skill 恒来自技能快照（未登记/被禁用 → 兜底默认实施角色），与路由无关；
-      //     这里只读快照、不再调用 getRoutes（避免为判定额外触发路由解析 / listModels 等副作用）。
-      //     若拿原始 requestedSkill 比对，同一配置下可能单发按兜底后的 skill.name 进了后台、批量却留在前台。
-      //     快照异常时保守回退到 requestedSkill（仅影响判定，真正提交时该项照常按失败报 error）。
-      const fallbackSkillName = (() => {
-        try {
-          const fb = skillSnapshot.resolve(DEFAULT_FALLBACK_SKILL);
-          return fb.ok ? fb.role.skill.name : DEFAULT_FALLBACK_SKILL;
-        } catch {
-          return DEFAULT_FALLBACK_SKILL;
-        }
-      })();
-      const backgroundSkillNames = normalized.map(seed => {
-        try {
-          const lookup = skillSnapshot.resolve(seed.requestedSkill);
-          return lookup.ok ? lookup.role.skill.name : fallbackSkillName;
-        } catch {
-          return seed.requestedSkill;
-        }
-      });
+      // ★ 统一后台判定（与 delegate 单发同一 helper decideBackgroundMode）。
+      //   - 0.17.0 起固定默认后台：缺省或显式 true → 后台提交路径（每项独立 job，立即返回 jobId）；
+      //     显式 false → 前台内联路径。不再读 delegateBackground / defaultFor，也不按角色判定。
+      //   - 批次回退/确认规则（保留）：submitBackgroundBatch 对提交失败（jobs 服务缺失、owner 无法解析、
+      //     jobs.start 抛错/容量满）的项直接在该项返回 error，绝不悄悄回退前台或整批取消；
+      //     已成功提交的 job 不受其它项失败影响。分支点仍在所有 task 规范化之后，无效 task 同样
+      //     走后台路径里「不启动 job、单独报错」的通道（不会因一个无效 task 让整批改走前台）。
+      //   - 只有显式 false 才整批前台内联；不存在「后台失败后整批改前台重跑」的路径（防重复派发）。
       const backgroundDecision = decideBackgroundMode({
         explicit: args.background,
-        config: background,
-        skills: backgroundSkillNames,
       });
       const submitResolvedBackground = () => submitBackgroundBatch({
         tasks,
@@ -1749,7 +1719,7 @@ export function createDelegateBatchTool(
       if (args.background === true) {
         return await submitResolvedBackground();
       }
-      // 缺省且配置命中（全部成员 defaultFor）→ 走同一后台提交路径；显式 false 时 backgroundDecision.background=false。
+      // 缺省（默认后台）→ 走同一后台提交路径；显式 false 时 backgroundDecision.background=false → 前台内联。
       if (backgroundDecision.background) {
         return await submitResolvedBackground();
       }

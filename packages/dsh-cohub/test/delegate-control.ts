@@ -1,14 +1,13 @@
-// test/delegate-control.ts —— 批 5：delegate_control 工具面（动作 / 归属授权 / 能力门控 / 开关注册 / 取消结果归类）。
+// test/delegate-control.ts —— 批 5：delegate_control 工具面（动作 / 归属授权 / 能力门控 / 常驻注册与默认可见 / 取消结果归类）。
 // 运行：node --no-warnings test/delegate-control.ts（由 scripts/test-all.mjs 自动纳入）。
+import * as delegateControlApi from "../src/delegate-control.ts";
 import { createBackgroundTaskRegistry } from "../src/background-tasks.ts";
 import {
   DELEGATE_CONTROL_ACTIONS,
   DELEGATE_CONTROL_TOOL,
-  DelegateControlConfig,
   createDelegateControlTool,
   executeDelegateControl,
   installDelegateControlTool,
-  isDelegateControlEnabled,
 } from "../src/delegate-control.ts";
 import { LEAD_SCHEDULER_TOOL_ALLOW } from "../src/lead-tool-names.ts";
 import { ALL_TIERS, SHELL_TOOL, TIER_TOOLS } from "../src/roles.ts";
@@ -226,34 +225,27 @@ function makeFake(handlers: any = {}): any {
 
 // ── G1：常量 / 配置 schema / 纯函数 ─────────────────────────────────────────
 
-group("G1 常量 / 开关 schema / 纯函数");
+group("G1 常量 / 无开关 schema（0.17.0 固定默认）");
 {
   check("工具名 delegate_control", DELEGATE_CONTROL_TOOL === "delegate_control");
   check("六个动作", same([...DELEGATE_CONTROL_ACTIONS].sort(), ["cancel", "list", "pause", "resume", "status", "steer"]));
-  check("DelegateControlConfig({}) 默认 enabled:false", (DelegateControlConfig as any)({})?.enabled === false);
-  check("DelegateControlConfig(undefined) 默认 enabled:false", (DelegateControlConfig as any)(undefined)?.enabled === false);
-  check("DelegateControlConfig({enabled:true}) 读回 true", (DelegateControlConfig as any)({ enabled: true })?.enabled === true);
-  check("isDelegateControlEnabled({enabled:\"yes\"}) 非布尔 true 不算启用", isDelegateControlEnabled({ enabled: "yes" }) === false);
-  check("isDelegateControlEnabled(false)", isDelegateControlEnabled(false) === false);
-  check("isDelegateControlEnabled({enabled:true})", isDelegateControlEnabled({ enabled: true }) === true);
-  check("isDelegateControlEnabled({}) 默认关闭", isDelegateControlEnabled({}) === false);
-  check("isDelegateControlEnabled(volatile.get → enabled:true)", isDelegateControlEnabled({ get: () => ({ enabled: true }) }) === true);
-  check("isDelegateControlEnabled(volatile.get → enabled:false)", isDelegateControlEnabled({ get: () => ({ enabled: false }) }) === false);
-  check("isDelegateControlEnabled(undefined) 默认关闭", isDelegateControlEnabled(undefined) === false);
+  check("delegate-control 模块不再导出 DelegateControlConfig / isDelegateControlEnabled", !("DelegateControlConfig" in delegateControlApi) && !("isDelegateControlEnabled" in delegateControlApi));
   const cfgDefault: any = Config({});
-  check("Config({}).delegateControl.get() 默认 enabled:false", cfgDefault.delegateControl?.get?.()?.enabled === false);
-  check("CohubSettingsSchema({}).delegateControl 默认 enabled:false", (CohubSettingsSchema as any)({})?.delegateControl?.enabled === false);
-  const cfgOn: any = Config({ delegateControl: { enabled: true } });
-  check("Config({delegateControl:{enabled:true}}) 读回 enabled:true（volatileSchema → Config → currentSettings 路径）", cfgOn.delegateControl?.get?.()?.enabled === true);
-  check("启用 delegateControl 不影响 delegateBackground 默认关闭", cfgOn.delegateBackground?.get?.()?.enabled === false);
+  check("Config({}) 不再暴露 delegateControl / delegateBackground 配置（无开关可开）", cfgDefault.delegateControl === undefined && cfgDefault.delegateBackground === undefined);
+  const settingsDefault: any = (CohubSettingsSchema as any)({});
+  check("CohubSettingsSchema({}) 不再包含 delegateControl / delegateBackground 键", settingsDefault.delegateControl === undefined && settingsDefault.delegateBackground === undefined);
+  const cfgLegacy: any = Config({ delegateControl: { enabled: true }, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } });
+  check("残留 delegateControl / delegateBackground 键不再被解析（不是 volatileSchema：无 get）", typeof cfgLegacy.delegateControl?.get !== "function" && typeof cfgLegacy.delegateBackground?.get !== "function");
+  const settingsLegacy: any = (CohubSettingsSchema as any)({ delegateControl: { enabled: false }, delegateBackground: { enabled: false } });
+  check("残留键在 settings 里不被读取（无 get 访问器，工具面默认行为不受影响）", typeof settingsLegacy.delegateControl?.get !== "function" && typeof settingsLegacy.delegateBackground?.get !== "function");
+  check("其余配置键仍正常解析（未被误删）", typeof cfgDefault.delegateRetry?.get === "function" && typeof cfgDefault.schedule?.get === "function");
 }
 
 // ── G2：注册（0.2 register + when）与运行期 guard ────────────────────────────
 
-group("G2 注册与可见性（0.2 register + when，热切换，运行期 guard）");
+group("G2 注册与可见性（0.2 register + when，默认可用，仅非子代理主会话可见，运行期 guard）");
 {
   const w = world();
-  let enabled = false;
   const regs: any[] = [];
   const ctx: any = {
     tools: {
@@ -266,36 +258,25 @@ group("G2 注册与可见性（0.2 register + when，热切换，运行期 guard
       },
     },
   };
-  const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry, readEnabled: () => enabled });
-  check("常驻注册一次（开关关闭也注册，工具名稳定）", regs.length === 1);
+  const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry });
+  check("常驻注册一次（无开关，工具始终注册，工具名稳定）", regs.length === 1);
   const tool = regs[0].tool;
   check("注册的工具名", tool?.name === "delegate_control");
-  check("关闭时 when(lead)=false（不暴露）", regs[0].opts.when({ agent: lead }) === false);
-  check("关闭时 when(undefined)/when({}) 安全返回 false", regs[0].opts.when(undefined) === false && regs[0].opts.when({}) === false);
+  check("默认即可见：when(lead)=true（无需任何开关）", regs[0].opts.when({ agent: lead }) === true);
+  check("默认 when(undefined)/when({}) 安全返回 false", regs[0].opts.when(undefined) === false && regs[0].opts.when({}) === false);
+  check("默认非子代理主会话以外的会话不可见：子代理 origin / delegationDepth / 无 id", regs[0].opts.when({ agent: child }) === false && regs[0].opts.when({ agent: deepChild }) === false && regs[0].opts.when({ agent: {} }) === false);
   const tVis = await spawn(w.registry, "sess-lead", "job-vis");
   let r: any = await call(tool, lead, { action: "list" });
-  check("关闭时运行期 guard 拒绝 list（CAPABILITY_UNAVAILABLE）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "list", JSON.stringify(r));
-  check("guard 文案指明开关未开启与会话限制", includesAll(r.reason, ["delegateControl.enabled", "未开启"]));
-  enabled = true;
-  check("开启后 when(lead)=true", regs[0].opts.when({ agent: lead }) === true);
-  check("开启后 when(origin:subagent)=false", regs[0].opts.when({ agent: child }) === false);
-  check("开启后 when(delegationDepth:1)=false", regs[0].opts.when({ agent: deepChild }) === false);
-  check("开启后 when 无 agent=false", regs[0].opts.when({}) === false && regs[0].opts.when(undefined) === false);
-  check("开启后 when 无 id 的 agent=false", regs[0].opts.when({ agent: {} }) === false);
-  r = await call(tool, lead, { action: "list" });
-  check("开启后 lead list 成功并返回后台任务", r.ok === true && r.action === "list" && r.count === 1 && r.tasks?.[0]?.taskId === tVis.taskId && r.tasks?.[0]?.jobId === "job-vis", JSON.stringify(r));
+  check("默认 lead list 成功并返回后台任务", r.ok === true && r.action === "list" && r.count === 1 && r.tasks?.[0]?.taskId === tVis.taskId && r.tasks?.[0]?.jobId === "job-vis", JSON.stringify(r));
   r = await call(tool, child, { action: "list" });
-  check("开启后子代理运行期仍被拒（不暴露、不可用）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
+  check("子代理运行期被拒（不暴露、不可用）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "list", JSON.stringify(r));
+  check("guard 文案指明仅非子代理主会话可用", includesAll(r.reason, ["子代理", "不可用", "主会话"]));
   r = await call(tool, deepChild, { action: "list" });
-  check("开启后 delegationDepth 子代理运行期仍被拒", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE");
-  r = await call(tool, lead, { action: "steer", taskId: tVis.taskId, message: "启用后第一条方向" });
-  check("开启后 steer 经工具可用", r.ok === true && r.directionVersion === 2 && r.state === "running" && r.messageId === "msg-1", JSON.stringify(r));
+  check("delegationDepth 子代理运行期同样被拒", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE");
+  r = await call(tool, lead, { action: "steer", taskId: tVis.taskId, message: "默认可用后的第一条方向" });
+  check("默认即可 steer（无需开关）", r.ok === true && r.directionVersion === 2 && r.state === "running" && r.messageId === "msg-1", JSON.stringify(r));
   r = await call(tool, lead, { action: "cancel", taskId: tVis.taskId });
-  check("开启后 cancel 经工具可用", r.ok === true && r.cancelled === true && r.state === "cancelled" && r.terminal === true, JSON.stringify(r));
-  enabled = false;
-  check("关闭后 when(lead)=false（开关热切换即生效，无需重注册）", regs[0].opts.when({ agent: lead }) === false);
-  r = await call(tool, lead, { action: "list" });
-  check("关闭后再次运行期拒绝 list", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
+  check("默认即可 cancel（无需开关）", r.ok === true && r.cancelled === true && r.state === "cancelled" && r.terminal === true, JSON.stringify(r));
   handle.dispose();
   check("dispose 调用注册返回的注销函数", regs[0].disposed === 1);
   handle.dispose();
@@ -309,7 +290,7 @@ group("G2 注册与可见性（0.2 register + when，热切换，运行期 guard
   let threw = false;
   let handle: any;
   try {
-    handle = installDelegateControlTool(ctx, { backgroundTasks: w.registry, readEnabled: () => true });
+    handle = installDelegateControlTool(ctx, { backgroundTasks: w.registry });
   } catch {
     threw = true;
   }
@@ -328,35 +309,23 @@ group("G2 注册与可见性（0.2 register + when，热切换，运行期 guard
 group("G2b tools.include 路径（白名单校验 getAll(undefined) + scope 可见性 + 运行期 guard）");
 {
   const w = world();
-  let enabled = false;
   let included: any;
   let includeDisposed = 0;
   const ctx: any = { tools: { include(reg: any) { included = reg; return () => { includeDisposed += 1; }; } } };
   const tVis = await spawn(w.registry, "sess-lead", "job-inc");
-  const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry, readEnabled: () => enabled });
+  const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry });
   check("include 被调用且提供 getAll/get", included !== undefined && typeof included.getAll === "function" && typeof included.get === "function");
-  check("关闭时 getAll(undefined) 仍含工具定义（无作用域目录供宿主 restrict 白名单校验）", Array.isArray(included.getAll(undefined)) && included.getAll(undefined).length === 1 && included.getAll(undefined)[0]?.name === "delegate_control");
-  check("关闭时 getAll(lead)=[] 且 get(lead)=undefined；get(name) 无 scope 返回同一目录定义", included.getAll(lead).length === 0 && included.get("delegate_control", lead) === undefined && included.get("delegate_control") === included.getAll(undefined)[0]);
-  // 运行期 guard：用开启时拿到的工具对象在关闭后调用仍须被拒（scope 可见性 + canExecute 双重防护）。
-  enabled = true;
+  check("getAll(undefined) 含工具定义（无作用域目录供宿主 restrict 白名单校验）", Array.isArray(included.getAll(undefined)) && included.getAll(undefined).length === 1 && included.getAll(undefined)[0]?.name === "delegate_control");
   const listed = included.get("delegate_control", lead);
-  check("开启后 get(lead) 返回工具对象且与 getAll(lead)[0] 同一", listed !== undefined && listed === included.getAll(lead)[0] && listed.name === "delegate_control");
-  enabled = false;
-  let r: any = await call(listed, lead, { action: "list" });
-  check("include 路径关闭时即使拿到工具对象，运行期 guard 仍拒绝（when 等价机制）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
-  enabled = true;
-  check("开启后 getAll(lead) 含 delegate_control", included.getAll(lead).length === 1 && included.get("delegate_control", lead)?.name === "delegate_control");
-  check("开启后 getAll(undefined) 仍含同一工具、get(name) 无 scope 返回该工具（目录稳定，可见性由 scope + 运行期 guard 负责）", included.getAll(undefined).length === 1 && included.getAll(undefined)[0] === listed && included.get("delegate_control") === listed);
-  check("开启后子代理 / 无 id / null scope 不可见", included.getAll(child).length === 0 && included.get("delegate_control", child) === undefined && included.getAll({}).length === 0 && included.getAll(null).length === 0 && included.get("delegate_control", null) === undefined);
+  check("默认即出现：get(lead) 返回工具对象且与 getAll(lead)[0] 同一、getAll(lead) 含 delegate_control", listed !== undefined && listed === included.getAll(lead)[0] && listed.name === "delegate_control" && included.getAll(lead).length === 1);
+  check("get(name) 无 scope 返回同一目录定义（目录稳定，可见性由 scope + 运行期 guard 负责）", included.getAll(undefined).length === 1 && included.getAll(undefined)[0] === listed && included.get("delegate_control") === listed);
+  check("默认子代理 / 无 id / null scope 不可见", included.getAll(child).length === 0 && included.get("delegate_control", child) === undefined && included.getAll(deepChild).length === 0 && included.getAll({}).length === 0 && included.getAll(null).length === 0 && included.get("delegate_control", null) === undefined);
   check("get 其他名字返回 undefined", included.get("delegate_resume", lead) === undefined);
-  r = await call(listed, lead, { action: "list" });
-  check("include 路径开启后 lead 可用", r.ok === true && r.count === 1 && r.tasks[0].taskId === tVis.taskId, JSON.stringify(r));
+  let r: any = await call(listed, lead, { action: "list" });
+  check("include 路径默认 lead 可用", r.ok === true && r.count === 1 && r.tasks[0].taskId === tVis.taskId, JSON.stringify(r));
   check("S4：delegate_control 返回不含 accepted 字段（最终结果只看 ok / state）", r.ok === true && !("accepted" in r) && !("stage" in r), JSON.stringify(r));
   r = await call(listed, child, { action: "list" });
-  check("include 路径开启后子代理运行期仍拒（防拿到工具对象后越权）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
-  enabled = false;
-  r = await call(listed, lead, { action: "list" });
-  check("include 路径关闭后运行期拒绝", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE");
+  check("include 路径子代理运行期仍拒（防拿到工具对象后越权）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
   handle.dispose();
   check("S2：include 路径 dispose 调用 include 返回的 disposer", includeDisposed === 1, String(includeDisposed));
   let includeDisposeTwice = false;

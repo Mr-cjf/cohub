@@ -113,7 +113,7 @@ async function delegateError(options: {
     { delegateRetry: { maxRetries: 0 } },
   );
   try {
-    await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec({ agentCtx: options.agentCtx }));
+    await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec({ agentCtx: options.agentCtx }));
   } catch (error) {
     return error;
   }
@@ -387,7 +387,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     () => [],
     { delegateRetry: { maxRetries: 0 } },
   );
-  const okText = await okTool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+  const okText = await okTool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("成功路径逐字不变", String(okText).includes("正常结果") && !String(okText).includes("pending"));
 }
 
@@ -413,7 +413,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   };
   const tool: any = createDelegateBatchTool(ctx, () => [], {});
   const text: string = await tool.execute(
-    { tasks: [{ id: "t-raw", skill: "co-fixer", prompt: "会失败的任务" }] },
+    { tasks: [{ id: "t-raw", skill: "co-fixer", prompt: "会失败的任务" }], background: false },
     {
       agent: { id: "p-batch-raw", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
@@ -448,7 +448,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   const envelopes2: any[] = [];
   const tool2: any = createDelegateBatchTool(ctx2, () => [], {});
   const text2: string = await tool2.execute(
-    { tasks: [{ id: "t-long", skill: "co-fixer", prompt: "长失败" }] },
+    { tasks: [{ id: "t-long", skill: "co-fixer", prompt: "长失败" }], background: false },
     {
       agent: { id: "p-batch-long", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
@@ -621,7 +621,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   const envelopes: any[] = [];
   const tool: any = createDelegateBatchTool(rejectCtx(), () => [], {});
   const text: string = await tool.execute(
-    { tasks: [{ id: "t-reject", skill: "co-fixer", prompt: "会 reject 的任务" }] },
+    { tasks: [{ id: "t-reject", skill: "co-fixer", prompt: "会 reject 的任务" }], background: false },
     {
       agent: { id: "p-reject", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
@@ -640,7 +640,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   const envelopes2: any[] = [];
   const tool2: any = createDelegateBatchTool(rejectCtx(sq.service), () => [], {});
   await tool2.execute(
-    { tasks: [{ id: "t-reject2", skill: "co-fixer", prompt: "会 reject 的任务" }] },
+    { tasks: [{ id: "t-reject2", skill: "co-fixer", prompt: "会 reject 的任务" }], background: false },
     {
       agent: { id: "p-reject2", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
@@ -687,6 +687,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
         { id: "t-ok", skill: "co-fixer", prompt: "成功任务" },
         { id: "t-fail", skill: "co-fixer", prompt: "失败任务" },
       ],
+      background: false,
     },
     {
       agent: { id: "p-small", session: { header: { delegationDepth: 0 } } },
@@ -729,7 +730,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     { delegateRetry: { maxRetries: 0 } });
   let err: any = null;
   try {
-    await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+    await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   } catch (error) { err = error; }
   check("仍抛错（失败状态保留，不伪装成功）", err instanceof Error);
   check("Error.message === 子会话末尾 terminal error", err?.message === RAW);
@@ -748,7 +749,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     { delegateRetry: { maxRetries: 0 } });
   let err2: any = null;
   try {
-    await tool2.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+    await tool2.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   } catch (error) { err2 = error; }
   check("无会话通道时原 message 原样上抛", err2?.message === GENERIC);
   check("无会话通道时不新增 cause（旧行为不变）", err2?.cause === undefined);
@@ -761,7 +762,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   const callsBefore = sq.calls.length;
   let err3: any = null;
   try {
-    await tool3.execute({ skill: "co-fixer", prompt: "任务" }, makeExec({ signal: abortedAc.signal }));
+    await tool3.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec({ signal: abortedAc.signal }));
   } catch (error) { err3 = error; }
   check("已中止时原样上抛（旧 assistant 片段不替代 abort 归因）", err3?.message === GENERIC);
   check("已中止时不读子会话（不新增 readSession）", sq.calls.length === callsBefore);

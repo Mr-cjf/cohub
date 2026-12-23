@@ -339,19 +339,12 @@ export interface DelegateConfig {
   teams?: readonly TeamConfig[];
   /** 当前团队 id（Config.activeTeam 透传）：空串 = 不限制；指向不存在的团队同样视为不限制。 */
   activeTeam?: string;
-  /** 后台 job 模式（background delegate）：默认关闭 → 完全保持前台同步行为。
-   *  开启后 delegate 把这次运行注册为 DSH 后台 job 并立即返回 jobId；
-   *  主代理默认等完成通知（完成通知与空闲唤醒由宿主及其配置决定，不承诺次数），
-   *  需要正文时非阻塞 job_output 读一次，显式阻塞依赖才 wait: true。等待期间可并行推进其他工作。
-   *  jobs 服务不可用 / start() 拒绝时自动降级回前台同步（对该次调用完全透明）。 */
-  delegateBackground?: {
-    /** 缺省判定总开关：**只影响「未显式传 background」的那一档**
-     *  （enabled && defaultFor 命中 → 后台）。显式 args.background=true 永远强制后台，
-     *  false 永远强制前台，都不看本字段。 */
-    enabled?: boolean;
-    /** 这些 skill 在「未显式传 background」时默认走后台 */
-    defaultFor?: string[];
-  };
+  // 0.17.0：原 delegateBackground（enabled/defaultFor）已移除。后台委派为固定默认：
+  // delegate 省略 background 即后台提交；显式 background:false 仍前台内联。配置里残留的 delegateBackground 不再读取。
+  // 后台语义：delegate 把这次运行注册为 DSH 后台 job 并立即返回 jobId；
+  // 主代理默认等完成通知（完成通知与空闲唤醒由宿主及其配置决定，不承诺次数），
+  // 需要正文时非阻塞 job_output 读一次，显式阻塞依赖才 wait: true。等待期间可并行推进其他工作。
+  // jobs 服务不可用 / start() 拒绝且运行体尚未启动时，安全回退前台同步（见 ⑦b 注释）。
   /** 批2：后台任务控制表（index.ts 注入；独立于 office/observer）。缺省时工具自建一个本地实例。 */
   backgroundTasks?: BackgroundTasksService;
   /** 整合接线 a：路由回执台账（index.ts 注入 cohubRouteReceipts 服务；缺省时只产出回执不入账）。
@@ -2737,14 +2730,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     const scheduleCfg = settingsNow.schedule ?? config.schedule;
     // P1-3（子代理结果预算）：settings 优先，config 兜底；缺省值即生效（用户不改也能工作）
     const budget = resolveResultBudget(settingsNow.resultBudget ?? config.resultBudget);
-    // 后台 job 模式（background delegate）：settings 优先，config 兜底；缺省 enabled=false（行为不变）
-    const bgCfg = settingsNow.delegateBackground ?? config.delegateBackground;
-    const background = {
-      enabled: bgCfg?.enabled === true,
-      defaultFor: Array.isArray(bgCfg?.defaultFor)
-        ? bgCfg.defaultFor.filter((n: unknown): n is string => typeof n === "string" && n.length > 0)
-        : [],
-    };
+    // 0.17.0：后台委派是固定默认，无 delegateBackground 配置可读。
     // 子代理独立精简 preset：默认开启（settings 优先，config 兜底；缺省 true = 新行为）
     const presetCfg = settingsNow.delegateSubagentPreset ?? config.delegateSubagentPreset;
     const subagentPresetEnabled = presetCfg?.enabled ?? true;
@@ -2770,7 +2756,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     // 批4 入口瘦身：cohub 待办提醒（委派结果回来后催回写任务面板）默认停用，由原生提醒接管；
     // settings 优先、config 兜底；缺省（含旧调用方不带该字段）→ false = 不注入 deferContext。
     const todoReminder = resolveNativeTakeover(settingsNow.nativeTakeover ?? config.nativeTakeover).todoReminder;
-    return { retry, stall, schedule: scheduleCfg, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder };
+    return { retry, stall, schedule: scheduleCfg, budget, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder };
   }
 
   // P3-2（N1）：环境契约持久化配置归一（默认 auto；无缓存时行为不变；读写失败静默降级）
@@ -2779,7 +2765,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
   return defineTool({
     name: "delegate",
     description: "委派单一子代理：直接传队员名和任务书，自动注入角色指令并执行，无需先调用 skill 工具。"
-      + "background：true=强制后台返 jobId；false=强制前台；缺省=按配置。",
+      + "background：缺省或 true=后台提交返 jobId；false=前台同步等待结果。",
 
     parameters: {
       skill: {
@@ -2794,7 +2780,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       },
       background: {
         type: "boolean",
-        description: "true=强制后台返 jobId；false=强制前台同步；缺省=按配置（enabled && skill 命中 defaultFor）",
+        description: "可选。缺省或 true=后台提交并立即返回 jobId（默认等完成通知，缺正文用 job_output 取）；false=前台同步等待结果",
       },
     },
 
@@ -2830,7 +2816,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
-      const { retry, stall, schedule, budget, background, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder } = resolveRuntimeConfig();
+      const { retry, stall, schedule, budget, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
         + " wallMs=" + (schedule?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS));
@@ -3529,13 +3515,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       };
 
       // ⑦b 后台模式（background delegate）：把这次运行注册为 DSH 后台 job 并立即返回 jobId。
-      //      三档语义（显式传参永远优先于配置）：
-      //        args.background === true  → 强制后台（显式指令，不看 delegateBackground.enabled）
-      //        args.background === false → 强制前台（不看 defaultFor）
-      //        args.background 缺省      → 看 config：enabled && defaultFor.includes(skill)
-      //      （缺省 enabled=false 时即完全走原前台路径，行为不变、向后兼容）
-      //      兜底：jobs 服务缺失 / start() 拒绝（无 job controller 服务该 owner、超出每 owner
-      //      并发上限 10、owner 不是存活 Agent 实例…）→ warn + 回退前台（对快调用完全透明）。
+      //      0.17.0 起固定三档语义（无配置开关）：
+      //        args.background === true 或 缺省 → 默认后台提交，立即返回 jobId
+      //        args.background === false → 前台内联同步等待结果
+      //      兜底（仅「未提交」才回退，防重复派发）：jobs 服务缺失 / start() 拒绝（无 job controller
+      //      服务该 owner、超出每 owner 并发上限 10、owner 不是存活 Agent 实例…）且 run() 从未执行
+      //      → 丢弃控制表草稿 + warn + 回退前台内联；若运行体已启动却拿不到 jobId → abort 本地运行体、
+      //      丢弃草稿并明确报错，绝不回退前台重复派发。
       // 降级原因（诊断可见性）：后台不可用时的简短说明，供显式请求后台的调用方在返回文本里看到。
       // 当前 DSH 进程不落盘 logger 输出，只打 warn 等于静默降级 → 必须回传到工具返回文本。
       let bgFallbackReason: string | undefined;
@@ -3549,11 +3535,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         return text.length > 200 ? text.slice(0, 200) : text;
       };
 
-      // 批2：统一后台判定（与 delegate_batch 同一 helper）：显式 true/false 强制；缺省走配置 enabled+defaultFor。
+      // 统一后台判定（与 delegate_batch 同一 helper）：缺省或 true → 后台；显式 false → 前台内联。
       const bgDecision = decideBackgroundMode({
         explicit: args.background,
-        config: background,
-        skills: [skill.name],
       });
       if (bgDecision.background) {
         // 优先从 owner（exec.agent）的 ctx 取：servesOwner 按 agent scope 判定 controller，
@@ -3783,9 +3767,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       // 批4 入口瘦身：cohub 提醒默认停用（todoReminder=false → 不调 deferContext），由原生提醒接管；
       // nativeTakeover.todoReminder=true 时恢复旧行为。
       if (todoReminder) maybeDeferTodoNudge(exec);
-      // 显式请求后台却降级 → 把原因附在**前台结果之后**回传（不能提前 return：
-      // 前台结果本身才是有用产出）。走配置默认的那一档不追加，避免给常规调用添噪音。
-      if (args.background === true && bgFallbackReason !== undefined) {
+      // 后台（默认或显式 true）不可用而降级 → 把原因附在**前台结果之后**回传（不能提前 return：
+      // 前台结果本身才是有用产出）。默认即后台，所以缺省调用降级时同样追加，让调用方知道这次是内联结果。
+      if (bgFallbackReason !== undefined) {
         return foregroundText + "\n\n[后台不可用，已回退前台同步执行：" + bgFallbackReason + "]";
       }
       return foregroundText;

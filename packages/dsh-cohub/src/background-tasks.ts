@@ -81,87 +81,34 @@ export const MAX_ATTEMPT_RECORDS = 16;
 // 一、后台判定（delegate 与 delegate_batch 共用）
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface DelegateBackgroundPolicy {
-  readonly enabled?: boolean;
-  /** 仅精确角色名匹配（完整字符串相等）：不支持 "*" 等通配符（N2；通配符按字面量比较，不会展开命中）。 */
-  readonly defaultFor?: readonly string[];
-}
-
-export type BackgroundDecisionSource = "explicit" | "config";
+export type BackgroundDecisionSource = "explicit" | "default";
 
 export type BackgroundDecisionReason =
   | "explicit-true"
   | "explicit-false"
-  | "config-disabled"
-  | "config-no-default-for"
-  | "config-empty-skills"
-  | "config-default-for"
-  | "config-not-in-default-for";
+  | "default-background";
 
 export interface BackgroundModeDecision {
   readonly background: boolean;
   readonly source: BackgroundDecisionSource;
   readonly reason: BackgroundDecisionReason;
-  /** 当前配置的 enabled 归一值（显式 true/false 时不参与判定，仅供诊断）。 */
-  readonly enabled: boolean;
-  readonly defaultFor: readonly string[];
-  readonly skills: readonly string[];
-  /** 未命中 defaultFor 的 skill（全部命中时为空）。 */
-  readonly unmatched: readonly string[];
 }
 
 export interface BackgroundModeInput {
-  /** 工具调用的显式 background 参数：true/false 强制；undefined/null 走配置。 */
+  /** 工具调用的显式 background 参数：true=强制后台；false=强制前台内联；undefined/null=默认后台。 */
   readonly explicit?: boolean | null;
-  readonly config?: DelegateBackgroundPolicy | null;
-  /** 参与判定的 skill 列表：delegate 传 [skill.name]；delegate_batch 传全体 requestedSkill。 */
-  readonly skills: readonly string[];
 }
 
 /**
- * 统一后台判定：
- *   1. explicit === true  → 强制后台（不看配置）
- *   2. explicit === false → 强制前台（不看 defaultFor）
- *   3. 缺省 → config.enabled === true 且 defaultFor 非空，且**全部** skills 命中 defaultFor
- *      （delegate 一个 skill；delegate_batch 全部成员才后台）。enabled 缺省为 false。
- *   注（N2）：defaultFor 仅精确角色名匹配（完整字符串相等），不支持 "*" 或其它通配符。
+ * 统一后台判定（0.17.0 起固定默认后台，无配置开关、不再按角色/defaultFor 判定）：
+ *   1. explicit === false → 前台内联等待结果；
+ *   2. explicit === true 或 缺省 → 后台提交（每个任务各自注册独立 job，立即返回 jobId）。
+ * 不再读取任何配置键（原 delegateBackground.enabled / defaultFor 已移除）。
  */
 export function decideBackgroundMode(input: BackgroundModeInput): BackgroundModeDecision {
-  const enabled = input?.config?.enabled === true;
-  const rawDefaultFor = input?.config?.defaultFor;
-  const defaultFor: readonly string[] = Object.freeze(
-    Array.isArray(rawDefaultFor)
-      ? rawDefaultFor.filter((name): name is string => typeof name === "string" && name.length > 0)
-      : [],
-  );
-  const skills: readonly string[] = Object.freeze(
-    Array.isArray(input?.skills)
-      ? input.skills.filter((name): name is string => typeof name === "string" && name.length > 0)
-      : [],
-  );
-  const make = (
-    background: boolean,
-    source: BackgroundDecisionSource,
-    reason: BackgroundDecisionReason,
-    unmatched: readonly string[] = [],
-  ): BackgroundModeDecision =>
-    Object.freeze({
-      background,
-      source,
-      reason,
-      enabled,
-      defaultFor,
-      skills,
-      unmatched: Object.freeze([...unmatched]),
-    });
-  if (input?.explicit === true) return make(true, "explicit", "explicit-true");
-  if (input?.explicit === false) return make(false, "explicit", "explicit-false");
-  if (!enabled) return make(false, "config", "config-disabled");
-  if (defaultFor.length === 0) return make(false, "config", "config-no-default-for");
-  if (skills.length === 0) return make(false, "config", "config-empty-skills");
-  const unmatched = skills.filter(skill => !defaultFor.includes(skill));
-  if (unmatched.length === 0) return make(true, "config", "config-default-for");
-  return make(false, "config", "config-not-in-default-for", unmatched);
+  if (input?.explicit === false) return Object.freeze({ background: false, source: "explicit", reason: "explicit-false" });
+  if (input?.explicit === true) return Object.freeze({ background: true, source: "explicit", reason: "explicit-true" });
+  return Object.freeze({ background: true, source: "default", reason: "default-background" });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

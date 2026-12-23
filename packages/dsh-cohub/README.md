@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.16.1**（移除 `delegate` 单发工具，派发统一走 `delegate_batch`；含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.17.0**（后台委派与 `delegate_control` 固定默认启用，移除 `delegateBackground` / `delegateControl` 配置开关；含 DSH 原生能力整合与 `nativeTakeover`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -186,16 +186,17 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ### 后台批量派发（`delegate_batch`）
 
-`delegate_batch` 默认等整批结果返回。顶层 `background: true` 语义为**只提交、不等待**：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。
+`delegate_batch` 默认后台：省略 `background` 与 `background: true` 等价——每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。显式 `background: false` 才前台内联等待整批结果。
 
-> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；后台化把 `background: true` 写在顶层）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
+> **0.17.0 迁移（破坏性）**：省略 `background` 的调用从「前台等结果」变为「立刻返回 `submitted` + `jobId`」。需要同步拿到结果请显式写 `background: false`。`delegateBackground`（`enabled` / `defaultFor`）配置键已移除、不再读取；后台与否不再按角色判定。
 
-- **省略 `background` 的判定**：单任务（`tasks` 单元素）与批量共用同一规则——仅当 `delegateBackground.enabled === true` 且 `defaultFor` 命中本批**全部**角色（按解析后的实际角色名，兜底后为 `co-fixer` 等）时才自动后台；否则前台等待。配置缺省 `enabled: false` → 始终前台。
-- **破坏性变更（开启 `delegateBackground` 的部署必读）**：0.14.x 及以前批量只认显式 `background: true`，不读 `config.delegateBackground`。升级后，已开启 `delegateBackground` 且 `defaultFor` 命中的部署里，省略 `background` 的批量调用会从「前台等结果」变成「立刻返回 `submitted` + `jobId`」。不想自动后台请显式写 `background: false`，或调整 `defaultFor`；默认安装（`enabled: false`）行为不变。
-- **降级差异**：`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响。
-- 结果用 `job_output` 取，取消用 `job_kill`（开启 `delegateControl` 后也可用 `delegate_control` 查看/取消后台任务）；失败隔离：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
+> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；`background` 写在顶层）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
+
+- **降级差异**：`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响；只有显式 `background: false` 才走前台内联。
+- 结果用 `job_output` 取，取消用 `job_kill`；`delegate_control` 默认注册，非子代理会话（主代理 / 纯调度队长）可直接用它查看 / steer / 取消后台任务（`list` / `status` / `steer` / `cancel`；`pause` / `resume` 仍受宿主能力门控）。
+- **失败隔离**：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
 - 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
-- 前台批量行为不变（`background: false` 强制前台；默认配置下省略同样走前台）。
+- 前台批量（显式 `background: false`）行为不变：整批内联等待每项 `{ status, result, error }`。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（并行 subagent）→ co-planner 方案 → 审核 → 执行 → 验证
@@ -326,18 +327,14 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 ### 后台控制面与原生接管开关
 
-以下开关的默认值均为 `false`，即默认不启用 CoHub 的后台控制面与旧入口。`nativeTakeover` 三键为 `false` 表示由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。`delegateControl.enabled: false` 时 `delegate_control` 不出现在模型会话的工具列表，也不可执行。不配置与采用下列默认配置等价：
+`delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 缺省即后台提交（显式 `background: false` 才前台内联），不受配置控制。原 `delegateControl` 与 `delegateBackground` 配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
+
+本节的开关只剩 `nativeTakeover` 三键，默认值均为 `false`，即由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。不配置与采用下列默认配置等价：
 
 ```yaml
 - id: cohub
   name: 'dsh-cohub'
   config:
-    # 后台任务控制面：默认关闭（工具对模型不可见、不可执行）。
-    # 开启后仅非子代理会话（主代理 / 纯调度队长）可见并可调用 delegate_control：
-    #   list / status / steer / pause / resume / cancel（含整批与成员取消，owner 校验）。
-    # pause / resume 受宿主能力门控，当前 rc.4 一律返回 CAPABILITY_UNAVAILABLE。
-    # 本开关不改变 delegate_batch 的后台提交判定。
-    delegateControl: { enabled: false }
     # 原生接管（入口瘦身）：三个键默认 false = 由 DSH 原生能力接管；
     # 显式置 true 才恢复 cohub 旧入口（严格 === true，字符串 "true" / 1 不算）。
     nativeTakeover:
@@ -346,7 +343,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
       jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
 ```
 
-`delegateBackground` 的默认配置仍是 `enabled: false`（单任务与批量的配置驱动后台都关闭）。
+`delegate_control`（`list` / `status` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验）不再有 `delegateControl` 键：非子代理会话默认可用，`pause` / `resume` 受宿主能力门控（宿主不支持时返回 `CAPABILITY_UNAVAILABLE`）。`delegateBackground` 键同样已移除：单任务与批量缺省一律后台提交，显式 `background: false` 才前台内联。
 
 三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
 

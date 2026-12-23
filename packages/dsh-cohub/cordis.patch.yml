@@ -159,19 +159,16 @@
         #     cli: graphify            # 或绝对路径，如 C:\Users\me\AppData\Roaming\npm\graphify.cmd
         graphify:
           enabled: false
-        # delegateControl（批5 / M2「开关试用」）：delegate_control 工具面开关，**默认关闭**（enabled: false）。
-        # 关闭时：工具不进入模型 schema、不可执行，默认仍为前台、现有默认行为逐字不变。
-        # 启用后：主代理 / 纯调度队长（非子代理会话）获得 delegate_control 工具
-        #   （list / status / steer / pause / resume / cancel，cancel 支持 batchId 整批与 batchId+itemId 成员）；
+        # delegateControl / delegateBackground（已于 0.17.0 移除，配置键不再读取，残留也不报错）：
+        #   delegate_control 是固定能力：工具始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用，
+        #   子代理会话不可见、不可执行；无需也无法通过配置启停。
+        #   动作：list / status / steer / pause / resume / cancel（cancel 支持 batchId 整批与 batchId+itemId 成员）；
         #   每轮新用户消息由工具说明引导先 list 发现仍活跃的后台任务。
         #   只有任务 owner 或真实存活的祖先会话可控制；整批/成员取消仅 owner。
         #   pause / resume 仍集中受 native-capabilities 门控：rc.4 宿主恒返 CAPABILITY_UNAVAILABLE（不支持暂停/恢复）。
-        # 本开关不改变 delegate_batch 的委派与后台提交判定（仍由 delegateBackground 与显式 background 参数决定）。
-        # 示例（启用）：
-        #   delegateControl:
-        #     enabled: true
-        delegateControl:
-          enabled: false
+        #   后台委派同为固定默认：delegate_batch 缺省或 background:true 一律后台提交（每项独立 jobId），
+        #   显式 background:false 才前台内联；不再读取 delegateBackground.enabled / defaultFor，也不按角色判定。
+        #   请勿再写 delegateControl / delegateBackground 配置段。
         # nativeTakeover（批4 入口瘦身恢复开关）：三个键**默认全 false** = 由 DSH 原生能力接管；
         # 只有严格布尔 true 才恢复 cohub 自有入口（"true" / 1 一律按 false）。cohub 设置页不渲染这三个键，
         # 需在 profile 的 cordis.patch.yml（或等价的 volatile 配置源）里显式配置：

@@ -165,7 +165,7 @@ function check(name: string, cond: boolean) {
   // ① 首次 execute：maxRetries=0 → aborted 不重试，抛错
   let err1: any = null;
   try {
-    await tool.execute({ skill: "co-fixer", prompt: "任务 A" }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
+    await tool.execute({ skill: "co-fixer", prompt: "任务 A", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
   } catch (e) { err1 = e; }
   check("maxRetries=0 → 单次尝试后抛错", err1 && err1.cause?.retries === 0 && spawnCount === 1);
   // 新契约：人话错误 = 子代理最后可见原文（本例是 partial 正文 "partial"）；
@@ -180,19 +180,19 @@ function check(name: string, cond: boolean) {
   check("提交后 get().maxRetries=1", parsed.delegateRetry.get().maxRetries === 1);
 
   // ③ 下次 execute：aborted 后因 maxRetries=1 重试 1 次并成功（spawn 共 2 次）
-  const out2 = await tool.execute({ skill: "co-fixer", prompt: "任务 B" }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
+  const out2 = await tool.execute({ skill: "co-fixer", prompt: "任务 B", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
   check("volatile 更新后下次 execute 重试生效（spawn=2）", out2 === "ok-retry" && spawnCount === 2);
 
   // ④ AbortSignal：exec.signal 已中止 → start 请求携带已中止 signal（delegate 原样转发链）
   const ac = new AbortController();
   ac.abort();
-  await tool.execute({ skill: "co-fixer", prompt: "任务 C" }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: ac.signal }));
+  await tool.execute({ skill: "co-fixer", prompt: "任务 C", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: ac.signal }));
   check("已中止信号转发到子代理 start 请求", forwardedAborted);
 
   // ⑤ reasoningEffort 路由（只配强度、不配 provider/model）经 volatile 提交后下一次 execute 生效
   const nextEffort = Config({ skills: [{ name: "co-fixer", reasoningEffort: "low" }] });
   updateVolatile(parsed.skills, nextEffort.skills);
-  await tool.execute({ skill: "co-fixer", prompt: "任务 D" }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
+  await tool.execute({ skill: "co-fixer", prompt: "任务 D", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
   check("只配 reasoningEffort → 子代理 start 收到 agentOptions.reasoningEffort",
     lastAgentOptions?.reasoningEffort === "low");
   check("只配 reasoningEffort 时不覆盖 provider/model",
@@ -223,7 +223,7 @@ function check(name: string, cond: boolean) {
   };
   const batchTool: any = createDelegateBatchTool(ctx, () => [], {});
   const out: any = await batchTool.execute(
-    { tasks: [{ skill: "co-explorer", prompt: "任务 1" }, { skill: "co-fixer", prompt: "任务 2" }] },
+    { tasks: [{ skill: "co-explorer", prompt: "任务 1" }, { skill: "co-fixer", prompt: "任务 2" }], background: false },
     { agent: { id: "p-batch", session: { header: { delegationDepth: 0 } } }, signal: new AbortController().signal },
   );
   check("delegate_batch 在仅 startActivation 下 spawn 2 次", batchSpawns === 2);
@@ -258,7 +258,7 @@ function check(name: string, cond: boolean) {
   };
   const batchTool: any = createDelegateBatchTool(ctx, () => [], {});
   const out: any = await batchTool.execute(
-    { tasks: [{ skill: "co-fixer", prompt: "任务 1" }] },
+    { tasks: [{ skill: "co-fixer", prompt: "任务 1" }], background: false },
     { agent: { id: "p-batch-diag", session: { header: { delegationDepth: 0 } } }, signal: new AbortController().signal },
   );
   check("delegate_batch 输出含 diagnostic 原文", String(out).includes(DIAG));

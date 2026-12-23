@@ -29,8 +29,8 @@ import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type Back
 import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
 // 整合接线 a：路由回执台账（cohubRouteReceipts）——按 taskId+attempt / dispatchId 对回执做准入与新旧判定。
 import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receipt.ts";
-// 批5：delegate_control 工具面（后台任务发现 / 查询 / 控制）+ M2 开关 delegateControl.enabled。
-import { DelegateControlConfig, installDelegateControlTool, isDelegateControlEnabled } from "./delegate-control.ts";
+// delegate_control 工具面（后台任务发现 / 查询 / 控制）：0.17.0 起默认常驻可用，无配置开关。
+import { installDelegateControlTool } from "./delegate-control.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerTodoGate } from "./todo-gate.ts";
@@ -381,18 +381,8 @@ const ResultBudgetConfig = z.object({
   warnMessageTokens: z.number().default(DEFAULT_CONTEXT_WARN_TOKENS),
 }).default({});
 
-/** 委派后台 job 模式（background delegation，delegate_batch 的显式/配置驱动后台共用）：默认关闭 = 完全保持前台同步行为。
- *  开启后 delegate_batch 提交完子代理即把这次运行注册为 DSH 后台 job 并**立即返回 jobId**，
- *  主代理默认等完成通知，缺正文再非阻塞读一次 job_output；
- *  等待期间可以并行推进其他工作。jobs 服务不可用 / start() 拒绝时自动降级回前台同步，
- *  降级对该次调用完全透明（绝不因后台不可用而失败）。
- *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
-const DelegateBackgroundConfig = z.object({
-  /** 总开关；默认 false（不改现有行为） */
-  enabled: z.boolean().default(false),
-  /** 默认走后台的 skill 名列表（如 ["co-explorer"]）；空数组 = 仅显式 background: true 才走后台 */
-  defaultFor: z.array(z.string()).default([]),
-}).default({});
+// 0.17.0：后台委派为固定默认（delegate / delegate_batch 省略 background 即后台提交并立即返回 jobId；
+// 显式 background:false 仍前台内联等待结果）。原 delegateBackground（enabled/defaultFor）配置键已移除、不再读取。
 
 /** P1-1 子代理工具表裁剪（按角色 deny 裁剪子代理继承的工具表）。
  *  默认开启：把只读代理用不到的 write/pwsh、写类代理不该有的再委派工具从子代理
@@ -493,18 +483,9 @@ export const Config = z.object({
   /** 子代理结果预算（P1-3）：单次/批单任务/批总量上限与总开关；默认值即生效。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   resultBudget: volatileSchema(ResultBudgetConfig),
-  /** 委派后台 job 模式：默认关闭；开启后 delegate_batch 立即返回 jobId，主代理默认等待完成通知。
-   *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
-  delegateBackground: volatileSchema(DelegateBackgroundConfig),
-  /** delegate_control 控制面开关（批5 / M2「开关试用」）：默认关闭。
-   *  关闭：工具定义仍全局常驻注册（保证 lead-guard 白名单名校验通过），但 when 恒为 false →
-   *  对模型不可见、不进 schema、不可执行；现有默认工具面与行为逐字不变（仍前台、仍按既有配置）。
-   *  开启：对非子代理会话（主代理 / 纯调度队长）暴露 delegate_control（list/status/steer/pause/resume/cancel），
-   *  由 cohubBackgroundTasks 服务执行；pause/resume 仍集中由 native-capabilities 门控（rc.4 恒返
-   *  CAPABILITY_UNAVAILABLE）。本开关不改变 delegate_batch 的委派与后台提交判定
-   *  （仍由 delegateBackground 与显式 background 参数决定）。
-   *  volatile：设置页可改、热生效（when / include 每次读取开关快照）。 */
-  delegateControl: volatileSchema(DelegateControlConfig),
+  /** 0.17.0：delegate_control 与后台委派均为固定能力，不再有 delegateBackground / delegateControl 配置键。
+   *  delegate / delegate_batch 缺省后台提交并立即返回 jobId；显式 background:false 前台内联。
+   *  delegate_control 默认注册并对非子代理会话（主代理 / 纯调度队长）可见可用；子代理不可见。 */
   /** 子代理工具表裁剪（P1-1）：按角色 deny 裁剪，默认开启，失败自动回退全量工具 */
   toolFilter: ToolFilterConfig,
   /** 子代理独立精简 preset：按 skill 映射 readonly / write preset，默认开启。
@@ -539,7 +520,7 @@ export const Config = z.object({
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, DelegateBackgroundConfig, DelegateControlConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
+export { ScheduleConfig, ResultBudgetConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -589,8 +570,6 @@ const CohubSettingsSchema = z.object({
   schedule: ScheduleConfig,
   delegateRetry: DelegateRetry,
   resultBudget: ResultBudgetConfig,
-  delegateBackground: DelegateBackgroundConfig,
-  delegateControl: DelegateControlConfig,
 });
 
 /** 本包内置的 agent preset 目录（随 files 字段打包进 npm 包） */
@@ -784,9 +763,6 @@ export function apply(ctx: any, config: any) {
     schedule: config.schedule.get(),
     delegateRetry: config.delegateRetry.get(),
     resultBudget: config.resultBudget.get(),
-    delegateBackground: config.delegateBackground.get(),
-    // 批5：delegate_control 可见性开关（默认 false）。每次读取现取 volatile 当前值 → 设置页热改即生效。
-    delegateControl: readVolatile(config.delegateControl),
     delegateSubagentPreset: config.delegateSubagentPreset.get(),
     // 团队过滤（Config.teams / activeTeam）：派发层据此限定可派角色；activeTeam 为空 → 不限制。
     // 两者都是 volatile，每次 execute 经 getSettings() 取当前快照 → 设置页热改即生效；
@@ -831,7 +807,7 @@ export function apply(ctx: any, config: any) {
   ctx.effect(() => () => lifecycle.dispose(), "cohub: lifecycle");
 
   // ③c 后台任务控制表（批2）：独立于办公室 / observer 的 cohubBackgroundTasks 服务。
-  //     · delegate / delegate_batch 显式 background 或按 delegateBackground 配置后台提交时，提交前登记 taskId，
+  //     · delegate / delegate_batch 后台提交（默认即后台；显式 background:false 前台内联）时，提交前登记 taskId，
   //       提交后绑定 jobId → childSessionId/runId/attempt/dispatchId；终态结算与取消竞态只结算一次。
   //     · 控制面：list/get/steer/cancel/cancelBatch/releaseSession；pause/resume 经 native-capabilities 门控
   //       返回 CAPABILITY_UNAVAILABLE（rc.4 不支持，绝不宣称已暂停）。
@@ -917,22 +893,19 @@ export function apply(ctx: any, config: any) {
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
     observer: lifecycle.observer,
-    // 批2：后台任务控制表（同上；delegate_batch 缺省按 delegateBackground 配置，须全部角色命中 defaultFor 才后台）。
+    // 后台任务控制表（同上；delegate_batch 缺省即后台提交，显式 background:false 才前台内联）。
     backgroundTasks,
     // 整合接线 a：路由回执台账（同上；后台项带 taskId+attempt+dispatchId，前台项带 dispatchId+attempt）。
     routeReceipts,
   }, () => currentSettings()));
 
-  // ④c2 delegate_control 控制面（批5）：后台任务的发现 / 查询 / 控制工具。
-  //    · 始终注册定义（静态工具名在目录中，lead-guard 的 tools.restrict 白名单校验不会报未知名字）；
-  //      开关关闭时 when 恒为 false → 不进模型 schema / 不可执行，默认工具面与行为逐字不变。
-  //    · 开关开启后只对非子代理会话可见（roles.ts 的 deny 表同时裁掉子代理侧同名工具）。
+  // ④c2 delegate_control 控制面：后台任务的发现 / 查询 / 控制工具（0.17.0 起默认常驻可用，无配置开关）。
+  //    · 始终注册定义（静态工具名在目录中，lead-guard 的 tools.restrict 白名单校验不会报未知名字）。
+  //    · 默认只对非子代理会话可见可用（roles.ts 的 deny 表同时裁掉子代理侧同名工具）。
   //    · 身份/授权取自 exec.agent（owner 或真实存活祖先），pause/resume 等能力门控统一在服务层。
-  //    · 用 getter 读 volatile 开关：设置页热改后下一次工具判定即生效，无需重挂载。
   ctx.effect(() => {
     const control = installDelegateControlTool(ctx, {
       backgroundTasks,
-      readEnabled: () => isDelegateControlEnabled(readVolatile(config.delegateControl)),
     });
     return () => control.dispose();
   }, "cohub.delegateControl()");

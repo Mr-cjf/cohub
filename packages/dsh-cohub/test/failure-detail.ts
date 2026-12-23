@@ -71,7 +71,7 @@ async function delegateError(outcome: any): Promise<any> {
     dispose() {},
   })), () => [], { delegateRetry: { maxRetries: 0 } });
   try {
-    await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+    await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   } catch (e) {
     return e;
   }
@@ -133,7 +133,7 @@ async function delegateError(outcome: any): Promise<any> {
   }), () => [], { delegateRetry: { maxRetries: 0 } });
   let thrown: any = null;
   try {
-    await tool.execute({ skill: "co-fixer", prompt: "任务" }, makeExec());
+    await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   } catch (e) { thrown = e; }
   check("spawn 抛错时原错误原样上抛（message 含原文）",
     String(thrown?.message ?? "").includes(RAW_ERROR));
@@ -193,7 +193,7 @@ async function delegateError(outcome: any): Promise<any> {
   };
   const tool: any = createDelegateBatchTool(ctx, () => [], {});
   const text: string = await tool.execute(
-    { tasks: [{ id: "t-fail", skill: "co-fixer", prompt: "会失败的任务" }] },
+    { tasks: [{ id: "t-fail", skill: "co-fixer", prompt: "会失败的任务" }], background: false },
     {
       agent: { id: "p-fd-batch", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,

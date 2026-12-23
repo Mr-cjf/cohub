@@ -1,4 +1,4 @@
-// src/delegate-control.ts —— 批 5：`delegate_control` 工具面（后台任务发现 / 查询 / 控制）与 M2 开关。
+// src/delegate-control.ts —— `delegate_control` 工具面（后台任务发现 / 查询 / 控制）。
 //
 // 定位：
 //   · 只做「工具面 + 授权 + 结果成形」；真正的状态机 / 能力门控 / 取消结算全部在
@@ -7,14 +7,10 @@
 //   · 工具名 `delegate_control`（下划线，DSH 工具命名惯例）；单工具多 action：
 //     list / status / steer / pause / resume / cancel（cancel 含整批 batchId 与成员 batchId+itemId）。
 //   · 不暴露 releaseSession（会话释放是插件/宿主生命周期职责，不给模型调用）。
-//   · 开关 `delegateControl.enabled`（Config 字段，volatile，默认 false）：
-//       - 关闭：工具仍**全局常驻注册**（保证 lead-guard 的 tools.restrict 白名单名校验通过、
-//         不会因未知名字被静默收窄），但 `when` 恒为 false → 不进工具目录 / 不进模型 schema /
-//         不可执行；现有默认工具面与行为逐字不变。
-//       - 开启：仅对**非子代理会话**（主代理 / 纯调度 lead）可见；子代理会话一律不可见
-//         （roles.ts 的 READ_ONLY_DENY / WRITE_DENY 也同时 deny 了该名字，双保险）。
-//       - 本开关不参与 delegate / delegate_batch 的委派与后台提交判定（仍由既有 delegateBackground
-//         配置与显式 background 参数决定），因此关闭时既有后台提交语义不变、开启后立即可控。
+//   · 默认常驻可用（0.17.0 起无任何配置开关）：工具始终全局注册（保证 lead-guard 的
+//     tools.restrict 白名单名校验通过、不会因未知名字被静默收窄），仅对**非子代理会话**
+//     （主代理 / 纯调度 lead）可见与可执行；子代理会话一律不可见（roles.ts 的
+//     READ_ONLY_DENY / WRITE_DENY 也同时 deny 了该名字，双保险）。
 //
 // 授权（工具层；服务层只认 owner）：
 //   · 调用方身份只来自当前执行上下文 `resolveJobOwnerId(exec.agent)`（= 真实宿主里的 agent.id = SessionId），
@@ -43,7 +39,6 @@
 //   · 结果保留服务返回的全部字段（含未来服务层可能增加的 cancelFailed / retryable 等），并把
 //     cancelFailed / 无法确认成功的取消折算为 ok:false、cancelled:false，不谎报已取消。
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import z from "@deepseek-ai/schemastery";
 import { isSubagentSession } from "./agent-scope.ts";
 import { resolveJobOwnerId, resolveOwnerSessionId } from "./delegate.ts";
 import type { BackgroundTaskSnapshot, BackgroundTasksService } from "./background-tasks.ts";
@@ -55,22 +50,6 @@ export const DELEGATE_CONTROL_TOOL = "delegate_control";
 /** 工具支持的全部 action（单工具多 action）。 */
 export const DELEGATE_CONTROL_ACTIONS = ["list", "status", "steer", "pause", "resume", "cancel"] as const;
 export type DelegateControlAction = (typeof DELEGATE_CONTROL_ACTIONS)[number];
-
-/**
- * M2「开关试用」配置：`delegateControl.enabled` 默认 false。
- * 只控制 delegate_control 工具面对非子代理会话的可见性；不改变 delegate_batch 的既有行为。
- */
-export const DelegateControlConfig = z.object({
-  /** 总开关；默认 false（关闭时 delegate_control 对模型不可见，默认行为逐字不变） */
-  enabled: z.boolean().default(false),
-}).default({});
-
-/** 读取开关值（兼容 schemastery volatile 的 .get() 与普通对象 / undefined）。 */
-export function isDelegateControlEnabled(value: unknown): boolean {
-  const holder = value as { get?: () => unknown } | undefined;
-  const current = typeof holder?.get === "function" ? holder.get() : value;
-  return (current as { enabled?: unknown } | undefined)?.enabled === true;
-}
 
 // ── 小工具 ────────────────────────────────────────────────────────────────────
 
@@ -666,7 +645,7 @@ const DESCRIPTION = [
   "【返回】结构化 JSON：成功 ok:true；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice / gate；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
 ].join("\n");
 
-/** 构造 delegate_control 工具定义（不含可见性开关；测试可直接驱动 execute）。 */
+/** 构造 delegate_control 工具定义（测试可直接驱动 execute）。 */
 export function createDelegateControlTool(ctx: any, options: { backgroundTasks: BackgroundTasksService; canExecute?: (agent: any) => boolean }): any {
   const service = options.backgroundTasks;
   return defineTool({
@@ -693,7 +672,7 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
     isConcurrencySafe: (args: any) => args?.action === "list" || args?.action === "status",
     async execute(args: any, exec: any): Promise<any> {
       // 运行期兜底授权：0.3 的 tools.include 为满足白名单校验会在 scope 为空时列出工具，
-      // 若宿主直接执行而不看 when/include，也必须在这里拒绝（关闭 / 子代理 / 非真实会话一律不可执行）。
+      // 若宿主直接执行而不看 when/include，也必须在这里拒绝（子代理 / 非真实会话一律不可执行）。
       if (typeof options.canExecute === "function") {
         let allowed = false;
         try {
@@ -707,7 +686,7 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
             ok: false,
             action: requested,
             code: "CAPABILITY_UNAVAILABLE",
-            reason: "delegate_control 当前不可用：开关 delegateControl.enabled 未开启，或当前会话是子代理 / 无法确认的会话；只有开启后的非子代理会话可以调用。",
+            reason: "delegate_control 当前不可用：当前会话是子代理 / 无法确认的会话；只有非子代理的主会话可以调用。",
           };
         }
       }
@@ -718,8 +697,6 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
 
 export interface InstallDelegateControlOptions {
   readonly backgroundTasks: BackgroundTasksService;
-  /** 读取开关（index.ts 传 `() => isDelegateControlEnabled(readVolatile(config.delegateControl))`）。 */
-  readonly readEnabled: () => boolean;
 }
 
 export interface DelegateControlHandle {
@@ -727,18 +704,16 @@ export interface DelegateControlHandle {
 }
 
 /**
- * 安装 delegate_control（始终注册定义，可见性由 when / include 动态判定 → 开关热改即生效）。
+ * 安装 delegate_control（始终注册定义，默认即可见，可见性由 when / include 按调用方会话判定）。
  * 无作用域的目录枚举（宿主 tools.restrict 白名单校验读取它）始终包含工具名，
  * 实际 agent 视图由 visibleFor(scope) 门控，执行期再由 canExecute 兜底：
- * 开关关闭时对所有 agent 均不可见 / 不可执行 —— 默认工具面不暴露该工具。
+ * 仅非子代理且可确认会话 id 的主会话可见 / 可执行；其余一律不可见 / 不可执行。
  */
 export function installDelegateControlTool(ctx: any, options: InstallDelegateControlOptions): DelegateControlHandle {
   const service = options?.backgroundTasks;
-  const readEnabled = options?.readEnabled;
   if (service === undefined || service === null) return { dispose() { /* noop */ } };
   const visibleFor = (agent: any): boolean => {
     try {
-      if (typeof readEnabled !== "function" || readEnabled() !== true) return false;
       if (agent === undefined || agent === null) return false;
       if (typeof agent.id !== "string" || agent.id.length === 0) return false;
       return !isSubagentSession(agent);
@@ -756,7 +731,7 @@ export function installDelegateControlTool(ctx: any, options: InstallDelegateCon
     //   · 无 scope（scope === undefined）是宿主 tools.restrict 校验白名单用的「全量目录」，
     //     必须返回 [tool]（与 graphify-tools 同法）；否则 restrict({ allow }) 会把工具名判为
     //     未注册并抛错，lead-guard 收窄白名单时丢弃 delegate_control。它不面向任何 agent 视图。
-    //   · 显式 scope 的可见性只由 visibleFor 判定（开关 / 子代理 / 无 id 一律不可见），
+    //   · 显式 scope 的可见性只由 visibleFor 判定（子代理 / 无 id 一律不可见），
     //     运行期 canExecute 仍拒绝，双重防护；
     //   · include 返回的 disposer 与 register 分支一样收进 dispose。
     const getAll = (scope?: unknown): any[] => (scope === undefined || visibleFor(scope) ? [tool] : []);
