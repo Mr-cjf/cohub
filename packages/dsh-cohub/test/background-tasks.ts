@@ -54,12 +54,29 @@ function lastOf<T>(list: readonly T[]): T {
 }
 
 // ── rc.4 模拟宿主（与 test/native-capabilities.ts 同形：无 park/resume 公开接口） ──
-function makeRc4Ctx(overrides: Record<string, unknown> = {}): { get(name: string): unknown; services: Record<string, any> } {
+function makeRc4Ctx(overrides: Record<string, unknown> = {}): { get(name: string): unknown; services: Record<string, any>; liveAgents: Map<string, any> } {
   const tools = {
     get(name: string): unknown { return name === "cordis_inspect" || name === "todo_write" ? { name } : undefined; },
     getAll(): unknown[] { return [{ name: "cordis_inspect" }, { name: "todo_write" }]; },
   };
+  // 原生 subagents.sendMessage(sender: Agent, ...) 的 sender 必须是活着的 Agent 对象
+  // （rootOf 校验 ctx.agents.get(sender.id) === sender）。这里提供最小 agents 注册表：
+  // 同一 sessionId 恒返回同一对象，便于断言「投递的是 Agent 而非字符串」。
+  const liveAgents = new Map<string, any>();
+  const agentsRegistry = {
+    get(sessionId: string) {
+      if (typeof sessionId !== "string" || sessionId.length === 0) return undefined;
+      let agent = liveAgents.get(sessionId);
+      if (agent === undefined) {
+        agent = { id: sessionId, session: { id: sessionId } };
+        liveAgents.set(sessionId, agent);
+      }
+      return agent;
+    },
+    list() { return Array.from(liveAgents.values()); },
+  };
   const services: Record<string, any> = {
+    agents: agentsRegistry,
     subagents: {
       startActivation() {},
       sendMessage() { return "inbox-default"; },
@@ -79,7 +96,7 @@ function makeRc4Ctx(overrides: Record<string, unknown> = {}): { get(name: string
     compaction: { compactIfNeeded() {} },
     ...overrides,
   };
-  return { get: (name: string) => services[name], services };
+  return { get: (name: string) => services[name], services, liveAgents };
 }
 
 /**
@@ -447,12 +464,12 @@ async function main(): Promise<void> {
   // ═════════════════════════════════════════════════════════════════════════
   group("C. steer（原生 ctx.subagents.sendMessage）");
 
-  await check("owner 对 running 任务 steer 成功：真实 sender/target/message 调用 + accepted→applied + directionVersion 递增", async () => {
+  await check("owner 对 running 任务 steer 成功：sender 为 live Agent、content 为 text block、真实 AbortSignal + accepted→applied + directionVersion 递增", async () => {
     const ctx = makeRc4Ctx();
     const calls: any[] = [];
     const { reg, events } = newRegistry({ ctx });
-    ctx.services.subagents.sendMessage = function (this: any, sender: string, target: string, message: string, opts: any) {
-      calls.push({ self: this, sender, target, message, opts, eventsAtCall: events.length });
+    ctx.services.subagents.sendMessage = function (this: any, sender: any, target: string, content: any, opts: any) {
+      calls.push({ self: this, sender, target, content, opts, eventsAtCall: events.length });
       return "inbox-1";
     };
     const taskId = await seedRunning(reg, { owner: "owner-s", jobId: "job-s1", childId: "child-s1" });
@@ -467,9 +484,13 @@ async function main(): Promise<void> {
     assert.strictEqual(result.directionVersion, 2);
     assert.strictEqual(result.messageId, "inbox-1");
     assert.strictEqual(calls.length, 1);
-    assert.strictEqual(calls[0].sender, "owner-s");
+    // 缺陷 1：sender 必须是活着的 Agent 对象（rootOf 校验），不是 sessionId 字符串。
+    assert.strictEqual(typeof calls[0].sender, "object", "sender 必须是 Agent 对象");
+    assert.strictEqual(calls[0].sender, ctx.liveAgents.get("owner-s"), "sender 必须是 agents 注册表里的同一 live Agent 对象");
+    assert.strictEqual(calls[0].sender.id, "owner-s");
     assert.strictEqual(calls[0].target, "child-s1");
-    assert.strictEqual(calls[0].message, "请聚焦 A");
+    assert.deepStrictEqual(calls[0].content, [{ type: "text", text: "请聚焦 A" }], "content 必须是 [{type:'text',text}]");
+    assert.ok(calls[0].opts?.signal instanceof AbortSignal, "options.signal 必须是真实 AbortSignal 实例");
     assert.strictEqual(calls[0].self, ctx.services.subagents, "sendMessage 必须以 subagents 为 this");
     assert.strictEqual(calls[0].eventsAtCall, before + 1, "accepted 必须先于 sendMessage 调用发布");
     const added = events.slice(before);
@@ -477,7 +498,7 @@ async function main(): Promise<void> {
     assert.strictEqual(added[0].controlId, result.controlId);
     assert.strictEqual(added[1].controlId, result.controlId);
     assert.strictEqual(added[0].action, "steer");
-    assert.strictEqual(added[0].directionVersion, 2);
+    assert.strictEqual(added[0].directionVersion, 1, "accepted 携带基线版本（投递成功后才递增）");
     assert.strictEqual(added[1].directionVersion, 2);
     assert.strictEqual(added[1].actorSessionId, "owner-s");
     assert.ok(!("code" in added[0]) && !("code" in added[1]));
@@ -544,6 +565,50 @@ async function main(): Promise<void> {
       assert.strictEqual(reg.get(taskId)!.terminal, false);
       const stages = events.filter((event) => event.type === "background/control" && event.controlId === result.controlId).map((event) => event.stage);
       assert.deepStrictEqual(stages, ["accepted", "rejected"]);
+      assert.strictEqual(result.directionVersion, 1, "投递失败不得推进 directionVersion");
+      assert.strictEqual(reg.get(taskId)!.directionVersion, 1, "失败后 entry 版本保持基线");
+      assertValidEvents(events);
+      reg.dispose();
+    }
+  });
+
+  await check("原生错误码透传：UNAUTHORIZED 进 code/errorCode；集合外原生码进 errorCode + CONFLICT；均不推进版本", async () => {
+    for (const [nativeCode, expected] of [["UNAUTHORIZED", "UNAUTHORIZED"], ["INBOX_FULL", "CONFLICT"]] as const) {
+      const ctx = makeRc4Ctx();
+      ctx.services.subagents.sendMessage = () => {
+        const error: any = new Error("send rejected by native");
+        error.code = nativeCode;
+        throw error;
+      };
+      const { reg, events } = newRegistry({ ctx });
+      const taskId = await seedRunning(reg, { owner: "owner-code", jobId: "job-code", childId: "child-code" });
+      const result = await reg.steer({ taskId, actorSessionId: "owner-code", message: "x" });
+      assertRejected(events, result, expected);
+      assert.strictEqual(result.errorCode, nativeCode, "原始原生错误码必须保留在 errorCode");
+      assert.ok(String(result.reason).includes(nativeCode), "拒因须包含原生错误码");
+      assert.strictEqual(result.directionVersion, 1);
+      assert.strictEqual(reg.get(taskId)!.directionVersion, 1);
+      assert.strictEqual(reg.get(taskId)!.state, "running");
+      assertValidEvents(events);
+      reg.dispose();
+    }
+  });
+
+  await check("发送方不是活着的 Agent（agents 缺失 / get 返回 undefined）→ rejected UNAUTHORIZED 且不调用 sendMessage", async () => {
+    for (const mode of ["no-service", "no-agent"] as const) {
+      const ctx = makeRc4Ctx();
+      let sends = 0;
+      ctx.services.subagents.sendMessage = () => { sends += 1; return "x"; };
+      if (mode === "no-service") delete ctx.services.agents;
+      else ctx.services.agents = { get: () => undefined, list: () => [] };
+      const { reg, events } = newRegistry({ ctx });
+      const taskId = await seedRunning(reg, { owner: "owner-live", jobId: "job-live", childId: "child-live" });
+      const result = await reg.steer({ taskId, actorSessionId: "owner-live", message: "x" });
+      assertRejected(events, result, "UNAUTHORIZED");
+      assert.strictEqual(sends, 0, "拿不到 live sender 时不得调用 sendMessage");
+      assert.strictEqual(result.directionVersion, 1);
+      assert.strictEqual(reg.get(taskId)!.directionVersion, 1);
+      assert.strictEqual(reg.get(taskId)!.state, "running");
       assertValidEvents(events);
       reg.dispose();
     }
@@ -554,7 +619,8 @@ async function main(): Promise<void> {
     let releaseFirst: ((value: unknown) => void) | undefined;
     const order: string[] = [];
     const { reg, events, warns } = newRegistry({ ctx });
-    ctx.services.subagents.sendMessage = (_sender: string, _target: string, message: string) => {
+    ctx.services.subagents.sendMessage = (_sender: any, _target: string, content: any[]) => {
+      const message = content[0]?.text;
       order.push("call:" + message);
       if (message === "first") return new Promise((resolve) => { releaseFirst = resolve; });
       return Promise.resolve({ id: "inbox-2" });
@@ -565,7 +631,7 @@ async function main(): Promise<void> {
     const p2 = reg.steer({ taskId, actorSessionId: "owner-d", message: "second" });
     await delay(15);
     assert.deepStrictEqual(order, ["call:first"], "前一次 send 未完成时，后续 steer 不得进入 sendMessage");
-    assert.strictEqual(reg.get(taskId)!.directionVersion, 2, "first 已受理（directionVersion=2），second 尚未受理");
+    assert.strictEqual(reg.get(taskId)!.directionVersion, 1, "first 已受理但投递未完成（版本仍为基线 1，投递成功才递增），second 尚未受理");
     releaseFirst!("inbox-1");
     const r1 = await p1;
     assert.strictEqual(r1.ok, true, "串行化后 first 不再 STALE：" + JSON.stringify(r1));
@@ -663,13 +729,14 @@ async function main(): Promise<void> {
 
   await check("无 requestCancel 时走宿主 jobs.kill(jobId) 兜底；无 kill 且无 handler → CAPABILITY_UNAVAILABLE", async () => {
     const ctx = makeRc4Ctx();
-    const killed: string[] = [];
-    ctx.services.jobs.kill = (jobId: string) => { killed.push(jobId); return { jobId, status: "killed" }; };
+    const killed: any[] = [];
+    ctx.services.jobs.kill = (jobId: string, caller?: string) => { killed.push({ jobId, caller }); return { jobId, status: "killed" }; };
     const { reg, events } = newRegistry({ ctx });
     const taskId = await seedRunning(reg, { owner: "owner-fb", jobId: "job-fb" });
     const result = await reg.cancel({ taskId, actorSessionId: "owner-fb" });
     assert.strictEqual(result.ok, true);
-    assert.deepStrictEqual(killed, ["job-fb"]);
+    // 缺陷 2：原生 jobs.kill(id, caller) 有 owner 围栏，必须把 actor/owner session id 作 caller 传入。
+    assert.deepStrictEqual(killed, [{ jobId: "job-fb", caller: "owner-fb" }], "jobs.kill 必须带 caller=owner session id");
     assertValidEvents(events);
     reg.dispose();
 
@@ -681,6 +748,34 @@ async function main(): Promise<void> {
     assertRejected(second.events, denied, "CAPABILITY_UNAVAILABLE");
     assert.strictEqual(second.reg.get(t2)!.state, "running", "拒绝不改状态");
     second.reg.dispose();
+  });
+
+  await check("兜底 jobs.kill 明确失败（JOB_FOREIGN_SESSION）→ rejected CONFLICT + stillActive + errorCode，保留 interrupting 不冒充已取消", async () => {
+    const ctx = makeRc4Ctx();
+    ctx.services.jobs.kill = () => {
+      const error: any = new Error("job job-fk belongs to another session");
+      error.code = "JOB_FOREIGN_SESSION";
+      throw error;
+    };
+    const { reg, events } = newRegistry({ ctx });
+    const taskId = await seedRunning(reg, { owner: "owner-fk", jobId: "job-fk" });
+    const result = await reg.cancel({ taskId, actorSessionId: "owner-fk" });
+    assertRejected(events, result, "CONFLICT");
+    assert.strictEqual(result.stillActive, true, "kill 失败时任务仍在运行");
+    assert.strictEqual(result.errorCode, "JOB_FOREIGN_SESSION", "原始原生错误码必须透传");
+    assert.ok(String(result.reason).includes("JOB_FOREIGN_SESSION"));
+    const snap = reg.get(taskId)!;
+    assert.strictEqual(snap.state, "interrupting", "失败保留 interrupting，可再次 cancel");
+    assert.strictEqual(snap.terminal, false);
+    assert.strictEqual(snap.cancelFailed?.code, "JOB_FOREIGN_SESSION");
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 0, "kill 失败不得结算 cancelled");
+    assertValidEvents(events);
+    // 后续真实完成仍按自然终态结算，与「stillActive」当时的判断一致。
+    assert.strictEqual(await reg.settleTask(taskId, { state: "completed", outcome: "completed", stopReason: "completed" }), true);
+    assert.strictEqual(reg.get(taskId)!.state, "completed");
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 1);
+    assertValidEvents(events);
+    reg.dispose();
   });
 
   await check("非 owner cancel → UNAUTHORIZED 不调 handler；空 actor → UNAUTHORIZED 无事件；缺 jobId → INVALID_STATE", async () => {
