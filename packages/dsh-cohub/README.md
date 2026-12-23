@@ -1,13 +1,13 @@
 # dsh-cohub
 
-> 本文对应 **v0.14.0** 及其后的 Unreleased 变更（含 `nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.15.0**（含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
 
 ## 后台结果与等待方式
 
-`job_output` 的工具详情默认由 DSH 原生 jobs 视图展示。若显式开启 `nativeTakeover.jobOutputView: true`（默认 `false`），CoHub 会恢复自己的自定义结果视图：按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」，勾选「显示原文」可查看完整返回文本和状态。开启方式与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关默认全关)。
+`job_output` 的工具详情默认由 DSH 原生 jobs 视图展示。若显式开启 `nativeTakeover.jobOutputView: true`（默认 `false`），CoHub 会恢复自己的自定义结果视图：按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」，勾选「显示原文」可查看完整返回文本和状态。开启方式与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关)。
 
 后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮。完成通知和空闲唤醒由宿主及其配置决定；通知已带完整正文时直接使用，缺少正文才非阻塞读取一次 `job_output`。避免反复查询状态；用户要求进度、通知缺失恢复或明确阻塞依赖时仍可手动读取。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
 
@@ -15,7 +15,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ## 会话内上下文整理确认（可选，默认停用）
 
-> 本节描述 `nativeTakeover.compactConfirm: true` 时的恢复行为。该键默认 `false`：会话标题栏不显示 CoHub 的「上下文整理」入口，由宿主原生 `/compact` 与自动压缩策略接管。开启后需重载 CoHub 插件行（必要时刷新页面）。
+> 本节描述 `nativeTakeover.compactConfirm: true` 时的恢复行为。该键默认 `false`：会话标题栏不显示 CoHub 的「上下文整理」入口，由宿主原生 `/compact` 与自动压缩策略接管。服务端命令始终注册，但每次 `read` / `act` 调用时现读该开关，未严格为 `true` 时拒绝且不压缩、不触碰状态机；客户端入口按 `configForms` 快照动态挂载 / 卸载。若只修改了 profile 文件，仍需重载 CoHub 插件行并刷新页面，让新配置到达客户端与服务端。
 
 启用后，会话标题栏的「上下文整理」可随时重开专用弹窗。服务端返回 `offer` 时，同一会话同一 epoch 仅自动提示一次，claim/dismiss 由服务端持久化；切换会话不会中断任务。弹窗只显示最近一次真实压力 tokens（含缓存命中）和已配置阈值，未知数值隐去，不显示百分比或固定 272K。此提示与宿主原生 auto 压缩策略独立。
 
@@ -322,9 +322,9 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 完整字段含义与缺省见 [`cordis.patch.yml`](cordis.patch.yml) 顶部注释块。
 
-### 后台控制面与原生接管开关（默认全关）
+### 后台控制面与原生接管开关
 
-以下开关默认关闭，不配置即维持既有行为（工具面、提醒、结果视图都不变）：
+以下开关的默认值均为 `false`，即默认不启用 CoHub 的后台控制面与旧入口。`nativeTakeover` 三键为 `false` 表示由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。`delegateControl.enabled: false` 时 `delegate_control` 不出现在模型会话的工具列表，也不可执行。不配置与采用下列默认配置等价：
 
 ```yaml
 - id: cohub
@@ -351,12 +351,12 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 | 键 | 默认 | 恢复后的行为 | 何时读取 / 如何生效 |
 | --- | --- | --- | --- |
 | `todoReminder` | `false` | 恢复 CoHub 的 `todo-nudge` 委派返回提醒与 `todo-gate` 收尾闸门；`false` 由原生提醒接管 | 服务端在每次 turn-stopping 与派发返回时经 `resolveNativeTakeover` 现读；宿主推送新 volatile 值后，下一次事件即生效，无需重载插件 |
-| `compactConfirm` | `false` | 恢复 CoHub 上下文整理入口（标题栏按钮 / 压力建议 / 交接草稿）；`false` 由原生 `/compact` 与自动压缩接管 | 服务端仅在插件挂载（`apply`）时读取一次；切换后必须重载 CoHub 插件行（必要时刷新页面） |
+| `compactConfirm` | `false` | 恢复 CoHub 上下文整理入口（标题栏按钮 / 压力建议 / 交接草稿）；`false` 由原生 `/compact` 与自动压缩接管 | 服务端命令始终注册，每次 `read` / `act` 调用时经 `resolveNativeTakeover` 现读 volatile 值，未严格为 `true` 时拒绝（不触碰状态机、不触发压缩）；客户端订阅 `configForms` 快照，就绪且键值为严格 `true` 时自动挂载 / 卸载标题栏入口。宿主推送新 volatile 值后，下一次调用与下一次快照即按新值生效，无需因服务端未注册而重载；若只改 profile 文件，仍需重载 CoHub 插件行并刷新页面让新配置到达客户端与服务端 |
 | `jobOutputView` | `false` | 恢复 CoHub 的 `job_output` 自定义 Markdown 结果视图（摘要 / 变更 / 验证 / 显示原文）；`false` 使用原生 jobs 展示 | 纯客户端开关：客户端订阅 `configForms` 快照，配置就绪或键值变化时自动挂载 / 卸载对应入口，无需重启插件本身；快照未就绪、`unavailable` 或键值非严格 `true` 都按停用。若只改了 profile 文件，仍需重载 CoHub 插件行并刷新页面让新配置到达客户端 |
 
 三个键在 CoHub 设置页与官方表单中均不渲染；请在 profile 的 `cordis.patch.yml`（或等价的 volatile 配置源）的 `cohub.config.nativeTakeover` 下显式配置，模板与逐项说明见本包 [`cordis.patch.yml`](./cordis.patch.yml)。
 
-> 只有 volatile 推送、未重载插件行时的表现可能「半新半旧」：客户端入口（`jobOutputView`、`compactConfirm` 的标题栏按钮）随 `configForms` 快照先出现，而服务端能力（压缩确认闸门、`todo` 提醒）仍是 `apply` 时的旧值——看到入口可用但行为没变，先重载 CoHub 插件行并刷新页面再判定。
+> 生效时机差异：`todoReminder` 与 `compactConfirm` 的服务端均在事件 / 调用时现读 volatile 值，`jobOutputView` 为纯客户端开关。若绕过 volatile 推送直接修改 profile 文件，已加载的插件不会自动应用新值：请重载 CoHub 插件行并刷新页面，让新配置同时到达服务端和客户端。
 
 **后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
 

@@ -179,8 +179,10 @@
         #     false 由原生提醒接管。服务端在每次 turn-stopping / 派发返回时现读 volatile 值，
         #     配置推送后下一次事件即生效，无需重载插件。
         #   · compactConfirm: true  恢复 cohub 上下文整理入口（确认按钮 / 压力建议 / 交接草稿）；
-        #     false 由原生 /compact 与自动压缩接管。仅插件挂载时读取一次，切换后须重载 cohub 插件行
-        #     （必要时刷新页面）才生效。
+        #     false 由原生 /compact 与自动压缩接管。服务端命令始终注册，每次 read/act 调用时现读
+        #     volatile 值，未严格为 true 时拒绝且不压缩、不触碰状态机；客户端订阅 configForms 快照
+        #     动态挂载 / 卸载入口，下一次调用与快照即按新值生效。若只改 profile 文件，仍需重载 cohub
+        #     插件行并刷新页面，让新配置到达客户端与服务端。
         #   · jobOutputView: true  恢复 cohub job_output 自定义 Markdown 结果视图（摘要 / 变更 / 验证 / 显示原文）；
         #     false 使用原生 jobs 展示与完成通知。纯客户端开关：客户端订阅 configForms 快照，配置就绪或变化时
         #     自动挂载 / 卸载（读不到一律按 false）；若只改了 profile 文件，仍需宿主重载 cohub 插件行并刷新页面。
