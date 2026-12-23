@@ -1317,6 +1317,48 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
+  await check("delegate 后台任务 cancel 时 jobs.kill 失败 → 不 abort 本地运行体，任务自然完成并结算 completed", async () => {
+    const { reg, events, warns } = newRegistry();
+    const h = makeDelegateHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } }, delayMs: 60 });
+    const text: string = await h.tool.execute({ skill: "co-fixer", prompt: "长任务" }, h.exec);
+    assert.ok(text.includes("djob-1"), text.slice(0, 200));
+    const taskId = reg.list({ ownerSessionId: "p-del" })[0]!.taskId;
+    assert.ok(await waitFor(() => reg.get(taskId)?.state === "running" && reg.get(taskId)?.childSessionId !== undefined, 500));
+    const rec = h.records[0];
+    let killCalls = 0;
+    h.jobsService.kill = () => {
+      killCalls += 1;
+      throw Object.assign(new Error("job djob-1 belongs to another session"), { code: "JOB_FOREIGN_SESSION" });
+    };
+    const result = await reg.cancel({ taskId, actorSessionId: "p-del", reason: "试着取消" });
+    assert.strictEqual(killCalls, 1, "requestCancel 应调用宿主 jobs.kill 一次");
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.code, "CONFLICT");
+    assert.strictEqual(result.errorCode, "JOB_FOREIGN_SESSION");
+    assert.strictEqual(result.stillActive, true);
+    assert.strictEqual(result.state, "interrupting");
+    assert.strictEqual(rec.cancelCalls, 0, "kill 失败不得 abort 本地运行体");
+    assert.strictEqual(h.spawned[0].signal.aborted, false, "子代理 signal 不得被中止");
+    const snap = reg.get(taskId)!;
+    assert.strictEqual(snap.state, "interrupting");
+    assert.strictEqual(snap.terminal, false);
+    assert.strictEqual(snap.cancelFailed?.code, "JOB_FOREIGN_SESSION");
+    assert.strictEqual(terminalEventsOf(events, taskId).length, 0, "kill 失败不得结算终态");
+    // 本地运行体继续跑完 → job 自然 completed → 控制表按 completed 结算（不是 killed / failed）
+    const settled = await rec.done;
+    assert.strictEqual(settled.status, "completed", "kill 失败后 job 应自然完成");
+    assert.ok(String(settled.result).includes("OK-DELEGATE-1"));
+    assert.ok(await waitFor(() => reg.get(taskId)?.state === "completed", 500), "控制表应按实际终态 completed 结算");
+    const finalSnap = reg.get(taskId)!;
+    assert.strictEqual(finalSnap.state, "completed");
+    assert.strictEqual(finalSnap.terminalState, "completed");
+    assert.strictEqual(finalSnap.outcome, "completed");
+    assert.deepStrictEqual(terminalEventsOf(events, taskId).map((event) => event.state), ["completed"]);
+    assertNoDroppedWarnings(warns);
+    assertValidEvents(events);
+    reg.dispose();
+  });
+
   // ═════════════════════════════════════════════════════════════════════════
   group("H. delegate_batch 工具集成：统一判定（defaultFor 全角色命中）/ 绑定 / 结算 / 成员隔离");
 
@@ -1674,11 +1716,18 @@ async function main(): Promise<void> {
   });
 
   await check("S1：already-finished → 按实际终态结算（不谎称 cancelled）；结果返回 CONFLICT 并列明实际终态", async () => {
-    // 变体1：宿主 jobs.kill 返回 "already-finished" + jobs.get 显示 completed
+    // 变体1：宿主 jobs.kill 返回 "already-finished" + jobs.get 带 owner 围栏（须传 caller=owner）显示 completed
     {
       const ctx = makeRc4Ctx();
       ctx.services.jobs.kill = () => "already-finished";
-      ctx.services.jobs.get = (jobId: string) => ({ jobId, status: "completed" });
+      const getCalls: Array<{ jobId: string; caller: string | undefined }> = [];
+      ctx.services.jobs.get = (jobId: string, caller?: string) => {
+        getCalls.push({ jobId, caller });
+        if (caller !== "owner-af") {
+          throw Object.assign(new Error("job " + jobId + " belongs to another session"), { code: "JOB_FOREIGN_SESSION" });
+        }
+        return { jobId, status: "completed" };
+      };
       const { reg, events, warns } = newRegistry({ ctx });
       const taskId = await seedRunning(reg, { owner: "owner-af", jobId: "job-af", childId: "child-af" });
       const result = await reg.cancel({ taskId, actorSessionId: "owner-af", reason: "已经好了" });
@@ -1686,6 +1735,7 @@ async function main(): Promise<void> {
       assert.strictEqual(result.code, "CONFLICT");
       assert.ok(String(result.reason).includes("already-finished"), result.reason);
       assert.ok(String(result.reason).includes("completed"), result.reason);
+      assert.deepStrictEqual(getCalls, [{ jobId: "job-af", caller: "owner-af" }], "owned job 查终态必须带 caller=owner（actor），否则 JOB_FOREIGN_SESSION");
       const snap = reg.get(taskId)!;
       assert.strictEqual(snap.state, "completed", "须按实际终态 completed 结算");
       assert.strictEqual(snap.terminalState, "completed");
@@ -1716,7 +1766,7 @@ async function main(): Promise<void> {
       assertValidEvents(events);
       reg.dispose();
     }
-    // 变体3：handler 返回 "already-finished" 且 jobs.get 未知 → 保守按 failed
+    // 变体3：handler 返回 "already-finished" 且 jobs.get 无可识别终态 → 保守保留 interrupting，不把未知当 failed
     {
       const ctx = makeRc4Ctx();
       const { reg, events, warns } = newRegistry({ ctx });
@@ -1724,7 +1774,43 @@ async function main(): Promise<void> {
       const result = await reg.cancel({ taskId, actorSessionId: "owner-af3" });
       assert.strictEqual(result.ok, false);
       assert.strictEqual(result.code, "CONFLICT");
-      assert.strictEqual(reg.get(taskId)!.state, "failed", "未知实际终态保守按 failed");
+      assert.strictEqual(result.state, "interrupting");
+      assert.strictEqual(result.stillActive, true);
+      assert.strictEqual(result.errorCode, undefined);
+      assert.ok(String(result.reason).includes("无法确认实际终态"), String(result.reason));
+      assert.ok(String(result.reason).includes("不把未知当作 failed"), String(result.reason));
+      const snap = reg.get(taskId)!;
+      assert.strictEqual(snap.state, "interrupting", "未知实际终态不得默认成 failed");
+      assert.strictEqual(snap.terminal, false);
+      assert.strictEqual(snap.terminalState, undefined);
+      assert.strictEqual(snap.outcome, undefined);
+      assert.strictEqual(snap.cancelFailed?.code, undefined);
+      assert.ok(typeof snap.cancelFailed?.message === "string" && snap.cancelFailed.message.length > 0, "记录 cancelFailed 诊断");
+      assert.strictEqual(terminalEventsOf(events, taskId).length, 0, "未知终态不得发终态事件");
+      assertNoDroppedWarnings(warns);
+      assertValidEvents(events);
+      reg.dispose();
+    }
+    // 变体4：jobs.get 抛原生错误（如 JOB_FOREIGN_SESSION）→ 传播实际 errorCode，保守保留 interrupting，不把未知当 failed
+    {
+      const ctx = makeRc4Ctx();
+      ctx.services.jobs.get = () => {
+        throw Object.assign(new Error("job job-af4 belongs to another session"), { code: "JOB_FOREIGN_SESSION" });
+      };
+      const { reg, events, warns } = newRegistry({ ctx });
+      const taskId = await seedRunning(reg, { owner: "owner-af4", jobId: "job-af4", childId: "child-af4", requestCancel: () => "already-finished" });
+      const result = await reg.cancel({ taskId, actorSessionId: "owner-af4" });
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.code, "CONFLICT");
+      assert.strictEqual(result.errorCode, "JOB_FOREIGN_SESSION", "必须传播原生错误码");
+      assert.strictEqual(result.state, "interrupting");
+      assert.strictEqual(result.stillActive, true);
+      assert.ok(String(result.reason).includes("无法确认实际终态") && String(result.reason).includes("JOB_FOREIGN_SESSION"), String(result.reason));
+      const snap = reg.get(taskId)!;
+      assert.strictEqual(snap.state, "interrupting", "查询抛错不得把实际已结束的 job 误结算成 failed");
+      assert.strictEqual(snap.terminal, false);
+      assert.strictEqual(snap.cancelFailed?.code, "JOB_FOREIGN_SESSION");
+      assert.strictEqual(terminalEventsOf(events, taskId).length, 0, "未知终态不得发终态事件");
       assertNoDroppedWarnings(warns);
       assertValidEvents(events);
       reg.dispose();

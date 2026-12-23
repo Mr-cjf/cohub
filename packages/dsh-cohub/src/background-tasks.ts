@@ -13,7 +13,8 @@
  *   - cancel 先进入 interrupting，外部取消（requestCancel / jobs.kill）的返回被检查：
  *     抛错 / 异步失败 / 返回 ok:false → 不结算终态，记 cancelFailed 保留 interrupting（可再次 cancel），
  *     返回 ok:false + CONFLICT + stillActive:true；返回 already-finished → 按实际终态结算
- *     （结果里的 jobStatus 或 jobs.get 映射），绝不谎称 cancelled。
+ *     （结果里的 jobStatus 或 jobs.get(jobId, actor) 映射；查不到可识别终态时保守保留
+ *     interrupting 并报告 CONFLICT，绝不把未知当 failed），绝不谎称 cancelled。
  *   - steer 只有投递成功才递增 directionVersion（失败不增，不出现「版本已增但无 accepted」）；
  *     只有在已有更新方向受理时才返回 STALE_DIRECTION（串行化后不会因并发 steer 出现）；
  *     锁外发送期间若任务终态，返回 TERMINAL 并在拒因写明「消息可能已送达，仅结果作废」。
@@ -1409,29 +1410,53 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return undefined;
   }
 
-  /** S1：already-finished 时按实际终态结算（结果里的 jobStatus 优先，其次宿主 jobs.get；未知时按 failed）。 */
-  function resolveAlreadyFinishedTerminal(jobId: string, hinted?: string): BackgroundTerminalState {
+  type AlreadyFinishedTerminalResolution =
+    | { readonly kind: "resolved"; readonly state: BackgroundTerminalState }
+    | { readonly kind: "unknown"; readonly message: string; readonly errorCode?: string };
+
+  /**
+   * S1：already-finished 时按实际终态结算（结果里的 jobStatus 优先，其次宿主 jobs.get(jobId, actor)）。
+   * 原生 jobs.get(id, caller?) 带 owner 围栏（job.owner.id !== caller → JOB_FOREIGN_SESSION），
+   * 必须以 actor（任务 owner 会话）作 caller，否则 owned job 会被误判越权并吞成未知。
+   * 拿不到可识别终态时返回 unknown（附实际错误与原生错误码），绝不把未知默认映射成 failed。
+   */
+  function resolveAlreadyFinishedTerminal(jobId: string, actor: string, hinted?: string): AlreadyFinishedTerminalResolution {
     const fromHint = mapJobStatusToTerminal(hinted);
-    if (fromHint !== undefined) return fromHint;
-    let actual: unknown;
+    if (fromHint !== undefined) return { kind: "resolved", state: fromHint };
+    let view: unknown;
     try {
       const jobsService: any = resolveService("jobs");
-      if (typeof jobsService?.get === "function") {
-        const view = jobsService.get(jobId);
-        if (typeof view === "string") {
-          actual = view;
-        } else if (view !== null && view !== undefined && typeof view === "object") {
-          const record = view as Record<string, unknown>;
-          actual = record.status ?? record.state;
-          if (actual === undefined && record.outcome !== null && typeof record.outcome === "object") {
-            actual = (record.outcome as Record<string, unknown>).status;
-          }
-        }
+      if (typeof jobsService?.get !== "function") {
+        return { kind: "unknown", message: "宿主 jobs.get 不可用，无法确认任务实际终态" };
       }
-    } catch {
-      actual = undefined;
+      view = jobsService.get(jobId, actor);
+    } catch (error) {
+      const rawCode = (error as any)?.code;
+      const errorCode = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
+      return {
+        kind: "unknown",
+        message: describeError(error),
+        ...(errorCode === undefined ? {} : { errorCode }),
+      };
     }
-    return mapJobStatusToTerminal(actual) ?? "failed";
+    let actual: unknown;
+    if (typeof view === "string") {
+      actual = view;
+    } else if (view !== null && view !== undefined && typeof view === "object") {
+      const record = view as Record<string, unknown>;
+      actual = record.status ?? record.state;
+      if (actual === undefined && record.outcome !== null && typeof record.outcome === "object") {
+        actual = (record.outcome as Record<string, unknown>).status;
+      }
+    }
+    const state = mapJobStatusToTerminal(actual);
+    if (state === undefined) {
+      return {
+        kind: "unknown",
+        message: "宿主 jobs.get 未返回可识别的终态（" + (actual === undefined ? "undefined" : String(actual)) + "）",
+      };
+    }
+    return { kind: "resolved", state };
   }
 
   async function cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult> {
@@ -1561,11 +1586,26 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         );
       }
       if (dispatch.kind === "already-finished") {
-        // S1：job 已自然结束 → 按实际终态结算（绝不谎称 cancelled）。
-        const actual = resolveAlreadyFinishedTerminal(phase.jobId, dispatch.jobStatus);
-        entry.cancelFailed = undefined;
-        finalizeTerminal(entry, { state: actual, reason: "cancel: job already finished（" + actual + "）" });
-        return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + actual + " 结算，未取消");
+        // S1：job 已自然结束 → 按实际终态结算（绝不谎称 cancelled，也不把未知默认当 failed）。
+        const resolution = resolveAlreadyFinishedTerminal(phase.jobId, actor, dispatch.jobStatus);
+        if (resolution.kind === "resolved") {
+          entry.cancelFailed = undefined;
+          finalizeTerminal(entry, { state: resolution.state, reason: "cancel: job already finished（" + resolution.state + "）" });
+          return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + resolution.state + " 结算，未取消");
+        }
+        // 拿不到实际终态：按实际错误保守处理——不结算终态，记 cancelFailed，保留 interrupting，
+        // 等待自然结算或再次 cancel；绝不把未知映射成 failed。
+        const at = now();
+        const detail = clipText(resolution.message.length > 0 ? resolution.message : "无法确认任务实际终态", 300);
+        entry.cancelFailed = { controlId, message: detail, at, ...(resolution.errorCode === undefined ? {} : { code: resolution.errorCode }) };
+        entry.updatedAt = at;
+        return reject(
+          "CONFLICT",
+          "取消失败：job 已结束（already-finished），但无法确认实际终态：" + detail +
+            (resolution.errorCode === undefined ? "" : "（原生错误码 " + resolution.errorCode + "）") +
+            "；未结算终态（当前状态 " + entry.state + "），不把未知当作 failed，可再次 cancel 或等待自然结算",
+          { stillActive: true, ...(resolution.errorCode === undefined ? {} : { errorCode: resolution.errorCode }) },
+        );
       }
       // 取消请求已发出：结算 cancelled（first-wins）。
       entry.cancelFailed = undefined;
