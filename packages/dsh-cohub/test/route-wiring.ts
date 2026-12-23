@@ -482,7 +482,7 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
     && readme.includes("破坏性变更") && readme.includes("省略 `background` 的判定") && !readme.includes("不会把普通批量自动转成后台"));
   check("B1/S1：CHANGELOG 记录破坏性变更与默认安装行为不变；仅台账说明同步到 README/CHANGELOG",
-    /^## \[(?:Unreleased|0\.15\.0)\]/m.test(changelog) && changelog.includes("破坏性变更：开启 `delegateBackground` 的部署") && changelog.includes("默认安装（`enabled: false`）行为不变")
+    /^## \[(?:Unreleased|0\.15\.0|0\.16\.0)\]/m.test(changelog) && changelog.includes("破坏性变更：开启 `delegateBackground` 的部署") && changelog.includes("默认安装（`enabled: false`）行为不变")
     && readme.includes("仅台账") && changelog.includes("通知中继本版只做台账"));
 }
 
