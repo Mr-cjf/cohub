@@ -14,6 +14,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { remoteMethods } from "@deepseek-ai/dsh-typert-protocol";
 import {
   CompactConfirmRemoteService,
+  createCompactConfirmServer,
   COMPACT_CONFIRM_ACT_METHOD,
   COMPACT_CONFIRM_NAMESPACE,
   COMPACT_CONFIRM_READ_METHOD,
@@ -148,6 +149,31 @@ check("非 owner：act 拒绝且未触发压缩", (await rejectsRemote(() => pee
 
 const alienService = newService(() => invocation({ service: "other.service" })).svc;
 check("invocation 指向别的服务：拒绝", throwsRemote(() => alienService.read("s1"), /invocation 声明的服务不是/));
+
+// ── ⑤b 服务常驻 + 每次调用现读开关（与客户端动态挂载一致） ────────────────
+let gateEnabled = false;
+const sharedServer = createCompactConfirmServer(deps);
+const gatedService = new CompactConfirmRemoteService(new Context(), deps, {
+  invocationSource: (() => invocation({ method: "act" })) as any,
+  enabled: () => gateEnabled,
+  server: sharedServer,
+});
+check("Remote 服务可注入与事件流共用的状态机", gatedService.server === sharedServer);
+const compactCallsBefore = compactCalls.length;
+check("关闭时 read 拒绝并提示 nativeTakeover.compactConfirm", throwsRemote(() => gatedService.read("s1"), /未开启.*nativeTakeover\.compactConfirm/));
+check(
+  "关闭时 act 拒绝且不触碰状态机 / 不触发压缩",
+  (await rejectsRemote(() => gatedService.act("s1", "e0-bogus", "compact"), /nativeTakeover\.compactConfirm/)) && compactCalls.length === compactCallsBefore,
+);
+gateEnabled = true;
+const gatedSnap: any = gatedService.read("s1");
+check("热开启后同一服务实例立即可读（无需重新注册）", gatedSnap.sessionId === "s1" && gatedSnap.offer?.recommended === "compact");
+const gatedResult: any = await gatedService.act("s1", gatedSnap.nonce, "compact");
+check("热开启后 act 走共用状态机并执行真实压缩回调", gatedResult.kind === "ok" && compactCalls.length === compactCallsBefore + 1 && compactCalls[compactCallsBefore]?.startsWith("s1:"));
+gateEnabled = false;
+check("再次关闭后同一服务实例 read 立即拒绝", throwsRemote(() => gatedService.read("s1"), /nativeTakeover\.compactConfirm/));
+const gatedPeer = new CompactConfirmRemoteService(new Context(), deps, { invocationSource: (() => invocation({ kind: "peer" })) as any, enabled: () => false });
+check("关闭时仍先做 owner 门禁（鉴权先于功能开关）", throwsRemote(() => gatedPeer.read("s1"), /非 owner/));
 
 // ── ⑥ client bridge：只解 Gateway 单层信封 ───────────────────────────────
 const source = readFileSync(new URL("../src/client/compact-confirmation.js", import.meta.url), "utf8");

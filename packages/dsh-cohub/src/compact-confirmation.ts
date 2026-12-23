@@ -637,9 +637,13 @@ export function createCompactConfirmServer(deps: CompactConfirmDeps): CompactCon
 /**
  * 宿主桥接：把状态机接到真实宿主服务上（tokenMeter / sessionProjections / compaction）。
  * 只用可选通道取服务（ctx.reflect.get(..., false)），缺服务时退化到 null 数据（只手动入口），
- * 绝不因为宿主版本差异让插件挂载失败。不注册 RPC —— 见文件头第 6 条的交接说明。
+ * 绝不因为宿主版本差异让插件挂载失败。尝试注册 Typert Remote 服务但 fail-soft；
+ * 功能开关由调用方传入 enabled，每次 read/act 现读（缺省允许，仅用于直接构造的测试/内嵌场景）。
  */
-export function installCompactConfirmation(ctx: any): {
+export function installCompactConfirmation(ctx: any, options: {
+  /** 每次 Remote read/act 调用时现读的开关；省略时始终允许（仅直接构造服务的测试 / 内嵌场景）。 */
+  enabled?: () => boolean;
+} = {}): {
   dispose(): void;
   server: CompactConfirmServer;
   /** 已注册的 Typert Remote 服务；ctx 不是真实 Cordis Context 时为 null（RPC 不可达）。 */
@@ -791,7 +795,11 @@ export function installCompactConfirmation(ctx: any): {
   // fail-soft 只告警，状态机与既有 CLI 侧行为照常，绝不因 RPC 不可用拖垮插件挂载。
   let service: CompactConfirmRemoteService | null = null;
   try {
-    service = new CompactConfirmRemoteService(ctx, deps);
+    // 与事件流共用同一个状态机；开关回调由调用方传入，在每次 read/act 时现读 volatile 配置。
+    service = new CompactConfirmRemoteService(ctx, deps, {
+      server,
+      ...(typeof options?.enabled === "function" ? { enabled: options.enabled } : {}),
+    });
   } catch (error) {
     try {
       ctx?.logger?.warn?.("cohub: 上下文压缩确认的 Remote 服务注册失败（RPC 不可达，仅保留状态机）", error);
@@ -920,15 +928,24 @@ export class CompactConfirmRemoteService extends TypertRemoteService {
   readonly server: CompactConfirmServer;
   /** 测试注入的 invocation 读取器；生产路径**必须**读调用期 this.ctx。 */
   private readonly injectedInvocation?: () => RemoteInvocation | undefined;
+  /** 每次 read/act 时现读的开关；省略 = 始终允许。 */
+  private readonly enabled?: () => boolean;
 
   constructor(
     ctx: Context,
     deps: CompactConfirmDeps,
-    options: { invocationSource?: () => RemoteInvocation | undefined } = {},
+    options: {
+      invocationSource?: () => RemoteInvocation | undefined;
+      /** 每次 read/act 时现读；严格 === true 才允许（与客户端 / resolveNativeTakeover 同口径）。 */
+      enabled?: () => boolean;
+      /** 与 session/event 共用的状态机；省略时本服务自建。 */
+      server?: CompactConfirmServer;
+    } = {},
   ) {
     super(ctx, COMPACT_CONFIRM_SERVICE_KEY, { namespace: COMPACT_CONFIRM_NAMESPACE });
-    this.server = createCompactConfirmServer(deps);
+    this.server = options.server ?? createCompactConfirmServer(deps);
     this.injectedInvocation = options.invocationSource;
+    this.enabled = options.enabled;
     // 真实 Remote marker（read/act 均为 direct 调用），每实例执行一次；mark 幂等。
     for (const initializer of compactConfirmMarkerInitializers(Object.getPrototypeOf(this))) {
       initializer.call(this);
@@ -958,12 +975,14 @@ export class CompactConfirmRemoteService extends TypertRemoteService {
   /** 读快照（wire：cohub.compactConfirm/read，args = { sessionId }）。 */
   read(sessionId: string): CompactConfirmSnapshot {
     this.refuseNonOwner("read");
+    this.refuseDisabled("read");
     return this.server.read({ sessionId: requireWireSessionId(sessionId, "read") });
   }
 
   /** 执行动作（wire：cohub.compactConfirm/act，args = { sessionId, nonce, action }）。 */
   async act(sessionId: string, nonce: string, action: CompactConfirmAction): Promise<CompactConfirmActionResult> {
     this.refuseNonOwner("act");
+    this.refuseDisabled("act");
     const id = requireWireSessionId(sessionId, "act");
     if (typeof nonce !== "string" || nonce.length === 0) {
       throw remoteBadRequest("压缩确认需要非空 nonce（act）");
@@ -991,5 +1010,24 @@ export class CompactConfirmRemoteService extends TypertRemoteService {
         "invocation 声明的服务不是 " + COMPACT_CONFIRM_SERVICE_KEY + "：" + String(invocation.service),
       );
     }
+  }
+
+  /**
+   * 功能开关门禁：服务常驻注册（避免客户端入口出现而命令不存在），但每次调用现读开关；
+   * 未严格为 true 时拒绝，不触碰状态机、不发起压缩。鉴权（refuseNonOwner）先于本门禁。
+   */
+  private refuseDisabled(method: "read" | "act"): void {
+    if (this.enabled === undefined) return;
+    let enabled = false;
+    try {
+      enabled = this.enabled() === true;
+    } catch {
+      enabled = false;
+    }
+    if (enabled) return;
+    throw remoteBadRequest(
+      "CoHub 上下文整理入口未开启（nativeTakeover.compactConfirm 不为 true），拒绝 cohub.compactConfirm/" + method +
+      "；默认请使用原生 /compact 与自动压缩。若刚修改配置，请重载 CoHub 插件行（必要时刷新页面）后重试",
+    );
   }
 }

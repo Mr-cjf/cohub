@@ -728,8 +728,9 @@ export interface DelegateControlHandle {
 
 /**
  * 安装 delegate_control（始终注册定义，可见性由 when / include 动态判定 → 开关热改即生效）。
- * 工具名始终存在于全局注册表（保证 lead-guard 的 tools.restrict 白名单校验收敛），
- * 但开关关闭时对所有 agent 均不可见 / 不可执行 —— 默认工具面与行为逐字不变。
+ * 无作用域的目录枚举（宿主 tools.restrict 白名单校验读取它）始终包含工具名，
+ * 实际 agent 视图由 visibleFor(scope) 门控，执行期再由 canExecute 兜底：
+ * 开关关闭时对所有 agent 均不可见 / 不可执行 —— 默认工具面不暴露该工具。
  */
 export function installDelegateControlTool(ctx: any, options: InstallDelegateControlOptions): DelegateControlHandle {
   const service = options?.backgroundTasks;
@@ -751,11 +752,14 @@ export function installDelegateControlTool(ctx: any, options: InstallDelegateCon
 
   let disposer: (() => void) | undefined;
   if (typeof tools.include === "function") {
-    // DSH 0.3：tools.include 按当前 scope 动态暴露。S2：
-    //   · 无 scope 枚举不再无条件返回 [tool]：visibleFor(undefined) === false → []，
-    //     开关关闭 / 插件释放后不会从无作用域目录泄露工具定义（运行期 guard 仍保留，双重防护）；
+    // DSH 0.3：tools.include 按当前 scope 动态暴露。
+    //   · 无 scope（scope === undefined）是宿主 tools.restrict 校验白名单用的「全量目录」，
+    //     必须返回 [tool]（与 graphify-tools 同法）；否则 restrict({ allow }) 会把工具名判为
+    //     未注册并抛错，lead-guard 收窄白名单时丢弃 delegate_control。它不面向任何 agent 视图。
+    //   · 显式 scope 的可见性只由 visibleFor 判定（开关 / 子代理 / 无 id 一律不可见），
+    //     运行期 canExecute 仍拒绝，双重防护；
     //   · include 返回的 disposer 与 register 分支一样收进 dispose。
-    const getAll = (scope?: unknown): any[] => (visibleFor(scope) ? [tool] : []);
+    const getAll = (scope?: unknown): any[] => (scope === undefined || visibleFor(scope) ? [tool] : []);
     try {
       const maybeDisposer = tools.include({
         getAll,

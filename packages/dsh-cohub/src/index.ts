@@ -444,7 +444,8 @@ const DelegationContextBudgetConfig = z.object({
  *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
  *  字段虽为 volatile，但读取时机不同（不要照抄「设置页可改、每次现读」的一概而论）：
  *  - todoReminder：服务端在每次 turn-stopping / 派发返回时现读 volatile 值；宿主推送新配置后下一次事件即生效，无需重载；
- *  - compactConfirm：服务端仅在插件 apply 挂载时读取一次；切换后必须重载 cohub 插件行（必要时刷新页面）；
+ *  - compactConfirm：服务端命令始终注册，每次 read/act 调用时现读 volatile 开关（关闭即拒绝），
+ *    客户端入口仍订阅 configForms 快照，就绪且键值为严格 true 时自动挂载；若只改 profile 文件需重载插件行并刷新页面；
  *  - jobOutputView：纯客户端开关，客户端订阅 configForms 快照，在就绪 / 开关变化时自动挂载或卸载入口。
  *  三个键都不在 cohub 设置页或官方表单中渲染；需在 profile 的 cordis.patch.yml（或等价的 volatile 配置源）显式配置，
  *  模板与用户说明见 cordis.patch.yml 的 nativeTakeover 段与 README「后台控制面与原生接管开关」。 */
@@ -1114,13 +1115,15 @@ export function apply(ctx: any, config: any) {
   //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
   //    effect 的 dispose 收尾，服务随插件卸载一同释放。
   //    批4 入口瘦身：cohub 的确认按钮 / 压力建议 / 交接草稿默认停用（原生 /compact 与自动压缩接管，
-  //    不注册 Remote 服务、不挂客户端 header 入口）；只有显式 nativeTakeover.compactConfirm=true 才恢复
-  //    （挂载时读取，恢复后需重载插件生效）。上下文预算守卫（⑫ cohub.contextBudget()）与 token 告警（⑥）
+  //    客户端不挂 header 入口）。服务端命令始终注册，但每次 read/act 调用时现读
+  //    nativeTakeover.compactConfirm，未严格为 true 时拒绝且不触碰状态机；显式恢复后客户端按
+  //    configForms 快照动态挂载，服务端下一次调用即放行，无需因服务端未注册而重载。
+  //    上下文预算守卫（⑫ cohub.contextBudget()）与 token 告警（⑥）
   //    与原生自动压缩均不受影响、始终保留。
-  if (resolveNativeTakeover(config.nativeTakeover).compactConfirm) {
-    ctx.effect(() => {
-      const installed = installCompactConfirmation(ctx);
-      return () => installed.dispose();
-    }, "cohub.compactConfirm()");
-  }
+  ctx.effect(() => {
+    const installed = installCompactConfirmation(ctx, {
+      enabled: () => resolveNativeTakeover(config.nativeTakeover).compactConfirm,
+    });
+    return () => installed.dispose();
+  }, "cohub.compactConfirm()");
 }

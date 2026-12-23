@@ -3,7 +3,7 @@
 // 覆盖：
 //   ① resolveNativeTakeover / nativeTakeoverEnabled：缺失、残缺、非布尔、holder 抛错一律按停用（严格 === true 才算恢复）
 //   ② Config schema：nativeTakeover 三键默认 false（volatile holder 可 get），显式置 true 才恢复
-//   ③ index.ts 接线：todoGate / compactConfirm 受开关门控；上下文预算守卫与 tokenMeter 告警保留
+//   ③ index.ts 接线：todoGate 每次事件现读；compactConfirm 服务端常驻、调用期现读开关；预算守卫与 tokenMeter 告警保留
 // 用法：node test/native-takeover.ts（需先 build；node >= 24 类型剥离）
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
@@ -92,9 +92,13 @@ check("todoGate：enabled 回调读 nativeTakeover.todoReminder（默认 false �
   const flat = indexSrc.replace(/\s+/g, " ");
   assert.ok(flat.includes("registerTodoGate(ctx, { enabled: () => resolveNativeTakeover(config.nativeTakeover).todoReminder, })"), "registerTodoGate 必须传入读 nativeTakeover.todoReminder 的 enabled 回调");
 });
-check("compactConfirm：只有开关 true 才 install（默认不注册 Remote 服务 / 不挂客户端入口）", () => {
-  const guarded = /if \(resolveNativeTakeover\(config\.nativeTakeover\)\.compactConfirm\) \{\s*ctx\.effect\(\(\) => \{\s*const installed = installCompactConfirmation\(ctx\);\s*return \(\) => installed\.dispose\(\);\s*\}, "cohub\.compactConfirm\(\)"\);\s*\}/;
-  assert.ok(guarded.test(indexSrc), "compactConfirm effect 必须被 nativeTakeover.compactConfirm 包裹");
+check("compactConfirm：服务端始终安装，enabled 回调在每次调用现读 nativeTakeover.compactConfirm", () => {
+  const flat = indexSrc.replace(/\s+/g, " ");
+  assert.ok(
+    flat.includes('ctx.effect(() => { const installed = installCompactConfirmation(ctx, { enabled: () => resolveNativeTakeover(config.nativeTakeover).compactConfirm, }); return () => installed.dispose(); }, "cohub.compactConfirm()");'),
+    "compactConfirm effect 必须无条件安装并传入现读配置的 enabled 回调",
+  );
+  assert.equal(/if \(resolveNativeTakeover\(config\.nativeTakeover\)\.compactConfirm\)\s*\{\s*ctx\.effect/.test(indexSrc), false, "不得再按挂载时快照包裹整段安装");
 });
 check("currentSettings 透传 nativeTakeover 给 delegate / delegate_batch", () => {
   assert.ok(indexSrc.includes("nativeTakeover: resolveNativeTakeover(config.nativeTakeover),"));

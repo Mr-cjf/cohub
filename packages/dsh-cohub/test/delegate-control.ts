@@ -326,8 +326,8 @@ group("G2b tools.include 路径（白名单校验 getAll(undefined) + scope 可�
   const tVis = await spawn(w.registry, "sess-lead", "job-inc");
   const handle: any = installDelegateControlTool(ctx, { backgroundTasks: w.registry, readEnabled: () => enabled });
   check("include 被调用且提供 getAll/get", included !== undefined && typeof included.getAll === "function" && typeof included.get === "function");
-  check("S2：关闭时 getAll(undefined)=[]（无 scope 枚举不再无条件泄露工具定义）", Array.isArray(included.getAll(undefined)) && included.getAll(undefined).length === 0);
-  check("关闭时 getAll(lead)=[] 且 get(lead)=undefined、get(name)=undefined", included.getAll(lead).length === 0 && included.get("delegate_control", lead) === undefined && included.get("delegate_control") === undefined);
+  check("关闭时 getAll(undefined) 仍含工具定义（无作用域目录供宿主 restrict 白名单校验）", Array.isArray(included.getAll(undefined)) && included.getAll(undefined).length === 1 && included.getAll(undefined)[0]?.name === "delegate_control");
+  check("关闭时 getAll(lead)=[] 且 get(lead)=undefined；get(name) 无 scope 返回同一目录定义", included.getAll(lead).length === 0 && included.get("delegate_control", lead) === undefined && included.get("delegate_control") === included.getAll(undefined)[0]);
   // 运行期 guard：用开启时拿到的工具对象在关闭后调用仍须被拒（scope 可见性 + canExecute 双重防护）。
   enabled = true;
   const listed = included.get("delegate_control", lead);
@@ -337,14 +337,14 @@ group("G2b tools.include 路径（白名单校验 getAll(undefined) + scope 可�
   check("include 路径关闭时即使拿到工具对象，运行期 guard 仍拒绝（when 等价机制）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
   enabled = true;
   check("开启后 getAll(lead) 含 delegate_control", included.getAll(lead).length === 1 && included.get("delegate_control", lead)?.name === "delegate_control");
-  check("开启后 getAll(undefined) 仍为 []、get(name) 无 scope 返回 undefined（S2：只按显式 scope 可见）", included.getAll(undefined).length === 0 && included.get("delegate_control") === undefined);
-  check("开启后子代理 / 无 id scope 不可见", included.getAll(child).length === 0 && included.get("delegate_control", child) === undefined && included.getAll({}).length === 0);
+  check("开启后 getAll(undefined) 仍含同一工具、get(name) 无 scope 返回该工具（目录稳定，可见性由 scope + 运行期 guard 负责）", included.getAll(undefined).length === 1 && included.getAll(undefined)[0] === listed && included.get("delegate_control") === listed);
+  check("开启后子代理 / 无 id / null scope 不可见", included.getAll(child).length === 0 && included.get("delegate_control", child) === undefined && included.getAll({}).length === 0 && included.getAll(null).length === 0 && included.get("delegate_control", null) === undefined);
   check("get 其他名字返回 undefined", included.get("delegate_resume", lead) === undefined);
   r = await call(listed, lead, { action: "list" });
   check("include 路径开启后 lead 可用", r.ok === true && r.count === 1 && r.tasks[0].taskId === tVis.taskId, JSON.stringify(r));
   check("S4：delegate_control 返回不含 accepted 字段（最终结果只看 ok / state）", r.ok === true && !("accepted" in r) && !("stage" in r), JSON.stringify(r));
   r = await call(listed, child, { action: "list" });
-  check("include 路径开启后子代理运行期仍拒（防无 scope getAll 泄露）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
+  check("include 路径开启后子代理运行期仍拒（防拿到工具对象后越权）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE", JSON.stringify(r));
   enabled = false;
   r = await call(listed, lead, { action: "list" });
   check("include 路径关闭后运行期拒绝", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE");
