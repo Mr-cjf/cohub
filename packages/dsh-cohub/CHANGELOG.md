@@ -2,6 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.16.1] - 2026-12-23
+
+本版修复 `delegate_control` 后台控制面的协议缺陷。
+
+### 修复
+
+- `delegate_control` 的 `steer`：`dispatchSend` 改用 `ctx.agents` 的 live Agent 作 sender，`content` 改用 `ContentBlock`（text block），`options.signal` 必填真实 `AbortSignal`；原生错误码经 `errorCode` 透传；`directionVersion` 仅在投递成功后递增，投递失败不消耗版本号。
+- `delegate_control` 的 `cancel`：所有 `jobs.kill` 传入 caller（owner/actor session id）；kill 明确失败或任务已结束时不再 abort 本地运行体，保留 `interrupting` 与 `errorCode`，返回结果与最终终态一致。
+- `resolveAlreadyFinishedTerminal` 传入 caller，按实际终态结算已结束任务。
+
 ## [0.16.0] - 2026-12-23
 
 本版移除 `delegate` 单发工具，派发面收敛为 `delegate_batch`：单任务用 `tasks` 单元素，多项独立任务仍一次批量并行。

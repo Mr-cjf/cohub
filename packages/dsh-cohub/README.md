@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.16.0**（移除 `delegate` 单发工具，派发统一走 `delegate_batch`；含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.16.1**（移除 `delegate` 单发工具，派发统一走 `delegate_batch`；含 DSH 原生能力整合、`nativeTakeover`、`delegateControl`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。

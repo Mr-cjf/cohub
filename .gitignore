@@ -31,3 +31,6 @@ graphify-out/
 /packages/dsh-cohub/validation/
 # 图分析与调试临时产物（graphify-out/ 与 .graphify-verify/ 已由上方通用目录规则覆盖）
 /.tmp-cdp/
+
+# 本地验证证据产物（E2E 报告、会话记录等，不入库）
+/artifacts/
