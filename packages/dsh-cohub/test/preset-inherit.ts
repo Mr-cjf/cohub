@@ -17,6 +17,7 @@ import {
   startSubagentRun,
 } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 import {
   allowsPresetInheritance,
   classifyParentComposition,
@@ -340,17 +341,25 @@ group("用例 8：delegate_batch 前台（纯调度父 + 禁用独立子预设 �
   check("前台 batch：返回文本点名「拒绝隐式继承父组合」", String(text).includes("拒绝隐式继承父组合"));
 }
 
-group("用例 9：delegate_batch 前台（普通执行父 + 显式 preset 被拒 → 恰好重试一次）");
+group("用例 9：delegate_batch 固定后台（普通执行父 + 显式 preset 被拒 → 恰好重试一次，真实 job.done 成功）");
 {
   const made = makeBatchCtx({ presetId: "cohub-subagent-write-shell", reject: "once" });
   const { exec } = batchExec(made.ctx);
+  const fixture = createBackgroundJobsFixture();
+  fixture.attachToAgent(exec.agent);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], {});
-  const text: string = await tool.execute(
+  // 旧 background:false 参数被忽略：仍固定走后台，返回提交回执（jobId），结果只能从 job.done 拿。
+  const submitted = await fixture.submit(
+    tool,
     { tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }], background: false },
     exec,
   );
-  check("前台 batch：恰好尝试两次（1 次显式 preset + 1 次继承）", made.activations() === 2);
-  check("前台 batch：结果仍为完成（重试成功）", String(text).includes("completed"));
+  check("后台 batch：注册 1 个 job 并在回执里给出真实 jobId",
+    submitted.jobs.length === 1 && submitted.jobs[0].jobId === "job-1" && submitted.text.includes("job-1"));
+  check("回执不是前台完成段（提交阶段不等待结果）", !submitted.text.includes("## 已完成任务"));
+  const done = (await fixture.settleAll(submitted))[0];
+  check("后台 batch：恰好尝试两次（1 次显式 preset + 1 次继承）", made.activations() === 2);
+  check("后台 batch：真实 job.done 结算为 completed（重试成功）", done?.status === "completed");
 }
 
 group("用例 9b：delegate_batch 前台（只读任务 + 执行父 + 禁用 → 不派发）");
@@ -367,17 +376,24 @@ group("用例 9b：delegate_batch 前台（只读任务 + 执行父 + 禁用 →
     String(text).includes("拒绝只读任务隐式继承父组合"));
 }
 
-group("用例 9c：delegate_batch 前台（只读任务 + 只读 preset 被拒 → 不重试）");
+group("用例 9c：delegate_batch 固定后台（只读任务 + 只读 preset 被拒 → 不重试，真实 job.done 失败）");
 {
   const made = makeBatchCtx({ presetId: "cohub-subagent-write-shell", reject: "always" });
   const { exec } = batchExec(made.ctx);
+  const fixture = createBackgroundJobsFixture();
+  fixture.attachToAgent(exec.agent);
   const tool: any = createDelegateBatchTool(made.ctx, () => [], {});
-  const text: string = await tool.execute(
+  const submitted = await fixture.submit(
+    tool,
     { tasks: [{ id: "a", skill: "co-explorer", prompt: "只查不改" }], background: false },
     exec,
   );
-  check("前台 batch 只读任务被拒：恰好尝试一次（不继承重试）", made.activations() === 1);
-  check("前台 batch 只读任务被拒：结果文本含错误", String(text).includes("error"));
+  check("后台 batch 只读任务被拒：已提交 1 个 job 并回执 jobId",
+    submitted.jobs.length === 1 && submitted.text.includes("job-1"));
+  const done = (await fixture.settleAll(submitted))[0];
+  check("后台 batch 只读任务被拒：恰好尝试一次（不继承重试）", made.activations() === 1);
+  check("后台 batch 只读任务被拒：job.done 终态 failed 且带 preset 被拒原因",
+    done?.status === "failed" && String(done?.detail ?? "").includes("cohub-subagent-readonly"));
 }
 
 // ── 用例 10：delegate_batch 后台路径可达（纯调度父 + 禁用 → 不注册 job） ─────

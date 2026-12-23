@@ -2,19 +2,17 @@
 //
 // 后台 job 的**回包文案契约**（单发 delegate / 批量 delegate_batch 共用）。
 //
-// 只做提示，不改任务语义：job 仍由宿主在完成时推送事件；是否在 owner 空闲时自动开新一轮
-// （空闲唤醒）由宿主及其配置决定 —— 这里不承诺次数，也不承诺无限续跑。job_output /
-// job_list / job_kill 全部保留。这里统一的默认策略是「等完成通知」而不是「模型反复轮询」：
-//   · 推荐路径 = 先做独立工作 → 只剩等待就正常结束本轮 → 完成事件缺正文才非阻塞读一次；
-//   · wait: true 只在「有显式阻塞依赖」时使用，不再是推荐默认示例；
-//   · 通知已带完整正文时不得重复读取；
-//   · 通知缺失（长时间无回包）时可以手动查一次状态恢复，不是无限等待。
+// 只做提示，不改任务语义：job 仍由宿主在完成时推送事件；回执不承诺唤醒次数。
+// job_output / job_list / job_kill 全部保留。回执策略以「DSH 完成通知优先」，不推荐反复轮询：
+//   · 推荐路径 = 等 DSH 完成通知 → 已内联完整正文则直接使用；缺正文时再按 jobId 用 job_output 非阻塞读一次；
+//   · 按需核实任务状态/进度；被裁剪的受管任务凭 jobId 用 delegate_control result 并按 nextOffset 分页续读；
+//   · 通知已内联完整正文时不得重复读取；不重复派发，不再建议 wait:true、前台切换或每轮 list。
 // 测试：test/background-notice.ts（文案契约）+ test/batch-background.ts（真实回包）。
 //
 // 批 3 追加：**终态通知去重中继**（createBackgroundNoticeRelay）。它只消费 lifecycle 接纳的
 // `background/*` 事件（独立事件族，不进 delegate/*），把「同一任务同一终态」折成**至多一条**
 // 通知；重试 / 恢复 / 重复终态事件都不会再发第二条，也不串别的任务，不碰任何预算或计数。
-// 两个 format* 文案函数保持原样（文案契约门禁不变）。
+// 事件中继逻辑保持原样；两个 format* 文案契约随后台通知策略更新（门禁见 test/background-notice.ts）。
 
 import {
   isBackgroundTerminalState,
@@ -28,24 +26,23 @@ import {
 /** 终态通知去重中继的服务名（ctx.provide / ctx.inject 用）。 */
 export const COHUB_BACKGROUND_NOTICES_SERVICE = "cohubBackgroundNotices";
 
-/** 单发 delegate 后台提交后的回包文案（含手工查询 / 取消的边界说明）。 */
+/** 单发 delegate 后台提交后的回包文案（含缺正文读取 / 按需核实 / 原文读取 / 取消说明）。 */
 export function formatBackgroundSubmittedNotice(skillName: string, jobId: string): string {
   return "已在后台启动：" + skillName + "（job: " + jobId + "）。"
-    + "默认等完成通知：先做别的独立工作；只剩等待就正常结束当前轮，"
-    + "完成通知与空闲唤醒由宿主及其配置决定（不保证次数，也不承诺无限续跑）。"
-    + "收到完成事件时若没有完整正文，再对 job_output({ job_id: \"" + jobId + "\" }) 非阻塞读一次；"
-    + "不要反复 job_output / job_list、睡眠或空转。"
-    + "用户要求看进度、通知缺失（可手动查一次恢复）或显式阻塞依赖时才用 job_output({ job_id: \"" + jobId + "\", wait: true })；取消用 job_kill。"
-    + "等待期间可以继续派发别的任务或推进其他工作（后台任务不计入当前批次耗时）。";
+    + "DSH 完成通知优先：默认等完成通知，不要反复 job_output / job_list、睡眠或空转，也不要重复派发。"
+    + "通知已内联完整正文时直接使用，不要重复读；缺正文时，再按 jobId 用 job_output({ job_id: \"" + jobId + "\" }) 非阻塞读一次。"
+    + "按需核实任务状态/进度用 delegate_control({ action: \"status\", jobId: \"" + jobId + "\" })；"
+    + "被裁剪的受管任务凭 jobId 用 delegate_control({ action: \"result\", jobId: \"" + jobId + "\" }) 按 nextOffset 分页续读（仅已完成任务）。"
+    + "取消用 job_kill({ job_id: \"" + jobId + "\" })。";
 }
 
 /** delegate_batch 后台汇总的回包尾段（jobId 列表由调用方在前面逐项渲染）。 */
 export function formatBackgroundBatchNotice(): string {
-  return "\n默认等完成通知：先做其它独立工作，只剩等待就正常结束当前轮"
-    + "（完成通知与空闲唤醒由宿主及其配置决定，不保证次数，也不承诺无限续跑）。\n"
-    + "收到完成事件时若没有完整正文，再按 jobId 用 job_output({ job_id: \"<jobId>\" }) 非阻塞读一次，"
-    + "一次续步收齐已完成且相关的结果；禁止反复 job_output / job_list、睡眠或空转。\n"
-    + "只有用户明确要看进度、通知缺失（可手动查一次恢复）或显式阻塞依赖时才手查（必要时 wait: true）；通知已带完整正文时不要重复读。"
+  return "\nDSH 完成通知优先：默认等完成通知，不要反复 job_output / job_list、睡眠或空转，也不要重复派发。\n"
+    + "通知已内联完整正文时直接使用，不要重复读；缺正文时，再按 jobId 用 job_output({ job_id: \"<jobId>\" }) 非阻塞读一次，"
+    + "一次续步收齐已完成且相关的结果。\n"
+    + "按需核实任务状态/进度用 delegate_control({ action: \"status\", jobId: \"<jobId>\" })；"
+    + "被裁剪的受管任务凭 jobId 用 delegate_control({ action: \"result\", jobId: \"<jobId>\" }) 按 nextOffset 分页续读（仅已完成任务）。\n"
     + "取消单项：job_kill({ job_id: \"<jobId>\" })。\n"
     + "这些任务在后台继续运行，本轮正常结束不会中止它们；同一批里某一项失败不会取消其它已提交的 job。\n\n";
 }

@@ -13,15 +13,18 @@
 //   ④ 无 sessionQuery 的降级：仍用 outcome 原文，不崩；读取抛错不吞原始错误；两者全空才兜底；
 //   ⑤ 前台 delegate：结算 output 为空但子会话里有 terminal error → Error.message === 原文，
 //      结构化 metadata（stopReason / skill / childSessionId / failureSource）仍保留在 cause；
-//   ⑥ 批量前台 delegate_batch：per-task error === 原文，失败状态仍为 failed（不伪装 completed）；
+//   ⑥ 公开 delegate_batch 固定后台：提交回执只有 submitted + jobId（不含失败原文/前台失败段），
+//      真实 job 结算 failed 时 detail === 原文（无 "Error: " 前缀、无模板）；
 //   ⑦ 后台 delegate / 后台 delegate_batch：job 结算 detail === 原文（无 "Error: " 前缀、无模板）。
 //
-// 定位：全部用 test/failure-detail.ts / batch-background.ts 同一套 startActivation + jobs 契约桩，
+// 定位：全部用 test/failure-detail.ts / batch-background.ts / helpers/background-batch.ts
+//       同一套 startActivation + jobs 契约桩，
 //       离线、不触网络、不触用户配置、不写盘、不调 LLM。
 // 用法：node test/delegate-failure-raw.ts（node >= 24 类型剥离）
 import { createDelegateTool, maskSecrets } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { extractLastVisibleText, failureFallbackText, resolveFailureRawText } from "../src/delegate-failure.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 import { makeSessionHeader, makeToolRunContext } from "./types/test-stubs.ts";
 
 let pass = 0;
@@ -391,11 +394,11 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   check("成功路径逐字不变", String(okText).includes("正常结果") && !String(okText).includes("pending"));
 }
 
-// ── 用例 4：前台 delegate_batch —— per-task error 就是原文 ──
+// ── 用例 4：公开 delegate_batch 固定后台 —— 提交回执只到 submitted，真实 job detail 就是原文 ──
 {
-  group("用例 4：前台 delegate_batch 原文回传");
-  const envelopes: any[] = [];
+  group("用例 4：delegate_batch 后台 job 原文回传");
   const sq = makeSessionQuery(assistantEvents(RAW));
+  const jobs = createBackgroundJobsFixture();
   const ctx: any = {
     logger: { info: () => {}, warn: () => {} },
     llm: { listProviders: () => [], listModels: async () => [] },
@@ -411,26 +414,33 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
       },
     },
   };
+  jobs.attachToContext(ctx);
   const tool: any = createDelegateBatchTool(ctx, () => [], {});
-  const text: string = await tool.execute(
-    { tasks: [{ id: "t-raw", skill: "co-fixer", prompt: "会失败的任务" }], background: false },
+  const submitted = await jobs.submit(
+    tool,
+    { tasks: [{ id: "t-raw", skill: "co-fixer", prompt: "会失败的任务" }] },
     {
       agent: { id: "p-batch-raw", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
     },
   );
-  const entry = (envelopes[0]?.results ?? [])[0];
-  check("任务状态仍为 failed（不伪装成功）", entry?.status === "failed");
-  check("per-task error === 原文", entry?.error === RAW);
-  check("per-task stopReason 保留", entry?.stopReason === "error");
-  check("per-task error 不含 generic 模板", !String(entry?.error).includes("stopReason:"));
-  check("返回文本含原文（用户可见）", text.includes(RAW));
-  check("返回文本仍保留失败段与 stopReason", text.includes("## 失败/错误任务") && text.includes("stopReason: error"));
+  const entry = submitted.results[0];
+  const jobId = String(submitted.jobs[0]?.jobId ?? "");
+  check("提交条目为 submitted（提交回执不伪装失败/完成）", entry?.status === "submitted");
+  check("提交回执含 jobId 与任务 id", submitted.jobs.length === 1 && jobId.length > 0
+    && submitted.text.includes(jobId) && submitted.text.includes("t-raw"));
+  check("提交回执不含失败原文与前台失败段（提交 ≠ 最终结果）",
+    !submitted.text.includes(RAW) && !submitted.text.includes("## 失败/错误任务"));
+  const [outcome] = await jobs.settleAll(submitted);
+  check("job 终态为 failed（不伪装成功）", outcome?.status === "failed");
+  check("job detail === 原文", outcome?.detail === RAW);
+  check("job detail 不含 generic 模板/前台失败段", !String(outcome?.detail).includes("stopReason:")
+    && !String(outcome?.detail).includes("## 失败/错误任务"));
   check("读取的是 run.id（childId）", sq.calls[0] === "b-child-raw");
 
-  // 长文本 + 换行：批量同样不截断
+  // 长文本 + 换行：真实后台 job 结算同样不截断
   const longText = "batch 失败原文\n" + "z".repeat(700) + "\n尾";
+  const jobs2 = createBackgroundJobsFixture();
   const ctx2: any = {
     logger: { info: () => {}, warn: () => {} },
     llm: { listProviders: () => [], listModels: async () => [] },
@@ -445,20 +455,21 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
       },
     },
   };
-  const envelopes2: any[] = [];
+  jobs2.attachToContext(ctx2);
   const tool2: any = createDelegateBatchTool(ctx2, () => [], {});
-  const text2: string = await tool2.execute(
-    { tasks: [{ id: "t-long", skill: "co-fixer", prompt: "长失败" }], background: false },
+  const submitted2 = await jobs2.submit(
+    tool2,
+    { tasks: [{ id: "t-long", skill: "co-fixer", prompt: "长失败" }] },
     {
       agent: { id: "p-batch-long", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes2.push(envelope); },
     },
   );
-  const entry2 = (envelopes2[0]?.results ?? [])[0];
+  check("长失败提交回执不含 diagnostic 原文", !submitted2.text.includes(longText));
+  const [outcome2] = await jobs2.settleAll(submitted2);
   check("批量长文本原文回传（>500、换行保留）",
-    entry2?.error === longText && String(entry2?.error).split("\n").length === 3);
-  check("总量预算不吞失败原文", text2.includes(longText));
+    outcome2?.status === "failed" && outcome2?.detail === longText
+    && String(outcome2?.detail).split("\n").length === 3 && String(outcome2?.detail).length > 500);
 }
 
 // ── 用例 5：后台 delegate job —— detail 就是原文 ──
@@ -588,7 +599,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
 
 // ── 用例 7：真实 rejected 路径 —— run.result 直接 reject，原文不被压 200 / 不被折叠 ──
 {
-  group("用例 7：前台 delegate_batch —— run.result reject 的原文回传");
+  group("用例 7：delegate_batch 后台 job —— run.result reject 的原文回传");
   // 真实宿主错误：多行 + >500 字（旧实现会被 describeFailureDetail 压成单行 200 字）
   const LONG_REJECT = [
     "delegate_batch: 子代理执行失败",
@@ -618,43 +629,51 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     };
   }
 
-  const envelopes: any[] = [];
-  const tool: any = createDelegateBatchTool(rejectCtx(), () => [], {});
-  const text: string = await tool.execute(
-    { tasks: [{ id: "t-reject", skill: "co-fixer", prompt: "会 reject 的任务" }], background: false },
+  const jobs = createBackgroundJobsFixture();
+  const ctx = rejectCtx();
+  jobs.attachToContext(ctx);
+  const tool: any = createDelegateBatchTool(ctx, () => [], {});
+  const submitted = await jobs.submit(
+    tool,
+    { tasks: [{ id: "t-reject", skill: "co-fixer", prompt: "会 reject 的任务" }] },
     {
       agent: { id: "p-reject", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
     },
   );
-  const entry = (envelopes[0]?.results ?? [])[0];
-  check("rejected 任务状态仍为失败（error，不伪装 completed）", entry?.status === "error");
-  check("rejected 的 error 就是完整原 message（不再压成单行 200 字）", entry?.error === LONG_REJECT);
-  check("rejected 的 error 保留全部换行", String(entry?.error).split("\n").length === 5);
-  check("rejected 的 error 长度 > 500（未被截断）", String(entry?.error ?? "").length > 500);
-  check("返回文本含完整 rejected 原文（用户可见）", text.includes(LONG_REJECT));
+  const entry = submitted.results[0];
+  check("rejected 任务提交态为 submitted（不伪装 completed/error 终态）", entry?.status === "submitted");
+  check("提交回执不含 rejected 完整原文（提交 ≠ 最终结果）", !submitted.text.includes(LONG_REJECT));
+  const [outcome] = await jobs.settleAll(submitted);
+  check("rejected job 终态仍为失败（failed，不伪装 completed）", outcome?.status === "failed");
+  check("rejected 的 detail 就是完整原 message（不再压成单行 200 字）", outcome?.detail === LONG_REJECT);
+  check("rejected 的 detail 保留全部换行", String(outcome?.detail).split("\n").length === 5);
+  check("rejected 的 detail 长度 > 500（未被截断）", String(outcome?.detail ?? "").length > 500);
 
   // rejected + 子会话里有终止原因 → 会话原文优先（与失败出口同一优先级）
   const sq = makeSessionQuery([{ seq: 1, type: "error", data: { message: RAW } }]);
-  const envelopes2: any[] = [];
-  const tool2: any = createDelegateBatchTool(rejectCtx(sq.service), () => [], {});
-  await tool2.execute(
-    { tasks: [{ id: "t-reject2", skill: "co-fixer", prompt: "会 reject 的任务" }], background: false },
+  const jobs2 = createBackgroundJobsFixture();
+  const ctx2 = rejectCtx(sq.service);
+  jobs2.attachToContext(ctx2);
+  const tool2: any = createDelegateBatchTool(ctx2, () => [], {});
+  const submitted2 = await jobs2.submit(
+    tool2,
+    { tasks: [{ id: "t-reject2", skill: "co-fixer", prompt: "会 reject 的任务" }] },
     {
       agent: { id: "p-reject2", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes2.push(envelope); },
     },
   );
-  const entry2 = (envelopes2[0]?.results ?? [])[0];
-  check("rejected 时子会话最后可见原文优先", entry2?.error === RAW);
+  check("子会话兜底提交回执不含会话原文", !submitted2.text.includes(RAW));
+  const [outcome2] = await jobs2.settleAll(submitted2);
+  check("rejected 时子会话最后可见原文优先（覆盖 generic reject message）",
+    outcome2?.status === "failed" && outcome2?.detail === RAW);
   check("rejected 时读取的是 run.id", sq.calls[0] === "b-reject");
 }
 
 // ── 用例 8：极小总预算 —— 成功段被裁，失败原文仍原样保留 ──
 {
-  group("用例 8：极小 batchTotalMaxChars 不吞失败原文");
+  group("用例 8：极小 resultBudget 下后台成功段被裁、失败 job detail 仍原样");
   const LONG_FAIL = "失败原文第一行\n" + "q".repeat(600) + "\n最后一行";
   const ctx: any = {
     logger: { info: () => {}, warn: () => {} },
@@ -676,33 +695,48 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
       },
     },
   };
-  // 两档都压到 MIN_BUDGET_CHARS(=200)：任务级 + 总串级都会真的裁剪
+  // 两档都压到 MIN_BUDGET_CHARS(=200)：任务级预算真实裁剪成功正文，总串预算配置仍在
+  const jobs = createBackgroundJobsFixture();
+  jobs.attachToContext(ctx);
   const tool: any = createDelegateBatchTool(ctx, () => [], {
     resultBudget: { batchTaskMaxChars: 200, batchTotalMaxChars: 200 },
   });
-  const envelopes: any[] = [];
-  const text: string = await tool.execute(
+  const submitted = await jobs.submit(
+    tool,
     {
       tasks: [
         { id: "t-ok", skill: "co-fixer", prompt: "成功任务" },
         { id: "t-fail", skill: "co-fixer", prompt: "失败任务" },
       ],
-      background: false,
     },
     {
       agent: { id: "p-small", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
     },
   );
-  const failedEntry = (envelopes[0]?.results ?? []).find((r: any) => r.id === "t-fail");
-  check("构造前提：成功段确实被预算裁剪过（含省略标记）", text.includes("…[已省略"));
-  check("极小总预算下失败原文完整保留（>500 字、多行）", text.includes(LONG_FAIL));
-  check("极小总预算下失败段标题与状态仍在",
-    text.includes("## 失败/错误任务") && text.includes("状态: failed"));
-  check("极小总预算下失败条目仍带完整原文", failedEntry?.error === LONG_FAIL
-    && String(failedEntry?.error).split("\n").length === 3);
-  check("统计行仍不被裁剪（追加式保证）", text.includes("并发 2 个子代理") && text.includes("1/2 完成"));
+  check("两个任务均以 submitted 提交（提交回执不含任务正文/终态）",
+    submitted.jobs.length === 2 && submitted.results.length === 2
+    && submitted.results.every((r: any) => r?.status === "submitted"));
+  check("提交回执不含成功正文省略标记/失败原文（预算在结算阶段生效）",
+    !submitted.text.includes("…[已省略") && !submitted.text.includes(LONG_FAIL));
+  check("提交回执统计行不被裁剪，且不报前台完成进度",
+    submitted.text.includes("并发 2 个子代理") && submitted.text.includes("已提交 2/2 个独立后台 job")
+    && !submitted.text.includes("1/2 完成"));
+  const outcomes = await jobs.settleAll(submitted);
+  const okOutcome = outcomes.find((o) => o?.status === "completed");
+  const failOutcome = outcomes.find((o) => o?.status === "failed");
+  check("两个 job 各自给出唯一终态（1 completed + 1 failed）",
+    outcomes.length === 2 && outcomes.filter((o) => o?.status === "completed").length === 1
+    && outcomes.filter((o) => o?.status === "failed").length === 1);
+  check("构造前提：成功段被任务预算真实裁剪过（job result 含省略标记）",
+    String(okOutcome?.result ?? "").includes("…[已省略"));
+  check("极小总预算下失败 job 终态为 failed（状态由 job.status 表达，无前台失败段模板）",
+    failOutcome?.status === "failed"
+    && !String(failOutcome?.detail).includes("## 失败/错误任务")
+    && !String(failOutcome?.detail).includes("状态: failed"));
+  check("极小总预算下失败 job detail 仍带完整原文（>500 字、多行，不被总预算吞掉）",
+    failOutcome?.detail === LONG_FAIL && String(failOutcome?.detail).split("\n").length === 3
+    && String(failOutcome?.detail).length > 500);
 }
 
 // ── 用例 9：真实 reject 路径（前台 delegate）—— 宿主 generic 概括 + 子会话末尾 terminal error ──

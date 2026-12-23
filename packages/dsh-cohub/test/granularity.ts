@@ -7,8 +7,8 @@
 // 分层：
 //   用例 1/2  未声明与上限内 → ok（历史调用零行为变化：NaN / 空串 / 负数 / 非对象都不误伤）；
 //   用例 3    各类超限 → 拒绝 + 文案同时点名超了哪项、需要拆成几包、如何跳过校验；
-//   用例 4    端到端：真实 delegate_batch 一批 2 task，A 带超限 scope 落 status:"error"、
-//             B 正常 completed —— 证明「单 task 写错不拖垮整批」，且 A 根本没 spawn。
+//   用例 4    端到端：真实 delegate_batch 一批 2 task，A 带超限 scope 在提交阶段落 status:"error"、
+//             B 独立提交为后台 job，结算 completed —— 证明「单 task 写错不拖垮整批」，且 A 根本没 spawn。
 import {
   MAX_TASK_DEMANDS,
   MAX_TASK_DOMAINS,
@@ -18,6 +18,7 @@ import {
 } from "../src/granularity.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { makeSessionHeader, makeSubagentReceipt, makeToolRunContext } from "./types/test-stubs.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 let pass = 0;
 let fail = 0;
@@ -103,8 +104,8 @@ check("所有拒绝文案都给「省略 scope 跳过校验」的口子",
   errorOf(overDemands).includes("省略 scope 字段") && errorOf(overDomains).includes("省略 scope 字段"));
 check("拒绝文案说明拆完可独立判定/独立验收", errorOf(overBoth).includes("独立判定"));
 
-// ── 用例 4：端到端 —— 一批 2 task，A 超限 / B 正常（单 task 写错不拖垮整批）──
-group("用例 4：端到端 delegate_batch（A scope 超限 → error，B → completed）");
+// ── 用例 4：端到端 —— 一批 2 task，A 超限 / B 正常（提交与结算分离；单 task 写错不拖垮整批）──
+group("用例 4：端到端 delegate_batch（A scope 超限 → error，B → submitted → completed）");
 const spawnedSpecs: any[] = [];
 const ctx: any = {
   logger: { info: () => {}, warn: () => {} },
@@ -126,6 +127,8 @@ const ctx: any = {
     },
   },
 };
+const jobs = createBackgroundJobsFixture();
+jobs.attachToContext(ctx);
 const batchTool: any = createDelegateBatchTool(ctx, () => [], {}, () => ({
   schedule: { maxParallelBatch: 5, wallClockBudgetMs: 5_000 },
 }));
@@ -136,32 +139,38 @@ const exec: any = makeToolRunContext({
 });
 exec.onBatchEvents = (payload: any) => { envelope = payload; };
 
-const textOut: any = await batchTool.execute({
+const submitted = await jobs.submit(batchTool, {
   tasks: [
     { id: "A", skill: "co-fixer", prompt: "任务 A：声明了超限的粒度", scope: { demands: 4 } },
     { id: "B", skill: "co-fixer", prompt: "任务 B：正常任务" },
   ],
-  background: false,
 }, exec);
 
-const results: any[] = Array.isArray(envelope?.results) ? envelope.results : [];
+const results: any[] = Array.isArray(envelope?.results) ? envelope.results : submitted.results;
 const resultA = results.find(entry => entry.id === "A");
 const resultB = results.find(entry => entry.id === "B");
 check("批结果 2 条（A/B 都在，未整批拒绝）", results.length === 2);
-check("A 落 status:'error'", resultA?.status === "error");
+check("提交阶段 A 落 status:'error'", resultA?.status === "error");
 check("A 的 error 含「上限 3」与拆分建议",
   String(resultA?.error ?? "").includes("上限 3") && String(resultA?.error ?? "").includes("拆分"));
-check("B 落 status:'completed'", resultB?.status === "completed");
-check("B 的结果正文回传（batch-ok-1）", String(textOut).includes("batch-ok-1"));
+check("提交阶段 B 落 status:'submitted'，带独立 jobId", resultB?.status === "submitted"
+  && typeof resultB?.jobId === "string" && submitted.jobs.length === 1
+  && submitted.jobs[0]?.jobId === resultB.jobId);
+check("提交回执含 B 的 jobId，不把提交当完成（尚未回传 batch-ok-1）",
+  submitted.text.includes("后台提交结果") && submitted.text.includes(String(resultB?.jobId))
+  && !submitted.text.includes("batch-ok-1"));
 check("只有 B 真的 spawn（A 在 spawn 之前就被拦下，零副作用）", spawnedSpecs.length === 1);
 // persona 前置在 prompt 首块，任务正文在后续块 → 拼接全部块再找
 const spawnedText = ((spawnedSpecs[0]?.prompt ?? []) as any[])
   .map(block => String(block?.text ?? ""))
   .join("\n");
 check("被 spawn 的是 B（spec 全部 prompt 块含「任务 B」）", spawnedText.includes("任务 B"));
-check("批返回文本含 A 的拆分建议（失败可见，不被静默吞掉）", String(textOut).includes("上限 3"));
-check("批返回文本仍含 B 的完成结果（未因 A 失败而丢弃）",
-  String(textOut).includes("batch-ok-1") && String(textOut).includes("B"));
+check("提交回执含 A 的拆分建议（失败可见，不被静默吞掉）",
+  submitted.text.includes("上限 3") && submitted.text.includes("拆分"));
+const outcomes = await jobs.settleAll(submitted);
+check("B 的后台 job 结算 completed 且正文为 batch-ok-1（未因 A 失败而丢弃）",
+  outcomes.length === 1 && outcomes[0]?.status === "completed"
+  && String(outcomes[0]?.result ?? "").includes("batch-ok-1"));
 
 // 对照：同样两个 task 都不声明 scope → 两个都 spawn 且都 completed（证明上面的 error 由 scope 引起）
 const spawned2: any[] = [];
@@ -177,6 +186,8 @@ const ctx2: any = {
     },
   },
 };
+const jobs2 = createBackgroundJobsFixture();
+jobs2.attachToContext(ctx2);
 const batchTool2: any = createDelegateBatchTool(ctx2, () => [], {}, () => ({
   schedule: { maxParallelBatch: 5, wallClockBudgetMs: 5_000 },
 }));
@@ -186,16 +197,20 @@ const exec2: any = makeToolRunContext({
   signal: new AbortController().signal,
 });
 exec2.onBatchEvents = (payload: any) => { envelope2 = payload; };
-await batchTool2.execute({
+const submitted2 = await jobs2.submit(batchTool2, {
   tasks: [
     { id: "A", skill: "co-fixer", prompt: "任务 A：未声明粒度" },
     { id: "B", skill: "co-fixer", prompt: "任务 B：正常任务" },
   ],
-  background: false,
 }, exec2);
-const results2: any[] = Array.isArray(envelope2?.results) ? envelope2.results : [];
-check("对照组：不声明 scope → 两个 task 都 completed",
-  results2.length === 2 && results2.every(entry => entry.status === "completed"));
+const results2: any[] = Array.isArray(envelope2?.results) ? envelope2.results : submitted2.results;
+check("对照组：不声明 scope → 两个 task 都独立提交为后台 job",
+  results2.length === 2 && results2.every(entry => entry.status === "submitted")
+  && submitted2.jobs.length === 2);
+const outcomes2 = await jobs2.settleAll(submitted2);
+check("对照组：两个后台 job 都结算 completed",
+  outcomes2.length === 2 && outcomes2.every(outcome => outcome.status === "completed")
+  && outcomes2.every(outcome => String(outcome.result ?? "").includes("batch-ok-")));
 check("对照组：两个 task 都真的 spawn（spawn=2）", spawned2.length === 2);
 
 console.log("");

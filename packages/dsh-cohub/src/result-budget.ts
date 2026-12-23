@@ -115,6 +115,17 @@ const OVERHEAD_RESERVE = 24;
 
 /** 尾部使用指引（中文；只在确实裁剪过时才出现） */
 const USAGE_HINT = "（全文已完整保存在该文件；主代理需要明细时派子代理按该 locator 读指定行段（同一 locator 最多 2 次）；子代理无需为控字数删减内容）";
+/**
+ * 受管后台输出的取回指引：省略标记与尾部都不展示真实 locator（路径 / 文件名），
+ * 也不引导另派子代理读文件，而是明确按本次委派回执中的 jobId 调用 delegate_control
+ * 的 result、按返回的 nextOffset 续读。具体 jobId 值稍后才绑定，此处只描述用法。
+ */
+// 文案长度刻意与旧 USAGE_HINT（75 字符）相当，避免受管文案变长挤压正文预算。
+const MANAGED_FETCH_CLAUSE = "完整原文由控制表托管：按本次回执中的 jobId 调用 delegate_control 的 result 读取，按 nextOffset 续读";
+const MANAGED_FETCH_HINT = "（完整原文已托管：按回执 jobId 调 delegate_control 的 result，按 nextOffset 续读；无需另派子代理）";
+/** 受管输出落盘失败：明确不可读回，不得暗示凭 jobId 就能读到原文。 */
+const MANAGED_UNAVAILABLE_CLAUSE = "落盘失败，被省略的完整原文不可读回";
+const MANAGED_UNAVAILABLE_HINT = "（完整原文落盘失败，被省略的内容无法通过 delegate_control 的 result 读回；无需按文件路径另派子代理，需要完整内容请重新委派。子代理无需为控字数删减内容）";
 
 /** 契约段自身的收缩标记（仅当契约段自己就把预算吃穿时出现） */
 const CONTRACT_CLIP_MARK = "\n…[契约段自身超预算，已中段省略]…\n";
@@ -163,6 +174,12 @@ export interface ResultBudgetOptions {
   locator?: string;
   /** 无 locator 时展示的占位文案，缺省「落盘失败」 */
   locatorFallback?: string;
+  /**
+   * 受管后台输出（后台委派已传 onFullResult）：省略标记与尾部都不展示真实 locator，
+   * 改为引导按本次委派回执中的 jobId 调 delegate_control 的 result、按 nextOffset 续读；
+   * 没有 locator（落盘失败）时明确不可读回，不承诺可读。非受管调用保持原行为。
+   */
+  managed?: boolean;
 }
 
 /** 预算裁剪结果 */
@@ -310,12 +327,12 @@ function clipContract(text: string, budget: number): string {
 }
 
 /** 标记行 + 元信息行 + 指引行的保守长度上界（用于给正文留出预算）。 */
-function measureOverhead(fullChars: number, locatorText: string): number {
+function measureOverhead(fullChars: number, fullTextClause: string, usageHint: string): number {
   const tokenText = String(approxTokens(fullChars));
   const charsText = String(fullChars);
-  const marker = "…[已省略 " + charsText + " 字符 ≈ " + tokenText + " tokens；全文 locator：" + locatorText + "]";
+  const marker = "…[已省略 " + charsText + " 字符 ≈ " + tokenText + " tokens；" + fullTextClause + "]";
   const meta = "--- 原文共 " + charsText + " 字符 ≈ " + tokenText + " tokens；本次保留 " + charsText + " 字符 ---";
-  return marker.length + meta.length + USAGE_HINT.length + SEP.length * 4 + OVERHEAD_RESERVE;
+  return marker.length + meta.length + usageHint.length + SEP.length * 4 + OVERHEAD_RESERVE;
 }
 
 /**
@@ -323,10 +340,11 @@ function measureOverhead(fullChars: number, locatorText: string): number {
  *
  * @param raw 原始结果文本
  * @param maxChars 本段字符上限（调用方已归一）
- * @param locatorText 展示用的 locator 文案
+ * @param fullTextClause 省略标记中「已省略 N 字符 ≈ M tokens；」之后、方括号之前的整句
+ * @param usageHint 尾部使用指引（非受管 / 受管可读 / 受管不可读各不相同）
  * @returns 布局结果（含最终文本）
  */
-function computeLayout(raw: string, maxChars: number, locatorText: string): Layout {
+function computeLayout(raw: string, maxChars: number, fullTextClause: string, usageHint: string): Layout {
   const fullChars = raw.length;
   if (fullChars <= maxChars) {
     return {
@@ -342,7 +360,7 @@ function computeLayout(raw: string, maxChars: number, locatorText: string): Layo
 
   const picked = pickContractSegments(raw);
   const rest = stripRanges(raw, picked.ranges);
-  const overhead = measureOverhead(fullChars, locatorText);
+  const overhead = measureOverhead(fullChars, fullTextClause, usageHint);
 
   // 契约段优先保留；只有它自己就把预算吃穿时才在契约段内部收缩（否则会「越裁越长」）。
   const contractBudget = Math.max(0, maxChars - overhead);
@@ -358,8 +376,8 @@ function computeLayout(raw: string, maxChars: number, locatorText: string): Layo
   const omittedChars = Math.max(0, fullChars - keptChars);
   const omittedText = String(omittedChars);
 
-  const marker = "…[已省略 " + omittedText + " 字符 ≈ " + approxTokens(omittedChars) + " tokens；全文 locator："
-    + locatorText + "]";
+  const marker = "…[已省略 " + omittedText + " 字符 ≈ " + approxTokens(omittedChars) + " tokens；"
+    + fullTextClause + "]";
   const meta = "--- 原文共 " + fullChars + " 字符 ≈ " + approxTokens(fullChars) + " tokens；本次保留 "
     + keptChars + " 字符 ---";
 
@@ -369,7 +387,7 @@ function computeLayout(raw: string, maxChars: number, locatorText: string): Layo
   parts.push(marker);
   if (tail.length > 0) parts.push(tail);
   parts.push(meta);
-  parts.push(USAGE_HINT);
+  parts.push(usageHint);
 
   return {
     text: parts.join(SEP),
@@ -394,7 +412,7 @@ function computeLayout(raw: string, maxChars: number, locatorText: string): Layo
 export function planResultBudget(raw: string, maxChars: number): BudgetPlan {
   const source = typeof raw === "string" ? raw : "";
   const cap = normalizeMaxChars(maxChars);
-  const layout = computeLayout(source, cap, LOCATOR_FALLBACK);
+  const layout = computeLayout(source, cap, "全文 locator：" + LOCATOR_FALLBACK, USAGE_HINT);
   return {
     truncated: layout.truncated,
     fullChars: layout.fullChars,
@@ -425,11 +443,19 @@ export function applyResultBudget(raw: string, options: ResultBudgetOptions): Re
   const source = typeof raw === "string" ? raw : "";
   const cap = normalizeMaxChars(options?.maxChars);
   const locator = typeof options?.locator === "string" && options.locator.length > 0 ? options.locator : undefined;
+  const managed = options?.managed === true;
   const locatorText = locator
     ?? (typeof options?.locatorFallback === "string" && options.locatorFallback.length > 0
       ? options.locatorFallback
       : LOCATOR_FALLBACK);
-  const layout = computeLayout(source, cap, locatorText);
+  const layout = managed
+    ? computeLayout(
+      source,
+      cap,
+      locator === undefined ? MANAGED_UNAVAILABLE_CLAUSE : MANAGED_FETCH_CLAUSE,
+      locator === undefined ? MANAGED_UNAVAILABLE_HINT : MANAGED_FETCH_HINT,
+    )
+    : computeLayout(source, cap, "全文 locator：" + locatorText, USAGE_HINT);
   return {
     text: layout.text,
     fullChars: layout.fullChars,
@@ -520,7 +546,12 @@ export async function spillFullText(ctx: any, request: SpillRequest): Promise<Sp
       ...(typeof ref?.bytes === "number" ? { bytes: ref.bytes } : {}),
     };
   } catch (error) {
-    return { failed: true, reason: error instanceof Error ? error.message : String(error) };
+    // 底层错误消息可能包含绝对路径（ENOSPC/EACCES 等）：只保留安全的错误类型名。
+    const name = error instanceof Error && typeof error.name === "string" ? error.name : "Error";
+    return {
+      failed: true,
+      reason: "spillStore 保存失败（" + (/^[A-Za-z][A-Za-z0-9_]*$/.test(name) ? name : "Error") + "）",
+    };
   }
 }
 
@@ -581,6 +612,7 @@ export async function budgetResultWithSpill(
     maxChars: cap,
     scope: options?.scope,
     label: options?.label,
+    managed: options?.managed === true,
     ...(spill.locator === undefined ? {} : { locator: spill.locator }),
     ...(options?.locatorFallback === undefined ? {} : { locatorFallback: options.locatorFallback }),
   });

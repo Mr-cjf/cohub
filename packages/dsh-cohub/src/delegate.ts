@@ -67,8 +67,15 @@ import {
   clipDiagnosticTrailer,
   resolveResultBudget,
   resolveSkillResultMaxChars,
+  spillFullText,
   type ResultBudgetConfig,
 } from "./result-budget.ts";
+import {
+  BackgroundResultError,
+  createBackgroundResultRefFromSpill,
+  createInlineBackgroundResultRef,
+  type BackgroundResultRef,
+} from "./background-result.ts";
 import { maybeDeferTodoNudge } from "./todo-nudge.ts";
 // 批4 入口瘦身：待办提醒默认停用（原生提醒接管），由 nativeTakeover.todoReminder 开关恢复。
 import { resolveNativeTakeover } from "./native-takeover.ts";
@@ -2473,6 +2480,13 @@ export interface SubagentBudgetOptions {
   enabled: boolean;
   /** 来源工具名（用于落盘命名） */
   toolName?: string;
+  /**
+   * 完整原文引用的可选回调（后台调用方接线用）。
+   * 仅在产生引用后触发一次：引用与裁剪开关解耦——被裁剪时复用预算落盘并要求原文校验成功；
+   * 未裁剪的短结果（含空文本）内联；未裁剪的大文本独立走同一原生 spill。保存失败不产生引用。
+   * 回调自身抛错只告警，不影响返回文本与预算逻辑。
+   */
+  onFullResult?: (ref: BackgroundResultRef) => void;
 }
 
 /**
@@ -2496,32 +2510,107 @@ export async function budgetSubagentResult(
   options: SubagentBudgetOptions,
 ): Promise<string> {
   const text = typeof raw === "string" ? raw : "";
-  if (!options.enabled || text.length === 0) return text;
+  const onFullResult = typeof options.onFullResult === "function" ? options.onFullResult : undefined;
   try {
-    const budgeted = await budgetResultWithSpill(ctx, text, {
-      maxChars: options.maxChars,
-      scope: options.scope,
-      label: options.label,
-      toolName: options.toolName ?? "delegate",
-      sessionId: resolveOwnerSessionId(exec),
-    });
-    if (budgeted.truncated) {
-      const locatorNote = budgeted.locator
-        ?? ("落盘失败" + (budgeted.spillReason ? "（" + budgeted.spillReason + "）" : ""));
-      ctx?.logger?.warn?.(
-        "[cohub budget] " + options.scope + " " + options.label + "：子代理结果 " + budgeted.fullChars
-        + " 字符 ≈ " + approxTokens(budgeted.fullChars) + " tokens 超过预算 " + options.maxChars
-        + " 字符，已裁剪保留 " + budgeted.keptChars + " 字符；locator=" + locatorNote + "。仅告警，不阻断。",
-      );
+    let resultText = text;
+    let truncated = false;
+    let spillLocator: string | undefined;
+    let spillFailed = false;
+    let spillReason: string | undefined;
+    if (options.enabled && text.length > 0) {
+      const budgeted = await budgetResultWithSpill(ctx, text, {
+        maxChars: options.maxChars,
+        scope: options.scope,
+        label: options.label,
+        toolName: options.toolName ?? "delegate",
+        sessionId: resolveOwnerSessionId(exec),
+        // 后台委派已接线 onFullResult → 输出走受管文案：不暴露真实 locator，
+        // 引导按回执 jobId 调 delegate_control 的 result / nextOffset 续读；落盘失败明确不可读回。
+        managed: onFullResult !== undefined,
+      });
+      resultText = budgeted.text;
+      truncated = budgeted.truncated;
+      spillFailed = budgeted.spillFailed;
+      spillReason = budgeted.spillReason;
+      if (truncated && !spillFailed && typeof budgeted.locator === "string" && budgeted.locator.length > 0) {
+        spillLocator = budgeted.locator;
+      }
+      if (truncated) {
+        const locatorNote = spillLocator
+          ?? ("落盘失败" + (spillReason ? "（" + spillReason + "）" : ""));
+        ctx?.logger?.warn?.(
+          "[cohub budget] " + options.scope + " " + options.label + "：子代理结果 " + budgeted.fullChars
+          + " 字符 ≈ " + approxTokens(budgeted.fullChars) + " tokens 超过预算 " + options.maxChars
+          + " 字符，已裁剪保留 " + budgeted.keptChars + " 字符；locator=" + locatorNote + "。仅告警，不阻断。",
+        );
+      }
     }
-    return budgeted.text;
+
+    // 后台调用方接线：引用生成与裁剪开关解耦；只有拿到「完整原文」的可信引用时才回调。
+    // 未传 onFullResult 的内部单发路径（delegate）不产生任何额外落盘。
+    if (onFullResult !== undefined) {
+      try {
+        let ref: BackgroundResultRef | undefined;
+        if (truncated) {
+          // 被裁剪：复用预算阶段已成功落盘的原文，不重复写盘；保存失败则明确无引用。
+          if (!spillFailed && spillLocator !== undefined) {
+            ref = createBackgroundResultRefFromSpill(text, { locator: spillLocator });
+          }
+        } else {
+          // 短结果（含空文本）内联，不写盘；未裁剪的大文本独立走同一原生 spill。
+          ref = createInlineBackgroundResultRef(text);
+          if (ref === undefined && text.length > 0) {
+            const spill = await spillFullText(ctx, {
+              sessionId: resolveOwnerSessionId(exec),
+              text,
+              toolName: options.toolName ?? "delegate",
+              label: options.label,
+            });
+            if (!spill.failed && typeof spill.locator === "string" && spill.locator.length > 0) {
+              ref = createBackgroundResultRefFromSpill(text, {
+                locator: spill.locator,
+                ...(typeof spill.bytes === "number" ? { bytes: spill.bytes } : {}),
+              });
+            } else {
+              ctx?.logger?.warn?.(
+                "[cohub budget] " + options.scope + " " + options.label + " 完整原文保存失败，未创建引用"
+                + (spill.reason ? "（" + spill.reason + "）" : ""),
+              );
+            }
+          }
+        }
+        if (ref !== undefined) {
+          try {
+            onFullResult(ref);
+          } catch (error) {
+            ctx?.logger?.warn?.(
+              "[cohub budget] " + options.scope + " " + options.label + " 完整原文引用回调失败（"
+              + safeErrorTag(error) + "）",
+            );
+          }
+        }
+      } catch (error) {
+        ctx?.logger?.warn?.(
+          "[cohub budget] " + options.scope + " " + options.label + " 完整原文引用创建失败，回调未触发（"
+          + safeErrorTag(error) + "）",
+        );
+      }
+    }
+    return resultText;
   } catch (error) {
     ctx?.logger?.warn?.(
       "[cohub budget] " + options.scope + " " + options.label + " 预算处理失败，回退原文（"
-      + (error instanceof Error ? error.message : String(error)) + "）",
+      + safeErrorTag(error) + "）",
     );
     return text;
   }
+}
+
+/** 错误日志只输出安全类型名/错误码，绝不带可能含绝对路径的 message。 */
+function safeErrorTag(error: unknown): string {
+  if (error instanceof BackgroundResultError) return error.code;
+  const name = error instanceof Error && typeof error.name === "string" ? error.name : "Error";
+  return /^[A-Za-z][A-Za-z0-9_]*$/.test(name) ? name : "Error";
 }
 
 /**

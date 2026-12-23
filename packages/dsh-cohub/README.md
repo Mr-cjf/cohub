@@ -9,7 +9,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 `job_output` 的工具详情默认由 DSH 原生 jobs 视图展示。若显式开启 `nativeTakeover.jobOutputView: true`（默认 `false`），CoHub 会恢复自己的自定义结果视图：按 Markdown 显示文本结果，支持标题、列表和代码；`<summary>`、`<changes>`、`<verification>` 结果段落会显示为「摘要 / 变更 / 验证」，勾选「显示原文」可查看完整返回文本和状态。开启方式与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关)。
 
-后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮。完成通知和空闲唤醒由宿主及其配置决定；通知已带完整正文时直接使用，缺少正文才非阻塞读取一次 `job_output`。避免反复查询状态；用户要求进度、通知缺失恢复或明确阻塞依赖时仍可手动读取。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
+后台委派提交后，先推进独立工作；只剩等待时正常结束当前轮，由 DSH 完成通知送达结果。通知已带结果或完整正文时直接使用，不重复读；缺少正文才按 `jobId` 用 `job_output` 非阻塞读取一次。避免反复查询状态或定时轮询；只有用户要求查看进度或调整方向时，才按需 `job_list` / `delegate_control({ action: "status" })`。读取工具本身在本地执行，模型为每次查询产生的新续步仍可能产生费用。
+
+**被裁剪的受管任务结果**：经 `delegate_batch` 提交、有 `taskId` / `jobId` 的受管后台任务，若完成结果被预算裁剪，纯调度角色（主代理 / 队长）不必再派子代理按落盘 locator 读行段。CoHub 任务完成通知已有正文/结果就直接采用，不重复读；需要更多且通知缺正文时，才按 `jobId` 用 `job_output({ job_id })` 非阻塞读一次；被裁剪的已完成任务可按原 `taskId`（或 `jobId`）调用 `delegate_control({ action: "result", jobId, offset: 0, limit: 4096 })` 直接读取最终文本。`offset` / `limit` 按 **UTF-8 字节**计，`limit` 范围 **4..8192**（默认 4096）；返回 `{ ok, text, offset, nextOffset, total, hasMore }`，按 `nextOffset` 与 `hasMore` 按需续读下一段，不重复读已取到的段。仅 `state=completed` 的任务可读（未完成返回 `INVALID_STATE`，不做等待轮询）；原文过期或不可用时返回明确的 `ok: false`（如 `NOT_FOUND`、`CAPABILITY_UNAVAILABLE` 或提示结果不可读/已过期），应如实说明「原文已过期或不可用」，不得凭 locator/路径读取任务（`result` 不接受 `path` / `locator` 等路径或定位参数）。仅适用于受管任务；工作区文件与非任务来源的 locator 仍按原读取纪律走委派，不为读取受管任务结果重复派人。
 
 每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
 
@@ -186,21 +188,22 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ### 后台批量派发（`delegate_batch`）
 
-`delegate_batch` 默认后台：省略 `background` 与 `background: true` 等价——每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。显式 `background: false` 才前台内联等待整批结果。
+`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。委派是异步的，结果依赖 DSH 完成通知送达。
 
-> **0.17.0 迁移（破坏性）**：省略 `background` 的调用从「前台等结果」变为「立刻返回 `submitted` + `jobId`」。需要同步拿到结果请显式写 `background: false`。`delegateBackground`（`enabled` / `defaultFor`）配置键已移除、不再读取；后台与否不再按角色判定。
+> **提示词口径**：委派提示词、技能文档与 README 都不再要求传 `background` 或按同步/异步切换模式；需要取结果时，通知已含结果/正文就直接采用，不重复读；缺正文/结论时才按 `jobId` 用 `job_output` 非阻塞读一次。用户要求查看进度或改方向时，才按需 `job_list` / `delegate_control({ action: "status" })`（发现活跃任务用 `list`），不做定时轮询、不要求每轮先 `list`、不建议 `wait: true`。
 
-> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；`background` 写在顶层）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
+> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；只传 `tasks`，不再接受 `background`，旧参数会被忽略）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
 
-- **降级差异**：`delegate_batch` 后台不会悄悄回退前台——单项提交失败只在该项返回 error，其余已提交 job 不受影响；只有显式 `background: false` 才走前台内联。
-- 结果用 `job_output` 取，取消用 `job_kill`；`delegate_control` 默认注册，非子代理会话（主代理 / 纯调度队长）可直接用它查看 / steer / 取消后台任务（`list` / `status` / `steer` / `cancel`；`pause` / `resume` 仍受宿主能力门控）。
+- **失败隔离**：单项提交失败只在该项返回 error，其余已提交 job 不受影响，不会被改成同步重跑，也不影响其它项。
+- 结果依赖 DSH 完成通知（通知已含结果不重复读，缺正文才非阻塞 `job_output` 读一次）；被裁剪的已完成受管任务可用 `delegate_control({ action: "result" })` 按 UTF-8 字节分页续读（见上文「被裁剪的受管任务结果」）；取消用 `job_kill`；`delegate_control` 默认注册，非子代理会话（主代理 / 纯调度队长）可按需用它读取结果 / 查看 / steer / 暂停 / 恢复 / 取消后台任务（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`）。
+- **暂停语义**：`pause` 只在**下一 step 之前**才停，正在运行的命令会先完成；暂停期间**沿用原有墙钟上限**（不重置、不延长）；`resume` 恢复原任务；宿主缺该能力时返回 `CAPABILITY_UNAVAILABLE` 明确拒绝，不得宣称已暂停或已恢复。
 - **失败隔离**：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
 - 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
-- 前台批量（显式 `background: false`）行为不变：整批内联等待每项 `{ status, result, error }`。
+- 批量与单任务的提交形状一致：每项 `{ status: "submitted", jobId }`，不提供同步/异步模式切换。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
-2. 按提示词流程：信息收集（并行 subagent）→ co-planner 方案 → 审核 → 执行 → 验证
-3. 子代理统一通过 DSH 原生 subagent 工具委派，后台任务走 job board
+2. 按提示词流程：信息收集（`delegate_batch` 同批并行委派）→ co-planner 方案 → 审核 → 执行 → 验证
+3. 子代理统一通过 `delegate_batch` 委派（单任务也用它，固定后台提交）；后台任务按需用 `job_list` / `job_output` / `job_kill` 与 `delegate_control` 查看状态、读取结果或暂停/恢复/取消。
 
 ### 设置页（「CoHub 代理」）
 
@@ -327,7 +330,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 ### 后台控制面与原生接管开关
 
-`delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 缺省即后台提交（显式 `background: false` 才前台内联），不受配置控制。原 `delegateControl` 与 `delegateBackground` 配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
+`delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 公开只支持 `tasks`，每个合法 task 各自后台提交，不受配置控制。原配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
 
 本节的开关只剩 `nativeTakeover` 三键，默认值均为 `false`，即由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。不配置与采用下列默认配置等价：
 
@@ -343,7 +346,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
       jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
 ```
 
-`delegate_control`（`list` / `status` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验）不再有 `delegateControl` 键：非子代理会话默认可用，`pause` / `resume` 受宿主能力门控（宿主不支持时返回 `CAPABILITY_UNAVAILABLE`）。`delegateBackground` 键同样已移除：单任务与批量缺省一律后台提交，显式 `background: false` 才前台内联。
+`delegate_control`（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验；`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本，UTF-8 字节分页，见上文「被裁剪的受管任务结果」）不再有 `delegateControl` 键：非子代理会话默认可用，`pause` / `resume` 受宿主能力门控（宿主不支持时返回 `CAPABILITY_UNAVAILABLE`；暂停到下一 step 前才停，沿用原墙钟上限，恢复原任务）。`delegateBackground` 键同样已移除：单任务与批量一律异步后台提交，公开参数只支持 `tasks`。
 
 三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
 

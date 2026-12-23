@@ -809,22 +809,57 @@ export function apply(ctx: any, config: any) {
   // ③c 后台任务控制表（批2）：独立于办公室 / observer 的 cohubBackgroundTasks 服务。
   //     · delegate / delegate_batch 后台提交（默认即后台；显式 background:false 前台内联）时，提交前登记 taskId，
   //       提交后绑定 jobId → childSessionId/runId/attempt/dispatchId；终态结算与取消竞态只结算一次。
-  //     · 控制面：list/get/steer/cancel/cancelBatch/releaseSession；pause/resume 经 native-capabilities 门控
-  //       返回 CAPABILITY_UNAVAILABLE（rc.4 不支持，绝不宣称已暂停）。
+  //     · 控制面：list/get/steer/cancel/cancelBatch/releaseSession。pause/resume 只有在宿主真实提供可注册的
+  //       `agent/pre-step` waterfall、且本插件的步骤边界闸门中间件注册成功后才启用（选中子会话的下一步骤边界
+  //       原地阻塞，不 kill、不重派、不碰正在执行的工具）；否则不启用（原生能力门控照旧拒绝），绝不谎称可用。
+  //       这里不新增任何配置开关：是否启用只取决于宿主真实支持 + 注册结果。
   //     · 宿主 ctx 没有 provide（测试 / 嵌入式 stub）时静默降级为仅内部登记。
-  const backgroundTasks: BackgroundTasksService = createBackgroundTaskRegistry({
+  // rc.4 真实 waterfall 形状（dsh-agent/src/runtime-types.ts:351）：
+  //   ctx.on('agent/pre-step', (payload, next) => Promise<PreStepDecision>)
+  //   payload = { agent(活 Agent，agent.id 即子会话 id = childSessionId), messages, turn, step, signal, modelSelection }
+  //   next = 下游链 / 宿主内置 enter 探针；未暂停时原样 `return next()`，不臆造 decision。
+  const buildBackgroundTasks = (withStepPause: boolean): BackgroundTasksService => createBackgroundTaskRegistry({
     ctx,
     ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
     // 批3：background/* 是独立事件族，交给 lifecycle 的独立消费面（on("background/…") / subscribeBackground）。
     // 只做消费转发：不进 delegate/start|bind|end，不进 lifecycle.subscribe，不改任何派发/预算语义。
     publish: (event) => { lifecycle.ingestBackgroundEvent(event); },
+    ...(withStepPause ? { stepPause: { enabled: true } } : {}),
   });
+  const canRegisterPreStep = typeof (ctx as any).on === "function";
+  let backgroundTasks: BackgroundTasksService = buildBackgroundTasks(canRegisterPreStep);
+  let removePreStepPauseHook: (() => void) | undefined;
+  const candidatePreStepHook = backgroundTasks.preStepPauseHook();
+  if (candidatePreStepHook !== undefined) {
+    try {
+      const off = (ctx as any).on("agent/pre-step", candidatePreStepHook);
+      if (typeof off === "function") {
+        removePreStepPauseHook = () => { try { off(); } catch { /* 已释放 */ } };
+      }
+    } catch (error) {
+      ctx.logger?.warn?.("[cohub background-tasks] agent/pre-step 钩子注册失败（退回未启用步骤暂停）：" + (error instanceof Error ? error.message : String(error)));
+    }
+    if (removePreStepPauseHook === undefined) {
+      // 钩子没挂上 → 不能保留一个会宣告 pause 可用的控制表：销毁候选实例，退回不启用步骤暂停的控制表。
+      try { backgroundTasks.dispose(); } catch { /* 清理失败不阻塞 */ }
+      backgroundTasks = buildBackgroundTasks(false);
+    }
+  }
   try {
     if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks);
   } catch (error) {
     ctx.logger?.warn?.("[cohub background-tasks] 服务提供失败（已忽略，仅内部登记可用）：" + (error instanceof Error ? error.message : String(error)));
   }
-  ctx.effect(() => () => backgroundTasks.dispose(), "cohub: background-tasks");
+  ctx.effect(() => () => {
+    // 卸载顺序：先摘掉 agent/pre-step 中间件（新步骤不再进入闸门），再 dispose 控制表
+    // （内部 cancelAll("disposed") 解除已在步骤边界阻塞的等待，被解除的旧步骤抛 AbortError 不放行）。
+    const off = removePreStepPauseHook;
+    removePreStepPauseHook = undefined;
+    if (off !== undefined) {
+      try { off(); } catch { /* 已释放 */ }
+    }
+    backgroundTasks.dispose();
+  }, "cohub: background-tasks");
 
   // ③d 后台终态通知去重中继（批3）：只消费 lifecycle 接纳的 background/* 事件。
   //     · 同一任务同一终态至多入账一条通知；重试 / 恢复 / 重复终态不再发；不碰预算、不串任务。

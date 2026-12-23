@@ -1,21 +1,24 @@
 // dsh-cohub/test/failure-detail.ts —— 「真实错误透传」门禁（describeFailureDetail + 两条失败出口）
 //
 // 覆盖（对应 src/delegate.ts:999-1014 describeFailureDetail、:2440-2452 失败收口、
-//       src/delegate_batch.ts:920-942 per-task 失败结果）：
+//       src/delegate_batch.ts:850 后台失败 detail 原文出口）：
 //   ① 单元：对象剥壳（error → errorMessage → failure → message → cause）、Set 防环、
 //      空白折叠单行化、>200 字符截断 + 末尾 `…`、空/无文本返回 undefined；
 //   ② delegate 端到端：宿主把失败归一成 stopReason="error" 且不产出 diagnostic，
 //      只在结算对象上残留 { error } 时 —— 抛出的 Error.message 必须含该原文，
 //      cause.diagnostic 带 `subagent error: ` 来源前缀；
 //   ③ delegate 端到端：>500 字且多换行的错误 → 单行化、≤200（含末尾 `…`）、不含换行；
-//   ④ delegate_batch 端到端：per-task 的 `error` 字段带出同一原文（不再只有 stopReason）；
+//   ④ 公开 delegate_batch 固定后台：submit 只到 submitted（无失败正文）；真实 job.done 以
+//      failed + detail 带出同一原文（无来源前缀、无前台 diagnostic/stopReason/失败段模板）；
 //   ⑤ 反向对照：无残留错误、无 diagnostic 时不伪造文本（旧行为逐字不变）。
 //
-// 定位：全部用 test/delegate-p1.ts / test/batch-events.ts 同一套 startActivation 桩驱动，
+// 定位：全部用 test/delegate-p1.ts / test/batch-events.ts 同一套 startActivation 桩驱动；
+//       用例 4 经 test/helpers/background-batch.ts 走真实后台提交与 job.done 结算，
 //       离线、不触网络、不触用户配置、不写盘。
 // 用法：node test/failure-detail.ts（node >= 24 类型剥离）
 import { createDelegateTool, describeFailureDetail } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 
 let pass = 0;
@@ -169,10 +172,9 @@ async function delegateError(outcome: any): Promise<any> {
     !String(err?.message ?? "").includes("stopped with reason"));
 }
 
-// ── 用例 4：delegate_batch —— per-task error 带出原文 ──
+// ── 用例 4：delegate_batch —— 后台 job detail 带出同一原文 ──
 {
-  group("用例 4：delegate_batch per-task error 带出同一原文");
-  const envelopes: any[] = [];
+  group("用例 4：delegate_batch 后台 job detail 带出同一原文");
   let spawns = 0;
   const ctx: any = {
     logger: { info: () => {}, warn: () => {} },
@@ -191,23 +193,30 @@ async function delegateError(outcome: any): Promise<any> {
       },
     },
   };
+  const jobs = createBackgroundJobsFixture();
+  jobs.attachToContext(ctx);
   const tool: any = createDelegateBatchTool(ctx, () => [], {});
-  const text: string = await tool.execute(
-    { tasks: [{ id: "t-fail", skill: "co-fixer", prompt: "会失败的任务" }], background: false },
+  const submitted = await jobs.submit(
+    tool,
+    { tasks: [{ id: "t-fail", skill: "co-fixer", prompt: "会失败的任务" }] },
     {
       agent: { id: "p-fd-batch", session: { header: { delegationDepth: 0 } } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
     },
   );
-  const entry = (envelopes[0]?.results ?? []).find((r: any) => r.id === "t-fail");
+  const entry = submitted.results.find((r: any) => r.id === "t-fail");
+  const jobId = String(submitted.jobs[0]?.jobId ?? "");
   check("spawn 1 次", spawns === 1);
-  check("任务状态为 failed（stopReason 归一，非 error 出口）", entry?.status === "failed");
-  check("per-task error 字段含原始错误全文", String(entry?.error ?? "").includes(RAW_ERROR));
-  check("per-task error 就是原文（不再拼来源前缀）", entry?.error === RAW_ERROR);
-  check("per-task diagnostic 字段同口径", entry?.diagnostic === "subagent error: " + RAW_ERROR);
-  check("per-task stopReason 未被污染", entry?.stopReason === "error");
-  check("返回文本的失败段也回显原文", text.includes(RAW_ERROR) || text.includes("t-fail"));
+  check("提交条目为 submitted（提交态 ≠ 失败/完成终态）", entry?.status === "submitted");
+  check("提交回执含 t-fail 与 jobId", submitted.text.includes("t-fail")
+    && jobId.length > 0 && submitted.text.includes(jobId));
+  check("提交回执不含原始错误全文（提交 ≠ 最终结果）", !submitted.text.includes(RAW_ERROR));
+  const [outcome] = await jobs.settleAll(submitted);
+  check("job 终态为 failed（stopReason 归一，非 error 出口）", outcome?.status === "failed");
+  check("job detail 含原始错误全文", String(outcome?.detail ?? "").includes(RAW_ERROR));
+  check("job detail 就是原文（不再拼来源前缀）", outcome?.detail === RAW_ERROR);
+  check("失败正文不带前台 diagnostic 来源前缀（后台 detail 为裸原文）",
+    !String(outcome?.detail ?? "").startsWith("subagent error: "));
 }
 
 // ── 用例 5：反向对照 —— 无残留错误时不伪造文本（旧行为不变） ──

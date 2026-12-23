@@ -18,6 +18,7 @@ import { Config } from "../lib/index.js";
 import { createDelegateTool } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 let pass = 0;
 let fail = 0;
@@ -199,11 +200,12 @@ function check(name: string, cond: boolean) {
     !("provider" in (lastAgentOptions ?? {})) && !("model" in (lastAgentOptions ?? {})));
 }
 
-// ── 层 3b：delegate_batch 在 0.2.1 契约（仅 startActivation，无 start）下可用 ──
+// ── 层 3b：delegate_batch 在 0.2.1 契约（仅 startActivation，无 start）下固定后台提交 → job 结算 ──
 {
-  console.log("===== 层 3b：delegate_batch 走 0.2.1 startActivation =====");
+  console.log("===== 层 3b：delegate_batch 走 0.2.1 startActivation（提交与结算分离）=====");
   const specs: any[] = [];
   let batchSpawns = 0;
+  const jobs = createBackgroundJobsFixture();
   const ctx: any = {
     logger: { info: () => {}, warn: () => {} },
     llm: { listProviders: () => [], listModels: async () => [] },
@@ -221,26 +223,41 @@ function check(name: string, cond: boolean) {
       },
     },
   };
+  // 公开工具固定后台：jobs 服务经插件 ctx 的 get("jobs") 解析（owner ctx 缺失时走此兜底通道）
+  jobs.attachToContext(ctx);
   const batchTool: any = createDelegateBatchTool(ctx, () => [], {});
-  const out: any = await batchTool.execute(
-    { tasks: [{ skill: "co-explorer", prompt: "任务 1" }, { skill: "co-fixer", prompt: "任务 2" }], background: false },
+  const submitted = await jobs.submit(
+    batchTool,
+    { tasks: [{ skill: "co-explorer", prompt: "任务 1" }, { skill: "co-fixer", prompt: "任务 2" }] },
     { agent: { id: "p-batch", session: { header: { delegationDepth: 0 } } }, signal: new AbortController().signal },
   );
+  // ① 提交阶段：立即返回回执与 2 个 jobId；不能把提交回执当成任务结果
+  check("delegate_batch 固定后台提交并返回 2 个 jobId",
+    submitted.text.includes("后台提交结果") && submitted.jobs.length === 2
+    && submitted.jobs.every(j => typeof j.jobId === "string" && submitted.text.includes(j.jobId))
+    && submitted.results.length === 2 && submitted.results.every((r: any) => r.status === "submitted"));
+  check("提交回执不含子代理结果（提交 ≠ 结算）",
+    !submitted.text.includes("batch-ok-1") && !submitted.text.includes("batch-ok-2"));
+  // ② 结算阶段：只从真实 job.done 取结果
+  const outcomes = await jobs.settleAll(submitted);
+  check("后台 job 结算 completed 且正文来自子代理输出",
+    outcomes.length === 2 && outcomes.every(o => o.status === "completed")
+    && String(outcomes[0]?.result ?? "").includes("batch-ok-1")
+    && String(outcomes[1]?.result ?? "").includes("batch-ok-2"));
   check("delegate_batch 在仅 startActivation 下 spawn 2 次", batchSpawns === 2);
   check("delegate_batch 每个 spec 都传 delivery=caller", specs.every(s => s?.delivery === "caller"));
   check("delegate_batch spec.provider=spawn", specs.every(s => s?.provider === "spawn"));
   check("delegate_batch persona 前置到 prompt 首块",
     // 顶层优先、request 兜底：rc.3 只读顶层 prompt，宽松断言防止把旧契约固化成绿灯
     specs.every(s => String((s?.prompt ?? s?.request?.prompt)?.[0]?.text ?? "").includes("你是被委派的专职代理")));
-  check("delegate_batch 两个任务都返回结果",
-    JSON.stringify(out).includes("batch-ok-1") && JSON.stringify(out).includes("batch-ok-2"));
 }
 
-// ── 层 3c：delegate_batch 失败时透传 SubagentResult.diagnostic ──
+// ── 层 3c：delegate_batch 后台失败时 job.detail 透传 SubagentResult.diagnostic ──
 {
-  console.log("===== 层 3c：delegate_batch 透传 diagnostic =====");
+  console.log("===== 层 3c：delegate_batch 后台 job 失败原文透传 diagnostic =====");
   const DIAG = "provider returned 400: Illegal API invocation from an unapproved channel";
   let n = 0;
+  const jobs = createBackgroundJobsFixture();
   const ctx: any = {
     logger: { info: () => {}, warn: () => {} },
     llm: { listProviders: () => [], listModels: async () => [] },
@@ -256,14 +273,21 @@ function check(name: string, cond: boolean) {
       },
     },
   };
+  jobs.attachToContext(ctx);
   const batchTool: any = createDelegateBatchTool(ctx, () => [], {});
-  const out: any = await batchTool.execute(
-    { tasks: [{ skill: "co-fixer", prompt: "任务 1" }], background: false },
+  const submitted = await jobs.submit(
+    batchTool,
+    { tasks: [{ skill: "co-fixer", prompt: "任务 1" }] },
     { agent: { id: "p-batch-diag", session: { header: { delegationDepth: 0 } } }, signal: new AbortController().signal },
   );
-  check("delegate_batch 输出含 diagnostic 原文", String(out).includes(DIAG));
-  check("delegate_batch 输出含 diagnostic: 标签", String(out).includes("diagnostic: " + DIAG));
-  check("delegate_batch 输出仍保留 stopReason", String(out).includes("stopReason: error"));
+  check("诊断失败同样先返回后台提交回执（不含 diagnostic 正文）",
+    submitted.jobs.length === 1 && submitted.text.includes("后台提交结果") && !submitted.text.includes(DIAG));
+  const [outcome] = await jobs.settleAll(submitted);
+  // 后台失败原文直接放 job.detail（src/delegate_batch.ts:816-839）：不拼前台模板、不被过期 partial 覆盖
+  check("delegate_batch 后台 job 以 failed 结算并原样保留 diagnostic 原文",
+    outcome?.status === "failed" && String(outcome?.detail ?? "").includes(DIAG));
+  check("diagnostic 优先于过期 partial（job.detail 不含半成品）",
+    !String(outcome?.detail ?? "").includes("半成品"));
 }
 
 // ── 层 4：真实 cordis Context + apply 挂载（stub 服务最小集）→ 插件行可挂载 ──

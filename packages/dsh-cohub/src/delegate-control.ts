@@ -5,7 +5,7 @@
 //     background-tasks.ts（cohubBackgroundTasks 服务）与 native-capabilities.ts 中，本文件不重复实现，
 //     也不改动服务的权限模型（服务层只认 actorSessionId === ownerSessionId）。
 //   · 工具名 `delegate_control`（下划线，DSH 工具命名惯例）；单工具多 action：
-//     list / status / steer / pause / resume / cancel（cancel 含整批 batchId 与成员 batchId+itemId）。
+//     list / status / result / steer / pause / resume / cancel（cancel 含整批 batchId 与成员 batchId+itemId）。
 //   · 不暴露 releaseSession（会话释放是插件/宿主生命周期职责，不给模型调用）。
 //   · 默认常驻可用（0.17.0 起无任何配置开关）：工具始终全局注册（保证 lead-guard 的
 //     tools.restrict 白名单名校验通过、不会因未知名字被静默收窄），仅对**非子代理会话**
@@ -26,30 +26,39 @@
 //   · 整批 / 成员取消（cancelBatch）只允许任务 owner 会话发起（祖先不代取消整批），与 co-oracle 审查结论一致。
 //   · 不存在 → NOT_FOUND；已终态 → TERMINAL（由服务给出，或取消一个全终态批次时由工具给出）。
 //
-// 新用户轮发现（不依赖任何未验证的宿主钩子、不与批 3 background-notice 重复）：
-//   · 工具 description 明确要求：每收到一条新的用户消息，先调 `delegate_control({action:"list"})`
-//     查看本会话仍活跃的后台任务（默认只列未终态；includeTerminal: true 含终态）。
-//   · list 以服务为唯一数据源，按「owner 或存活祖先」过滤可见任务；不常驻注入任何上下文文本，
-//     不抢批 3 通知职责。
+// 按需查看（不依赖任何未验证的宿主钩子、不与批 3 background-notice 重复）：
+//   · list / status 按需调用（找回 taskId / 核实控制结果时）；不要求每轮先 list，也不常驻注入任何上下文文本。
+//   · 通知已内联完整正文时直接使用；缺正文才按 jobId 用 job_output 非阻塞读一次。
+//   · result 只对被裁剪的受管任务按需读取（taskId / jobId）：仅 completed 任务、仅 owner 或当前真实存活祖先；
+//     不接受 path / locator 等文件定位参数；按 UTF-8 字节 offset / limit 小段读取（长正文靠 nextOffset 分页续读），
+//     无可读结果或过期时只给简明失败，不透出底层错误与文件路径。list / status 不触发任何结果读取。
+//   · list 以服务为唯一数据源，按「owner 或存活祖先」过滤可见任务；普通 list / status 与成功控制结果
+//     不附整份 gate 或内部 note（不支持的 pause / resume 仅给简短明确原因 + 错误码）。
 //
 // 能力门控：
 //   · pause / resume 不预检、不自行判断，统一交给 background-tasks 服务内的 native-capabilities 门控：
-//     rc.4 恒返 `CAPABILITY_UNAVAILABLE`（canPause/canResume=false），工具如实透传并附 notice，
-//     绝不宣称已暂停 / 已恢复；steer / cancel 同理透传服务的降级结果。
+//     不支持时返回 `CAPABILITY_UNAVAILABLE` 与简短原因，绝不宣称已暂停 / 已恢复；steer / cancel 同理透传服务的降级结果。
+//   · pause 返回 state=interrupting 时仅说明「暂停申请已登记、尚未确认暂停」；只有 state=paused 才确认已暂停。
 //   · 结果保留服务返回的全部字段（含未来服务层可能增加的 cancelFailed / retryable 等），并把
 //     cancelFailed / 无法确认成功的取消折算为 ok:false、cancelled:false，不谎报已取消。
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { isSubagentSession } from "./agent-scope.ts";
 import { resolveJobOwnerId, resolveOwnerSessionId } from "./delegate.ts";
 import type { BackgroundTaskSnapshot, BackgroundTasksService } from "./background-tasks.ts";
-import type { BackgroundControlGate, BackgroundControlRejectCode } from "./native-capabilities.ts";
+import type { BackgroundControlRejectCode } from "./native-capabilities.ts";
 
 /** 工具名（下划线；lead-tool-names.ts / roles.ts / native-capabilities.ts 注释同名）。 */
 export const DELEGATE_CONTROL_TOOL = "delegate_control";
 
 /** 工具支持的全部 action（单工具多 action）。 */
-export const DELEGATE_CONTROL_ACTIONS = ["list", "status", "steer", "pause", "resume", "cancel"] as const;
+export const DELEGATE_CONTROL_ACTIONS = ["list", "status", "result", "steer", "pause", "resume", "cancel"] as const;
 export type DelegateControlAction = (typeof DELEGATE_CONTROL_ACTIONS)[number];
+
+/** result 分页参数（UTF-8 字节）：offset 默认 0（非负安全整数）；limit 默认 4096，范围 4..8192。 */
+const RESULT_OFFSET_DEFAULT = 0;
+const RESULT_LIMIT_DEFAULT = 4096;
+const RESULT_LIMIT_MIN = 4;
+const RESULT_LIMIT_MAX = 8192;
 
 // ── 小工具 ────────────────────────────────────────────────────────────────────
 
@@ -234,14 +243,6 @@ function reject(action: string, code: BackgroundControlRejectCode, reason: strin
   };
 }
 
-function safeGate(service: BackgroundTasksService): BackgroundControlGate | undefined {
-  try {
-    return (service as any).controlGate?.();
-  } catch {
-    return undefined;
-  }
-}
-
 function latestSnapshot(service: BackgroundTasksService, taskId: string): BackgroundTaskSnapshot | undefined {
   try {
     return service.get(taskId);
@@ -277,12 +278,17 @@ function finalizeControl(
       out.notice = "宿主能力门控拒绝 steer：未向子代理投递任何新方向。";
     }
   }
-  if ((action === "pause" || action === "resume") && code === "CAPABILITY_UNAVAILABLE") {
-    out.notice = "宿主能力门控拒绝 " + action + "：任务状态未发生变化，未被" + (action === "pause" ? "暂停" : "恢复") + "（绝不宣称已" + (action === "pause" ? "暂停" : "恢复") + "）。";
-  }
-  if ((action === "pause" || action === "resume") && out.ok === true) {
-    // 防御：rc.4 门控下不应走到这里；若未来宿主支持，仍需如实说明。
-    out.notice = action === "pause" ? "任务已暂停。" : "任务已恢复运行。";
+  if (action === "pause" || action === "resume") {
+    if (code === "CAPABILITY_UNAVAILABLE") {
+      out.notice = action === "pause" ? "宿主不支持暂停：任务状态未变化，未暂停。" : "宿主不支持恢复：任务状态未变化，未恢复。";
+    } else if (out.ok === true) {
+      if (action === "pause") {
+        if (out.state === "paused") out.notice = "任务已暂停。";
+        else if (out.state === "interrupting") out.notice = "暂停申请已登记，任务尚未确认暂停；请稍后用 status 核实。";
+      } else if (out.state === "running") {
+        out.notice = "任务已恢复运行。";
+      }
+    }
   }
   return out;
 }
@@ -401,6 +407,45 @@ function unseenCaller(action: string, code: BackgroundControlRejectCode): Record
   };
 }
 
+// ── result 分页 / 结果读取（服务接口按约定：readResult(taskId, offset, limit) → 切片 | undefined） ──
+
+interface DelegateResultSlice {
+  readonly text: string;
+  readonly offset: number;
+  readonly nextOffset: number;
+  readonly total: number;
+  readonly hasMore: boolean;
+}
+
+type BackgroundResultReader = {
+  readResult?(taskId: string, offset: number, limit: number): Promise<DelegateResultSlice | undefined>;
+};
+
+/** result 不接受的文件定位 / 外部地址参数（result 只按 taskId / jobId 读服务保存的任务结果）。 */
+const RESULT_FORBIDDEN_ARGS = ["path", "locator", "filePath", "filepath", "file", "url", "uri"] as const;
+
+function hasArg(args: any, key: string): boolean {
+  return args !== null && typeof args === "object" && Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined;
+}
+
+/** 安全整数参数校验（缺省取 fallback；非数字 / 非安全整数 / 越界均拒绝）。 */
+function intInRange(value: unknown, fallback: number, min: number, max: number, name: string): { value: number } | { error: string } {
+  if (value === undefined) return { value: fallback };
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return { error: name + " 必须是安全整数（默认 " + fallback + "）。" };
+  if (value < min || value > max) return { error: name + " 超出范围：允许 " + min + ".." + max + "（默认 " + fallback + "）。" };
+  return { value };
+}
+
+/** 只接受服务返回的约定切片形状（只读白名单字段，不透传任何其他字段）。 */
+function validResultSlice(slice: any): slice is DelegateResultSlice {
+  return slice !== null && typeof slice === "object"
+    && typeof slice.text === "string"
+    && typeof slice.offset === "number" && Number.isSafeInteger(slice.offset) && slice.offset >= 0
+    && typeof slice.nextOffset === "number" && Number.isSafeInteger(slice.nextOffset) && slice.nextOffset >= 0
+    && typeof slice.total === "number" && Number.isSafeInteger(slice.total) && slice.total >= 0
+    && typeof slice.hasMore === "boolean";
+}
+
 // ── 主执行体 ──────────────────────────────────────────────────────────────────
 
 /** 工具执行核心（导出供测试直接驱动；也由 defineTool 的 execute 调用）。 */
@@ -417,12 +462,11 @@ export async function executeDelegateControl(
       ok: false,
       action: rawAction.length > 0 ? rawAction : "unknown",
       code: "CONFLICT",
-      reason: "未知 action「" + rawAction + "」；可用动作：list / status / steer / pause / resume / cancel。",
+      reason: "未知 action「" + rawAction + "」；可用动作：list / status / result / steer / pause / resume / cancel。",
     };
   }
   const caller = callerIdentity(exec);
   if (caller.id === undefined) return unseenCaller(action, "UNAUTHORIZED");
-  const gate = safeGate(service);
 
   // ── list：发现本会话仍活跃的后台任务（owner 或存活祖先可见） ──────────────
   if (action === "list") {
@@ -436,7 +480,7 @@ export async function executeDelegateControl(
     try {
       snapshots = service.list(filter);
     } catch (error) {
-      return { ok: false, action, code: "INVALID_STATE", reason: "读取后台任务列表失败：" + textOf(error), ...(gate === undefined ? {} : { gate }) };
+      return { ok: false, action, code: "INVALID_STATE", reason: "读取后台任务列表失败：" + textOf(error) };
     }
     const tasks: Record<string, any>[] = [];
     for (const snapshot of snapshots) {
@@ -450,7 +494,6 @@ export async function executeDelegateControl(
       callerSessionId: caller.id,
       count: tasks.length,
       tasks,
-      ...(gate === undefined ? {} : { gate }),
     };
   }
 
@@ -470,7 +513,60 @@ export async function executeDelegateControl(
       ...idsOf(snapshot),
       callerSessionId: caller.id,
       authorizedAs: access.as,
-      ...(gate === undefined ? {} : { gate }),
+    };
+  }
+
+  // ── result：读取已完成任务的最终文本（UTF-8 字节分页；owner 或真实存活祖先） ──
+  if (action === "result") {
+    if (idOf(args?.batchId) !== undefined || idOf(args?.itemId) !== undefined) {
+      return reject(action, "CONFLICT", "result 只读取单个任务：请用 taskId（或 jobId）；不支持 batchId / itemId。");
+    }
+    const target = resolveTarget(service, args);
+    if (target.reject !== undefined) return reject(action, target.reject.code, target.reject.reason);
+    const snapshot = target.snapshot!;
+    // 调用方身份只来自 exec.agent（caller）；模型自报的 actorSessionId / ownerSessionId 等一律不采纳。
+    const access = authorize(ctx, caller, snapshot, false);
+    if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
+    const context = { callerSessionId: caller.id, authorizedAs: access.as };
+    for (const key of RESULT_FORBIDDEN_ARGS) {
+      if (hasArg(args, key)) {
+        return reject(action, "CONFLICT", "result 不接受 " + key + " 等路径 / 定位参数：只能按 taskId（或 jobId）读取服务保存的任务结果。", snapshot, context);
+      }
+    }
+    if (snapshot.state !== "completed") {
+      return reject(action, "INVALID_STATE", "任务尚未 completed（当前 state=" + String(snapshot.state) + "），暂无可读取的最终结果。", snapshot, context);
+    }
+    const offsetArg = intInRange(args?.offset, RESULT_OFFSET_DEFAULT, 0, Number.MAX_SAFE_INTEGER, "offset");
+    if ("error" in offsetArg) return reject(action, "CONFLICT", offsetArg.error, snapshot, context);
+    const limitArg = intInRange(args?.limit, RESULT_LIMIT_DEFAULT, RESULT_LIMIT_MIN, RESULT_LIMIT_MAX, "limit");
+    if ("error" in limitArg) return reject(action, "CONFLICT", limitArg.error, snapshot, context);
+    const offset = offsetArg.value;
+    const limit = limitArg.value;
+    const reader = (service as unknown as BackgroundResultReader).readResult;
+    if (typeof reader !== "function") {
+      return reject(action, "CAPABILITY_UNAVAILABLE", "当前后台任务服务不支持读取任务结果。", snapshot, context);
+    }
+    let slice: any;
+    try {
+      slice = await reader.call(service, snapshot.taskId, offset, limit);
+    } catch {
+      // 绝不透出底层错误文本 / 路径 / 存储位置。
+      return reject(action, "INVALID_STATE", "读取任务结果失败：结果当前不可读或已过期。", snapshot, context);
+    }
+    if (!validResultSlice(slice)) {
+      return reject(action, "NOT_FOUND", "暂无可读的任务结果：任务未产出最终文本，或结果已过期。", snapshot, context);
+    }
+    return {
+      ok: true,
+      action,
+      ...idsOf(snapshot),
+      callerSessionId: caller.id,
+      authorizedAs: access.as,
+      offset: slice.offset,
+      nextOffset: slice.nextOffset,
+      total: slice.total,
+      hasMore: slice.hasMore,
+      text: slice.text,
     };
   }
 
@@ -506,9 +602,7 @@ export async function executeDelegateControl(
       return reject(action, "INVALID_STATE", "控制指令执行异常：" + textOf(error), snapshot, { callerSessionId: caller.id, authorizedAs: access.as });
     }
     const after = latestSnapshot(service, snapshot.taskId);
-    const out = finalizeControl(action, snapshot, result, caller, access, after);
-    if ((action === "pause" || action === "resume") && gate !== undefined) out.gate = gate;
-    return out;
+    return finalizeControl(action, snapshot, result, caller, access, after);
   }
 
   // ── cancel：单任务（taskId | jobId）或 整批 / 成员（batchId [+ itemId]） ────
@@ -618,9 +712,7 @@ export async function executeDelegateControl(
     rejected: rejected.length,
     ...(skippedTerminal > 0 ? { skippedTerminal } : {}),
     results: mapped,
-    notice: rejected.length === 0
-      ? "成员隔离：只取消了命中成员，同批其他成员不受影响。"
-      : "有 " + rejected.length + " 个命中成员未能确认取消（可能仍在运行，见 results 的 notice）；成员隔离：其余命中成员按各自结果独立处理，同批未命中成员不受影响。",
+    ...(rejected.length === 0 ? {} : { notice: "有 " + rejected.length + " 个命中成员未能确认取消（可能仍在运行，见 results 的 notice）；成员隔离：其余命中成员按各自结果独立处理，同批未命中成员不受影响。" }),
   };
   if (rejected.length > 0) {
     out.code = rejected[0].code ?? "CONFLICT";
@@ -633,16 +725,18 @@ export async function executeDelegateControl(
 
 const DESCRIPTION = [
   "后台任务控制面（delegate_control）：查看并控制本会话经 delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
-  "【每个新用户轮先发现】每收到一条新的用户消息（新的一轮）时，先调用 delegate_control({action:\"list\"}) 查看本会话仍活跃的后台任务（默认只列未终态；includeTerminal:true 含终态），再决定是否 status / steer / cancel；不要沿用上一轮记忆里的 jobId。",
-  "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
+  "【按需查看】list / status 按需调用（例如需要找回 taskId / jobId，或核实某个任务的控制结果时）；不要求每轮调用 list。需要定位任务时用 list（默认只列未终态；includeTerminal:true 含终态），不要沿用记忆里的旧 jobId。",
+  "【结果读取】通知已内联完整正文时直接使用，不重复读；缺正文时才按 jobId 用 job_output 非阻塞读一次。result 只对被裁剪的受管任务按需调用（taskId 或 jobId；不接受 path / locator 等路径或外部定位参数），仅对 state=completed 的任务有效；长正文按 nextOffset 分页续读（UTF-8 字节 offset/limit），不重复读已取到的段。list / status 不读取结果、不附正文，也不自动触发任何查询。",
+  "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制 / 读取该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
   "【动作】",
-  "· list：列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}], gate}。",
-  "· status：查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…, gate}。",
+  "· list：按需列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}]}，不附 gate。",
+  "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。",
+  "· result：读取已完成任务（state=completed）的最终文本，需 taskId（或 jobId）；仅 owner 或真实存活祖先会话可读（跨会话 UNAUTHORIZED）。按 UTF-8 字节分页：offset 默认 0（非负安全整数），limit 默认 4096（安全整数，范围 4..8192）。返回 {ok:true, action:\"result\", taskId, jobId, childSessionId, attempt, dispatchId, state, terminal, directionVersion, callerSessionId, authorizedAs, offset, nextOffset, total, hasMore, text}：total 为 UTF-8 总字节数，text 为从 offset 起的至多 limit 字节的完整 UTF-8 片段（不会切断多字节字符），下一段从 nextOffset 读取，hasMore=false 表示已读完。暂无可读结果 / 已过期 / 未完成时返回简明 ok:false（NOT_FOUND / INVALID_STATE，不附底层错误与文件路径）；不接受的路径类参数或分页参数非法返回 CONFLICT。",
   "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。",
-  "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：当前 rc.4 宿主一律返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"}，任务状态不变，绝不表示已暂停 / 已恢复。",
+  "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：宿主不支持时返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"} 与简短原因，任务状态不变，绝不表示已暂停 / 已恢复。pause 返回 state:\"interrupting\" 时仅表示暂停申请已登记、尚未确认暂停（不要当作已暂停），只有 state:\"paused\" 才确认已暂停；resume 成功且 state:\"running\" 才表示已恢复运行。",
   "· cancel：单任务用 taskId（或 jobId）+ 可选 reason；整批用 batchId；只取消批次中的某个成员用 batchId + itemId。成员隔离：只取消命中成员，不影响同批其他成员。若返回 ok:false 或 cancelled:false，表示取消未能确认生效（任务可能仍在运行；stillActive:true 时尤其如此），请用 status 核实，不要当作已取消；若任务在取消请求生效前已结束，notice 会说明已按实际终态结算、未取消且不回滚。整批结果含 total / targeted / cancelled / rejected / skippedTerminal 与逐成员 results（每个成员独立成形，互不牵连）。",
   "【阶段语义】后台事件流里的 accepted 只表示控制请求已进入控制表处理（被拒绝的请求也会先 accepted 再 rejected），不代表最终生效；最终结果只看 applied / rejected。本工具的返回不含 accepted 字段：是否生效看 ok / cancelled / state（拒绝为 ok:false + code + reason）。",
-  "【返回】结构化 JSON：成功 ok:true；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice / gate；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
+  "【返回】结构化 JSON：成功 ok:true（不附整份 gate / 内部 note）；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
 ].join("\n");
 
 /** 构造 delegate_control 工具定义（测试可直接驱动 execute）。 */
@@ -655,21 +749,23 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
       action: {
         type: "string",
         required: true,
-        description: "操作：list（列出后台任务，含新用户轮发现）| status（单任务状态）| steer（给运行中子代理追加方向）| pause | resume（受能力门控，当前宿主恒拒 CAPABILITY_UNAVAILABLE）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
+        description: "操作：list（按需列出后台任务）| status（单任务状态）| result（读取 state=completed 任务的最终文本，按 UTF-8 字节 offset/limit 分页）| steer（给运行中子代理追加方向）| pause | resume（受能力门控，不支持时返回 CAPABILITY_UNAVAILABLE；pause 返回 interrupting 仅表示申请已登记，state=paused 才确认已暂停）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
       },
-      taskId: { type: "string", description: "后台任务 id（status / steer / pause / resume / cancel 单任务时用；来自 list 或 status 结果）" },
-      jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / steer / pause / resume / cancel 单任务；来自 delegate_batch 的后台回执）" },
+      taskId: { type: "string", description: "后台任务 id（status / result / steer / pause / resume / cancel 单任务时用；来自 list 或 status 结果）" },
+      jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / result / steer / pause / resume / cancel 单任务；来自 delegate_batch 的后台回执）" },
       batchId: { type: "string", description: "批次 id：cancel 整批或成员取消时必填；list 时可按批次过滤；不能与 taskId 同时用于 cancel" },
       itemId: { type: "string", description: "批次成员 id：与 batchId 同用，cancel 只取消该成员；list 时可按成员过滤" },
       message: { type: "string", description: "steer 的新方向消息（非空；只对 running 且已绑定子代理的后台任务生效）" },
       reason: { type: "string", description: "cancel / pause / resume 的可选原因（写入控制结果与任务记录）" },
       includeTerminal: { type: "boolean", description: "list 时是否包含已终态任务（默认 false，只列仍活跃的任务）" },
+      offset: { type: "number", description: "result 分页起始位置：UTF-8 字节偏移，非负安全整数，默认 0；续读时传上一段的 nextOffset" },
+      limit: { type: "number", description: "result 单次读取的最大 UTF-8 字节数：安全整数，默认 " + RESULT_LIMIT_DEFAULT + "，范围 " + RESULT_LIMIT_MIN + ".." + RESULT_LIMIT_MAX },
     },
     output: {
       schema: { type: "json" as const },
       render: (_args: any, value: any) => [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
     },
-    isConcurrencySafe: (args: any) => args?.action === "list" || args?.action === "status",
+    isConcurrencySafe: (args: any) => args?.action === "list" || args?.action === "status" || args?.action === "result",
     async execute(args: any, exec: any): Promise<any> {
       // 运行期兜底授权：0.3 的 tools.include 为满足白名单校验会在 scope 为空时列出工具，
       // 若宿主直接执行而不看 when/include，也必须在这里拒绝（子代理 / 非真实会话一律不可执行）。

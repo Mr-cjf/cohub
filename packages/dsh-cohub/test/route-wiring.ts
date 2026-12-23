@@ -32,6 +32,7 @@ import {
 } from "../src/route-receipt.ts";
 import type { RouteReceipt } from "../src/route-receipt.ts";
 import { makeToolRunContext, makeSessionHeader, makeSessionId } from "./types/test-stubs.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 let pass = 0;
 let fail = 0;
@@ -259,35 +260,72 @@ group("A3. delegate 后台：pending(selected, taskId+attempt=1) → 运行完(c
     st.attempts === 1 && st.selected === 1 && st.confirmed === 1 && st.accepted === 2 && st.duplicates === 0, st);
 }
 
-group("A4. delegate_batch 前台：每个任务按各自 dispatchId + attempt 入账（不串号）");
+group("A4. delegate_batch 旧 background:false 仍固定后台：各 task 先 pending/selected，job 跑完才按各自 dispatchId 入 confirmed");
 {
   const ledger = new RouteReceiptLedger();
   const stub = makeStubCtx(SAME_PROVIDER);
+  const jobs = createBackgroundJobsFixture();
+  jobs.attachToContext(stub.ctx);
   const tool: any = createDelegateBatchTool(stub.ctx, () => ROUTED, { routeReceipts: ledger });
-  const envelopes: any[] = [];
-  await tool.execute({
+  const submitted = await jobs.submit(tool, {
     tasks: [
       { id: "t1", skill: "co-fixer", prompt: "任务一" },
       { id: "t2", skill: "co-fixer", prompt: "任务二" },
     ],
     background: false,
-  }, makeExec((envelope: any) => envelopes.push(envelope)));
-  const e0 = resultOf(envelopes[0], 0);
-  const e1 = resultOf(envelopes[0], 1);
-  const d0 = e0?.routeReceipt?.dispatchId;
-  const d1 = e1?.routeReceipt?.dispatchId;
-  check("前台批量两条回执都带 dispatchId（互不相同）与 attempt=1",
-    typeof d0 === "string" && typeof d1 === "string" && d0 !== d1 && e0?.routeReceipt?.attempt === 1 && e1?.routeReceipt?.attempt === 1,
-    { d0, d1 });
-  const r0 = d0 === undefined ? undefined : ledger.get(d0);
-  const r1 = d1 === undefined ? undefined : ledger.get(d1);
-  check("台账按各自 dispatchId 查到对应台前回执（confirmed，childId 各自归属）",
-    r0?.phase === "confirmed" && r1?.phase === "confirmed" && typeof r0?.childId === "string" && typeof r1?.childId === "string" && r0?.childId !== r1?.childId,
+  }, makeExec());
+  const e0 = resultOf(submitted.envelope, 0);
+  const e1 = resultOf(submitted.envelope, 1);
+  const pending0 = e0?.routeReceipt;
+  const pending1 = e1?.routeReceipt;
+  check("旧 background:false 被忽略：两条都提交为独立后台 job（各自 jobId）",
+    submitted.jobs.length === 2 && e0?.status === "submitted" && e1?.status === "submitted"
+    && typeof e0?.jobId === "string" && typeof e1?.jobId === "string" && e0.jobId !== e1.jobId
+    && e0.jobId === submitted.jobs[0]?.jobId && e1.jobId === submitted.jobs[1]?.jobId,
+    { e0, e1, jobs: submitted.jobs.map((job) => job.jobId) });
+  check("提交条目只带 pending/selected（jobId 对齐、attempt=1，无 dispatchId / childId / actual）",
+    pending0?.phase === "selected" && pending1?.phase === "selected"
+    && pending0?.jobId === e0?.jobId && pending1?.jobId === e1?.jobId
+    && pending0?.attempt === 1 && pending1?.attempt === 1
+    && typeof pending0?.taskId === "string" && typeof pending1?.taskId === "string" && pending0.taskId !== pending1.taskId
+    && pending0.dispatchId === undefined && pending1.dispatchId === undefined
+    && pending0.childId === undefined && pending1.childId === undefined
+    && pending0.actual === undefined && pending1.actual === undefined,
+    { pending0, pending1 });
+  const p0 = typeof pending0?.taskId === "string" ? ledger.latestFor(pending0.taskId) : undefined;
+  const p1 = typeof pending1?.taskId === "string" ? ledger.latestFor(pending1.taskId) : undefined;
+  check("pending 回执按各自 taskId + attempt=1 入账（selected / jobId，无 dispatchId）",
+    p0?.phase === "selected" && p1?.phase === "selected"
+    && p0?.jobId === e0?.jobId && p1?.jobId === e1?.jobId
+    && p0?.attempt === 1 && p1?.attempt === 1
+    && p0?.dispatchId === undefined && p1?.dispatchId === undefined, { p0, p1 });
+  const pendingStats = ledger.stats();
+  check("pending 台账计数：attempts=2 / selected=2 / confirmed=0 / accepted=2",
+    pendingStats.attempts === 2 && pendingStats.selected === 2
+    && pendingStats.confirmed === 0 && pendingStats.accepted === 2, pendingStats);
+
+  const outcomes = await jobs.settleAll(submitted);
+  check("两个 job 最终 completed 且结果正文各自带 confirmed 实际 pa/m1（不是提交时伪造）",
+    outcomes.length === 2 && outcomes.every((outcome) => outcome.status === "completed"
+      && String(outcome.result ?? "").includes("confirmed")
+      && String(outcome.result ?? "").includes("实际 pa/m1")
+      && String(outcome.result ?? "").includes("child=c")), outcomes);
+  const r0 = typeof pending0?.taskId === "string" ? ledger.latestFor(pending0.taskId) : undefined;
+  const r1 = typeof pending1?.taskId === "string" ? ledger.latestFor(pending1.taskId) : undefined;
+  check("job 跑完后按各自 taskId + attempt=1 严格升级 confirmed（dispatchId 互不相同、childId 各自归属）",
+    r0?.phase === "confirmed" && r1?.phase === "confirmed"
+    && typeof r0?.dispatchId === "string" && typeof r1?.dispatchId === "string" && r0.dispatchId !== r1.dispatchId
+    && typeof r0?.childId === "string" && typeof r1?.childId === "string" && r0.childId !== r1.childId
+    && r0?.attempt === 1 && r1?.attempt === 1 && r0?.taskId === pending0?.taskId && r1?.taskId === pending1?.taskId,
     { r0, r1 });
-  check("前台批量回执不带 taskId（未走控制表）", r0?.taskId === undefined && r1?.taskId === undefined);
+  check("台账按各自 dispatchId 也能查到同一份 confirmed 回执",
+    r0?.dispatchId !== undefined && r1?.dispatchId !== undefined
+    && ledger.get(r0.dispatchId)?.phase === "confirmed" && ledger.get(r1.dispatchId)?.phase === "confirmed"
+    && ledger.get(r0.dispatchId)?.taskId === pending0?.taskId && ledger.get(r1.dispatchId)?.taskId === pending1?.taskId);
   const st = ledger.stats();
-  check("前台批量台账计数：accepted=2 / confirmed=2 / attempts=0",
-    st.accepted === 2 && st.confirmed === 2 && st.attempts === 0, st);
+  check("同 attempt 升级后计数：attempts=2 / selected=2 / confirmed=2 / accepted=4 / duplicates=0",
+    st.attempts === 2 && st.selected === 2 && st.confirmed === 2
+    && st.accepted === 4 && st.duplicates === 0, st);
 }
 
 group("A5. delegate_batch 后台：pending(selected, taskId+attempt=1) → 运行完(confirmed, +dispatchId) 同 attempt 升级");
@@ -453,10 +491,21 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   // 0.16.0：delegate 单发工具已移除，工具面只剩 delegate_batch → 注入点恰 1 处。
   check("唯一派发工具（delegate_batch）的 options 注入 routeReceipts（delegate 已移除）",
     injected.length === 1 && !source.includes("createDelegateTool("), injected.length);
-  check("批2/3：backgroundTasks / lifecycle / background-notices 的 provide 与 dispose 仍在",
+  // 批2 的 backgroundTasks dispose 不再是单行箭头：真实清理体先摘掉 agent/pre-step 中间件（off），
+  // 再释放后台控制表。这里按真实 effect 块断言「真实钩子会解除 + 后台表会释放」的绑定与顺序。
+  const bgEffectBody = /ctx\.effect\(\(\) => \(\) => \{([\s\S]*?)\}, "cohub: background-tasks"\);/.exec(source)?.[1] ?? "";
+  const offBindAt = bgEffectBody.indexOf("const off = removePreStepPauseHook;");
+  const offCallAt = bgEffectBody.indexOf("try { off(); } catch { /* 已释放 */ }");
+  const bgDisposeAt = bgEffectBody.indexOf("backgroundTasks.dispose();");
+  check("批2：backgroundTasks 的 provide 仍在；dispose effect 先解除真实 agent/pre-step 钩子（ctx.on 返回的 off），再释放后台表",
     source.includes("ctx.provide(COHUB_BACKGROUND_TASKS_SERVICE, backgroundTasks)")
-    && source.includes("ctx.effect(() => () => backgroundTasks.dispose(), \"cohub: background-tasks\")")
-    && source.includes("ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle)")
+    && source.includes("const off = (ctx as any).on(\"agent/pre-step\", candidatePreStepHook);")
+    && source.includes("removePreStepPauseHook = () => { try { off(); } catch { /* 已释放 */ } };")
+    && bgEffectBody.length > 0
+    && offBindAt > -1 && offCallAt > -1 && bgDisposeAt > -1
+    && offBindAt < offCallAt && offCallAt < bgDisposeAt, bgEffectBody);
+  check("批2/3：lifecycle / background-notices 的 provide 与 dispose 仍在（中继先退订再释放）",
+    source.includes("ctx.provide(COHUB_LIFECYCLE_SERVICE, lifecycle)")
     && source.includes("ctx.effect(() => () => lifecycle.dispose(), \"cohub: lifecycle\")")
     && source.includes("ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices)")
     && source.includes("const unsubscribe = lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); });")
@@ -483,15 +532,27 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   const orchestratorMd = readFileSync(path.join(root, "skills/orchestrator.md"), "utf8");
   const readme = readFileSync(path.join(root, "README.md"), "utf8");
   const changelog = readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
-  check("B1：orchestrator 提示词与 README 同步为 0.17.0 固定默认口径（缺省即后台 / 显式 false 前台内联），不再写 delegateBackground 配置判定",
-    orchestratorMd.includes("缺省或 `true` = 后台") && orchestratorMd.includes("显式 `false` = 前台内联等待整批结果")
-    && orchestratorMd.includes("原 `delegateBackground` 已移除，残留也不再读取")
-    && !orchestratorMd.includes("省略时看全局 `delegateBackground` 配置") && !orchestratorMd.includes("不会被全局 `delegateBackground` 配置自动打开") && !orchestratorMd.includes("只认显式 `true`")
-    && readme.includes("0.17.0 迁移（破坏性）") && readme.includes("配置键已移除、不再读取") && readme.includes("显式 `background: false` 才前台内联")
-    && readme.includes("`delegate_control` 与后台委派是固定能力，**没有开关**") && !readme.includes("delegateControl:\n      enabled"));
-  check("B1/S1：CHANGELOG 记录 0.17.0 破坏性变更（默认后台 / delegate_control 无需开关 / 旧键不再读取）；仅台账说明同步到 README/CHANGELOG",
-    /^## \[(?:Unreleased|0\.17\.0)\]/m.test(changelog) && changelog.includes("破坏性变更：后台委派默认启用") && changelog.includes("`delegate_control` 默认可见可用，无需开关") && changelog.includes("配置里残留的旧键不再读取")
-    && readme.includes("仅台账") && changelog.includes("通知中继本版只做台账"));
+  const batchSource = readFileSync(path.join(here, "../src/delegate_batch.ts"), "utf8");
+  check("B1：工具契约 / 提示词 / README 固定只后台、只公开 tasks；不要求 background、不自动查结果、不建议 wait:true",
+    batchSource.includes("固定后台、不提供前台内联模式")
+    && batchSource.includes("旧参数或绕过 schema 传入均忽略并固定后台")
+    && batchSource.includes("禁止定时轮询 / 反复 job_output / job_list / 睡眠空转")
+    && !batchSource.includes("wait: true") && !batchSource.includes("自动查询") && !batchSource.includes("自动查结果")
+    && orchestratorMd.includes("公开只支持 `tasks`")
+    && orchestratorMd.includes("提交即返回 `submitted` + 各自 `jobId`")
+    && orchestratorMd.includes("通知已含结果/正文时直接采用，不重复读")
+    && orchestratorMd.includes("**禁止**反复 `job_output` / `job_list`")
+    && orchestratorMd.includes("公开参数只传 `tasks`，不传 `background`")
+    && readme.includes("`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job")
+    && readme.includes("都不再要求传 `background`")
+    && readme.includes("不建议 `wait: true`")
+    && !readme.includes("显式 `background: false` 才前台内联"));
+  check("B1/S1：CHANGELOG 记录未发布的只后台 / 完成通知口径；仅台账说明同步到 README/CHANGELOG",
+    /^## \[Unreleased\]/m.test(changelog)
+    && changelog.includes("`delegate_batch` 对外只支持 `tasks`")
+    && changelog.includes("不再要求传 `background`")
+    && changelog.includes("不轮询") && changelog.includes("不建议 `wait: true`")
+    && readme.includes("后台通知仅台账") && changelog.includes("通知中继本版只做台账"));
 }
 
 console.log("");

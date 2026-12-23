@@ -12,6 +12,10 @@ import {
 import { LEAD_SCHEDULER_TOOL_ALLOW } from "../src/lead-tool-names.ts";
 import { ALL_TIERS, SHELL_TOOL, TIER_TOOLS } from "../src/roles.ts";
 import { CohubSettingsSchema, Config } from "../lib/index.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { budgetSubagentResult } from "../src/delegate.ts";
 
 let passed = 0;
 const failures: string[] = [];
@@ -216,6 +220,11 @@ function makeFake(handlers: any = {}): any {
       if (handlers.cancelBatch) return await handlers.cancelBatch(input, snaps);
       return [];
     },
+    async readResult(taskId: string, offset: number, limit: number) {
+      calls.push({ op: "readResult", taskId, offset, limit });
+      if (handlers.readResult) return await handlers.readResult(taskId, offset, limit, snaps);
+      return undefined;
+    },
     controlGate() {
       return handlers.gate ?? { fakeGate: true };
     },
@@ -228,7 +237,7 @@ function makeFake(handlers: any = {}): any {
 group("G1 常量 / 无开关 schema（0.17.0 固定默认）");
 {
   check("工具名 delegate_control", DELEGATE_CONTROL_TOOL === "delegate_control");
-  check("六个动作", same([...DELEGATE_CONTROL_ACTIONS].sort(), ["cancel", "list", "pause", "resume", "status", "steer"]));
+  check("七个动作（含 result）", same([...DELEGATE_CONTROL_ACTIONS].sort(), ["cancel", "list", "pause", "result", "resume", "status", "steer"]));
   check("delegate-control 模块不再导出 DelegateControlConfig / isDelegateControlEnabled", !("DelegateControlConfig" in delegateControlApi) && !("isDelegateControlEnabled" in delegateControlApi));
   const cfgDefault: any = Config({});
   check("Config({}) 不再暴露 delegateControl / delegateBackground 配置（无开关可开）", cfgDefault.delegateControl === undefined && cfgDefault.delegateBackground === undefined);
@@ -352,7 +361,7 @@ group("G3 真实 registry：list / status（发现、归属、存活祖先、fai
   check("list 默认只列本会话活跃任务（不含他人任务、不含终态）", r.ok === true && r.action === "list" && r.callerSessionId === "sess-lead" && r.count === 4 && same((r.tasks ?? []).map((t: any) => t.taskId).sort(), [t1, t2, t3, t4].map((t: any) => t.taskId).sort()), JSON.stringify(r));
   const first = (r.tasks ?? []).find((t: any) => t.taskId === t1.taskId) ?? {};
   check("list 条目带完整标识与归属", first.jobId === "job-1" && first.childSessionId === "child-job-1" && first.attempt === 1 && first.dispatchId === "disp-job-1" && first.state === "running" && first.terminal === false && first.authorizedAs === "owner" && first.ownerSessionId === "sess-lead", JSON.stringify(first));
-  check("list 附 gate：rc.4-like 下 canSteer/canCancel=true, canPause/canResume=false", r.gate && r.gate.canSteer === true && r.gate.canCancel === true && r.gate.canPause === false && r.gate.canResume === false, JSON.stringify(r.gate));
+  check("普通 list 不附整份 gate（rc.4-like 门控信息不常驻注入）", r.gate === undefined && !("gate" in r), JSON.stringify(r));
   r = await call(tool, lead, { action: "list", includeTerminal: true });
   check("list includeTerminal:true 含终态任务", r.ok === true && r.count === 5 && same((r.tasks ?? []).map((t: any) => t.taskId).sort(), [t1, t2, t3, t4, tDone].map((t: any) => t.taskId).sort()), JSON.stringify(r));
   const doneEntry: any = (r.tasks ?? []).find((t: any) => t.taskId === tDone.taskId) ?? {};
@@ -377,7 +386,7 @@ group("G3 真实 registry：list / status（发现、归属、存活祖先、fai
   // status
   r = await call(tool, lead, { action: "status", taskId: t1.taskId });
   check("status by taskId 成功", r.ok === true && r.action === "status" && r.taskId === t1.taskId && r.jobId === "job-1" && r.childSessionId === "child-job-1" && r.attempt === 1 && r.dispatchId === "disp-job-1" && r.state === "running" && r.terminal === false, JSON.stringify(r));
-  check("status 带 callerSessionId/authorizedAs/gate", r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && r.gate?.canPause === false);
+  check("status 带 callerSessionId/authorizedAs 且不附 gate", r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && r.gate === undefined && !("gate" in r), JSON.stringify(r));
   r = await call(tool, lead, { action: "status", jobId: "job-1" });
   check("status by jobId 成功且定位同一任务", r.ok === true && r.taskId === t1.taskId && r.jobId === "job-1" && r.state === "running");
   r = await call(tool, lead, { action: "status", taskId: tDone.taskId });
@@ -510,12 +519,12 @@ group("G5 pause / resume 与能力门控（rc.4-like 宿主 / 无宿主能力）
   let r: any = await call(tool, lead, { action: "pause", taskId: t1.taskId, reason: "先停一下" });
   check("rc.4-like：pause→CAPABILITY_UNAVAILABLE", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "pause", JSON.stringify(r));
   check("pause 被拒仍返回完整标识", r.taskId === t1.taskId && r.jobId === "job-1" && r.childSessionId === "child-job-1" && r.attempt === 1 && r.dispatchId === "disp-job-1" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && typeof r.controlId === "string", JSON.stringify(r));
-  check("pause 被拒如实：state=running、terminal:false、notice 表明未被暂停/状态未变化", r.state === "running" && r.terminal === false && includesAll(r.notice, ["未被暂停", "任务状态未发生变化", "绝不宣称已暂停"]), JSON.stringify(r));
-  check("pause 被拒带 gate：canPause=false/canResume=false/canSteer=true/canCancel=true", r.gate && r.gate.canPause === false && r.gate.canResume === false && r.gate.canSteer === true && r.gate.canCancel === true, JSON.stringify(r.gate));
+  check("pause 被拒如实：state=running、terminal:false、notice 简短表明未暂停/状态未变化", r.state === "running" && r.terminal === false && includesAll(r.notice, ["未暂停", "任务状态未变化"]) && !r.notice.includes("绝不宣称"), JSON.stringify(r));
+  check("pause 被拒不附整份 gate：保留错误码 CAPABILITY_UNAVAILABLE、reason 与必要状态", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && typeof r.reason === "string" && r.reason.length > 0 && r.gate === undefined && !("gate" in r), JSON.stringify(r));
   let cur: any = w.registry.get(t1.taskId);
   check("pause 被拒后任务实际状态未变", cur.state === "running" && cur.terminal === false);
   r = await call(tool, lead, { action: "resume", jobId: "job-1" });
-  check("rc.4-like：resume→CAPABILITY_UNAVAILABLE 且未被恢复（notice 如实）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "resume" && r.state === "running" && r.terminal === false && r.taskId === t1.taskId && includesAll(r.notice, ["未被恢复", "任务状态未发生变化", "绝不宣称已恢复"]) && r.gate?.canPause === false, JSON.stringify(r));
+  check("rc.4-like：resume→CAPABILITY_UNAVAILABLE 且未被恢复（notice 简短如实、不附 gate）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "resume" && r.state === "running" && r.terminal === false && r.taskId === t1.taskId && includesAll(r.notice, ["未恢复", "任务状态未变化"]) && !r.notice.includes("绝不宣称") && r.gate === undefined && !("gate" in r), JSON.stringify(r));
   r = await call(tool, outsider, { action: "pause", taskId: t1.taskId });
   check("非 owner pause→UNAUTHORIZED（授权先于能力门控）", r.ok === false && r.code === "UNAUTHORIZED" && r.taskId === t1.taskId, JSON.stringify(r));
   r = await call(tool, parent, { action: "pause", taskId: t1.taskId });
@@ -533,12 +542,52 @@ group("G5 pause / resume 与能力门控（rc.4-like 宿主 / 无宿主能力）
   let r: any = await call(tool, lead, { action: "steer", taskId: td.taskId, message: "没有宿主能力" });
   check("无宿主能力：steer→CAPABILITY_UNAVAILABLE 且未投递、版本不变", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.state === "running" && r.directionVersion === 1 && includesAll(r.notice, ["未向子代理投递任何新方向"]), JSON.stringify(r));
   r = await call(tool, lead, { action: "pause", taskId: td.taskId });
-  check("无宿主能力：pause→CAPABILITY_UNAVAILABLE 未被暂停", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.state === "running" && includesAll(r.notice, ["未被暂停", "任务状态未发生变化"]), JSON.stringify(r));
+  check("无宿主能力：pause→CAPABILITY_UNAVAILABLE 未暂停（保留错误码与简短原因）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.state === "running" && includesAll(r.notice, ["未暂停", "任务状态未变化"]) && r.gate === undefined, JSON.stringify(r));
   r = await call(tool, lead, { action: "resume", taskId: td.taskId });
-  check("无宿主能力：resume→CAPABILITY_UNAVAILABLE 未被恢复", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.state === "running" && includesAll(r.notice, ["未被恢复"]), JSON.stringify(r));
+  check("无宿主能力：resume→CAPABILITY_UNAVAILABLE 未恢复（保留错误码与简短原因）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.state === "running" && includesAll(r.notice, ["未恢复", "任务状态未变化"]) && r.gate === undefined, JSON.stringify(r));
   r = await call(tool, lead, { action: "cancel", taskId: td.taskId });
   check("无宿主能力：cancel→CAPABILITY_UNAVAILABLE，如实 cancelled:false、仍 running、带原因", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.cancelled === false && r.state === "running" && r.terminal === false && typeof r.reason === "string" && r.reason.length > 0, JSON.stringify(r));
   check("无宿主能力：任务实际仍未取消", degRegistry.get(td.taskId).state === "running" && degRegistry.get(td.taskId).terminal === false);
+}
+
+// ── G5b：pause 的 interrupting / paused 文案（fake service 可控状态迁移） ─────
+
+group("G5b pause 异步状态：interrupting 只称申请已登记，paused 才确认已暂停");
+{
+  const fInt = makeFake({
+    pause: async (input: any, snaps: any) => {
+      const s = snaps.get(input.taskId);
+      snaps.set(input.taskId, { ...s, state: "interrupting", updatedAt: s.updatedAt + 1 });
+      return { ok: true, action: "pause", taskId: input.taskId, controlId: "bgc-p-int", state: "interrupting", directionVersion: 1 };
+    },
+  });
+  fInt.put(fakeSnap({ taskId: "t-p-int", jobId: "job-p-int" }));
+  let r: any = await call(toolFor(fInt.service), lead, { action: "pause", taskId: "t-p-int" });
+  check("pause 返回 interrupting：ok:true/state=interrupting，不附 gate", r.ok === true && r.action === "pause" && r.state === "interrupting" && r.terminal === false && r.gate === undefined && r.controlId === "bgc-p-int", JSON.stringify(r));
+  check("interrupting 文案仅称暂停申请已登记、尚未确认暂停（不宣称已暂停）", includesAll(r.notice, ["暂停申请已登记", "尚未确认暂停"]) && !r.notice.includes("任务已暂停"), JSON.stringify(r));
+  check("interrupting 保留任务标识与调用方身份", r.taskId === "t-p-int" && r.jobId === "job-p-int" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner", JSON.stringify(r));
+
+  const fPaused = makeFake({
+    pause: async (input: any, snaps: any) => {
+      const s = snaps.get(input.taskId);
+      snaps.set(input.taskId, { ...s, state: "paused", updatedAt: s.updatedAt + 1 });
+      return { ok: true, action: "pause", taskId: input.taskId, controlId: "bgc-p-ok", state: "paused", directionVersion: 1 };
+    },
+  });
+  fPaused.put(fakeSnap({ taskId: "t-p-ok", jobId: "job-p-ok" }));
+  r = await call(toolFor(fPaused.service), lead, { action: "pause", taskId: "t-p-ok" });
+  check("pause 到 paused 才确认已暂停", r.ok === true && r.state === "paused" && r.gate === undefined && r.notice === "任务已暂停。", JSON.stringify(r));
+
+  const fResume = makeFake({
+    resume: async (input: any, snaps: any) => {
+      const s = snaps.get(input.taskId);
+      snaps.set(input.taskId, { ...s, state: "running", updatedAt: s.updatedAt + 1 });
+      return { ok: true, action: "resume", taskId: input.taskId, controlId: "bgc-r-ok", state: "running", directionVersion: 1 };
+    },
+  });
+  fResume.put(fakeSnap({ taskId: "t-r-ok", jobId: "job-r-ok", state: "paused" }));
+  r = await call(toolFor(fResume.service), lead, { action: "resume", taskId: "t-r-ok" });
+  check("resume 成功到 running 才确认已恢复，不附 gate", r.ok === true && r.state === "running" && r.gate === undefined && r.notice === "任务已恢复运行。", JSON.stringify(r));
 }
 
 // ── G6：真实 registry —— 单任务 cancel ──────────────────────────────────────
@@ -553,7 +602,7 @@ group("G6 真实 registry：单任务 cancel（成功 / 定位 / 越权 / 终态
   check("owner cancel 成功：ok:true, cancelled:true, action:cancel", r.ok === true && r.cancelled === true && r.action === "cancel", JSON.stringify(r));
   check("cancel 返回完整标识（taskId/jobId/childSessionId/attempt/dispatchId）", r.taskId === t1.taskId && r.jobId === "job-1" && r.childSessionId === "child-job-1" && r.attempt === 1 && r.dispatchId === "disp-job-1");
   check("cancel 成功后快照结算为 cancelled 终态", r.state === "cancelled" && r.terminalState === "cancelled" && r.terminal === true && typeof r.controlId === "string" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner", JSON.stringify(r));
-  check("cancel 成功无失败码/无取消失败提示", r.code === undefined && r.retryable === undefined && r.notice === undefined && r.stillActive === undefined, JSON.stringify(r));
+  check("cancel 成功无失败码/无内部 note", r.code === undefined && r.retryable === undefined && r.notice === undefined && !("notice" in r) && r.stillActive === undefined, JSON.stringify(r));
   check("cancel 实际调用宿主 jobs.kill(jobId)", same(w.env.kills, ["job-1"]), JSON.stringify(w.env.kills));
   check("成员隔离：同 owner 其他任务不受影响", w.registry.get(t2.taskId).state === "running" && w.registry.get(t2.taskId).terminal === false);
   r = await call(tool, lead, { action: "cancel", jobId: "job-2" });
@@ -605,7 +654,7 @@ group("G7 真实 registry：整批 / 成员取消（命中隔离、跳过终态�
   const a2 = await spawn(w.registry, "sess-lead", "job-a2", { batchId: "batch-A", itemId: "item-2" });
   const b1 = await spawn(w.registry, "sess-lead", "job-b1", { batchId: "batch-B", itemId: "item-1" });
   let r: any = await call(tool, lead, { action: "cancel", batchId: "batch-A", itemId: "item-1" });
-  check("成员取消成功：ok:true, total=1(命中成员),targeted=1,cancelled=1,rejected=0,无 skippedTerminal", r.ok === true && r.action === "cancel" && r.batchId === "batch-A" && r.itemId === "item-1" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && r.total === 1 && r.targeted === 1 && r.cancelled === 1 && r.rejected === 0 && r.skippedTerminal === undefined && Array.isArray(r.results) && r.results.length === 1 && r.code === undefined, JSON.stringify(r));
+  check("成员取消成功：ok:true, total=1(命中成员),targeted=1,cancelled=1,rejected=0,无 skippedTerminal、无整份 notice", r.ok === true && r.action === "cancel" && r.batchId === "batch-A" && r.itemId === "item-1" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && r.total === 1 && r.targeted === 1 && r.cancelled === 1 && r.rejected === 0 && r.skippedTerminal === undefined && Array.isArray(r.results) && r.results.length === 1 && r.code === undefined && r.notice === undefined && !("notice" in r), JSON.stringify(r));
   const m1: any = r.results?.[0] ?? {};
   check("成员结果含完整标识与结算状态", m1.taskId === a1.taskId && m1.jobId === "job-a1" && m1.attempt === 1 && m1.dispatchId === "disp-job-a1" && m1.childSessionId === "child-job-a1" && m1.state === "cancelled" && m1.terminal === true && m1.terminalState === "cancelled" && m1.ok === true && m1.cancelled === true, JSON.stringify(m1));
   check("成员取消只 kill 命中成员", same(w.env.kills, ["job-a1"]), JSON.stringify(w.env.kills));
@@ -799,9 +848,9 @@ group("G8 取消结果归类 / steer 文案（fake service 可控原始结果）
   check("批量取消服务抛错→INVALID_STATE 且带 batchId/caller/原因", r.ok === false && r.code === "INVALID_STATE" && r.reason.includes("批量取消执行异常") && r.reason.includes("batch boom") && r.batchId === "batch-E" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner", JSON.stringify(r));
 }
 
-// ── G9：可见性（纯调度允许、读写子代理仍禁） / 说明与参数 / 新轮发现 ──────────
+// ── G9：可见性（纯调度允许、读写子代理仍禁） / 说明与参数 / 按需查询 ──────────
 
-group("G9 可见性、工具说明、参数面、每轮发现");
+group("G9 可见性、工具说明、参数面、按需查询");
 {
   check("LEAD_SCHEDULER_TOOL_ALLOW 含 delegate_control", LEAD_SCHEDULER_TOOL_ALLOW.includes("delegate_control"));
   check("ALL_TIERS 五档仍齐全", ALL_TIERS.length === 5 && same([...ALL_TIERS].sort(), ["cordis", "ro", "ro-net", "rw", "rw-shell"]));
@@ -829,33 +878,388 @@ group("G9 可见性、工具说明、参数面、每轮发现");
   const desc = String(tool.description ?? "");
   const params: any = tool.parameters ?? {};
   check("工具名 delegate_control", tool.name === "delegate_control");
-  check("说明要求每个新用户轮先发现：先 list、不要沿用上一轮记忆里的 jobId", includesAll(desc, ["每个新用户轮先发现", "delegate_control({action:\"list\"})", "不要沿用上一轮记忆里的 jobId"]), desc.slice(0, 400));
-  check("说明覆盖六个动作", ["list", "status", "steer", "pause", "resume", "cancel"].every((a) => desc.includes(a)));
+  check("说明改为按需查看：不再要求每个新用户轮先 list，list/status 供按需调用", !desc.includes("每个新用户轮") && !desc.includes("每收到一条新的用户消息") && includesAll(desc, ["按需查看", "list / status 按需调用", "不要求每轮调用 list"]), desc.slice(0, 400));
+  check("说明写明 list/status 与成功控制结果不附整份 gate / 内部 note", includesAll(desc, ["不附 gate", "不附整份 gate / 内部 note"]), desc.slice(0, 600));
+  check("说明覆盖七个动作", ["list", "status", "result", "steer", "pause", "resume", "cancel"].every((a) => desc.includes(a)));
   check("说明含 steer STALE_DIRECTION/TERMINAL 语义（可能已送达子代理、仅结果作废）", includesAll(desc, ["STALE_DIRECTION", "TERMINAL", "可能已送达子代理", "仅结果作废"]));
   check("说明含 cancel 如实语义（stillActive、cancelled:false、未取消）", includesAll(desc, ["stillActive", "cancelled:false", "未取消"]));
-  check("说明声明 pause/resume 能力门控恒 CAPABILITY_UNAVAILABLE", includesAll(desc, ["CAPABILITY_UNAVAILABLE", "pause", "resume"]));
+  check("说明声明 pause/resume 能力门控（不支持返回 CAPABILITY_UNAVAILABLE + 简短原因）", includesAll(desc, ["CAPABILITY_UNAVAILABLE", "pause", "resume", "宿主不支持时返回"]) && !desc.includes("当前 rc.4 宿主一律返回"));
+  check("说明写明 pause interrupting 仅申请已登记、paused 才确认已暂停", includesAll(desc, ["interrupting", "暂停申请已登记", "尚未确认暂停", "state:\"paused\" 才确认已暂停"]));
   check("S4：说明写清阶段语义（accepted 已受理不代表生效，最终看 applied / rejected，返回不含 accepted）", includesAll(desc, ["accepted", "不代表最终生效", "applied / rejected", "不含 accepted 字段"]), desc.slice(0, 600));
   check("说明声明 releaseSession 不对外暴露", desc.includes("releaseSession"));
   check("说明声明身份来自宿主上下文、不信任模型自报", desc.includes("actorSessionId") || desc.includes("exec.agent"));
+  check("说明含 result 语义：仅 completed / 按需 / nextOffset 续读 / UTF-8 字节 / 不自动查询 / 不接受 path·locator / 不透底层错误路径", includesAll(desc, ["result", "state=completed", "按需", "nextOffset", "UTF-8", "不读取结果", "path / locator", "不附底层错误与文件路径"]));
   const props: any = params?.properties ?? {};
   const keys = Object.keys(props).sort();
-  check("parameters 仅暴露设计内参数", same(keys, ["action", "batchId", "includeTerminal", "itemId", "jobId", "message", "reason", "taskId"]), JSON.stringify(keys));
+  check("parameters 仅暴露设计内参数（含分页 offset / limit；无 path / locator）", same(keys, ["action", "batchId", "includeTerminal", "itemId", "jobId", "limit", "message", "offset", "reason", "taskId"]), JSON.stringify(keys));
+  check("offset / limit 为 number 且说明默认值与范围", props.offset?.type === "number" && props.limit?.type === "number" && includesAll(props.offset?.description, ["默认 0", "UTF-8"]) && includesAll(props.limit?.description, ["4096", "4..8192"]), JSON.stringify({ offset: props.offset, limit: props.limit }));
   check("parameters required 仅 action", Array.isArray(params?.required) && params.required.length === 1 && params.required[0] === "action", JSON.stringify(params?.required));
   check("parameters 不含 releaseSession / actorSessionId / ownerSessionId", !keys.includes("releaseSession") && !keys.includes("actorSessionId") && !keys.includes("ownerSessionId"));
   const actionDesc = String(props.action?.description ?? "");
-  check("action 参数说明列出六个动作", ["list", "status", "steer", "pause", "resume", "cancel"].every((a) => actionDesc.includes(a)), actionDesc);
-  check("isConcurrencySafe：只读 list/status=true", tool.isConcurrencySafe?.({ action: "list" }) === true && tool.isConcurrencySafe?.({ action: "status" }) === true);
+  check("action 参数说明列出七个动作且不再要求每轮发现", ["list", "status", "result", "steer", "pause", "resume", "cancel"].every((a) => actionDesc.includes(a)) && actionDesc.includes("按需") && !actionDesc.includes("新用户轮发现"), actionDesc);
+  check("action 参数说明含 result 的 completed 与 UTF-8 字节分页", includesAll(actionDesc, ["result", "completed", "UTF-8", "offset/limit"]), actionDesc);
+  check("isConcurrencySafe：只读 list/status/result=true", tool.isConcurrencySafe?.({ action: "list" }) === true && tool.isConcurrencySafe?.({ action: "status" }) === true && tool.isConcurrencySafe?.({ action: "result" }) === true);
   check("isConcurrencySafe：写动作 steer/pause/resume/cancel=false", ["steer", "pause", "resume", "cancel"].every((a) => tool.isConcurrencySafe?.({ action: a }) === false));
   check("output 带 render（结构化返回；defineTool 会把 schema 规范化为 {}）", typeof tool.output?.render === "function" && tool.output?.schema !== undefined, JSON.stringify(tool.output?.schema));
   const rendered: any = tool.output.render({ action: "list" }, { ok: true, action: "list", count: 0, tasks: [] });
   check("render 输出 pretty JSON 文本（ok:true 可直接解析）", Array.isArray(rendered) && rendered.length === 1 && rendered[0]?.type === "text" && typeof rendered[0]?.text === "string" && JSON.parse(rendered[0].text).ok === true && JSON.parse(rendered[0].text).action === "list", JSON.stringify(rendered).slice(0, 200));
 
-  // 每轮发现兜底：新轮里 list 总能给出当前活跃任务，其 taskId 可直接用于 status。
+  // 按需查询：需要定位时 list 给出当前活跃任务，其 taskId 可直接用于 status。
   const t = await spawn(w.registry, "sess-lead", "job-disc");
   const r: any = await call(tool, lead, { action: "list" });
-  check("每轮发现兜底：list 返回当前活跃任务（taskId/jobId/state）", r.ok === true && r.count === 1 && r.tasks[0].taskId === t.taskId && r.tasks[0].jobId === "job-disc" && r.tasks[0].state === "running", JSON.stringify(r));
+  check("按需查询：list 返回当前活跃任务（taskId/jobId/state），不带 gate", r.ok === true && r.count === 1 && r.tasks[0].taskId === t.taskId && r.tasks[0].jobId === "job-disc" && r.tasks[0].state === "running" && r.gate === undefined, JSON.stringify(r));
   const s: any = await call(tool, lead, { action: "status", taskId: r.tasks[0].taskId });
   check("list 给出的 taskId 可直接用于 status", s.ok === true && s.taskId === t.taskId && s.state === "running" && s.directionVersion === 1);
+}
+
+// ── G10：result —— 按需读取已完成任务的最终文本（UTF-8 字节分页 / 授权 / 失败不透底） ──
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+/** 参考实现：按 UTF-8 字节切片且不切断多字节字符（offset 落在字符边界）。 */
+function sliceUtf8(text: string, offset: number, limit: number): any {
+  const buf = Buffer.from(text, "utf8");
+  const total = buf.length;
+  if (offset >= total) return { text: "", offset, nextOffset: offset, total, hasMore: false };
+  let end = Math.min(total, offset + limit);
+  while (end > offset && end < total && ((buf[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(offset, end).toString("utf8"), offset, nextOffset: end, total, hasMore: end < total };
+}
+
+group("G10 result：按需读取 completed 任务最终文本（分页 / owner 或存活祖先 / 拒绝跨会话与非法参数 / 不泄底层）");
+const bigBody = "RESULT ✅ " + "中文结果，带 emoji 🚀。".repeat(200) + " THE-END";
+const bigTotal = utf8Bytes(bigBody);
+{
+  const f = makeFake({
+    readResult: async (taskId: string, offset: number, limit: number, snaps: any) => {
+      const snap = snaps.get(taskId);
+      if (snap === undefined || snap.state !== "completed") return undefined;
+      // 故意附带 path / locator 额外字段：工具面必须白名单过滤，不透出。
+      return { ...sliceUtf8(bigBody, offset, limit), path: "C:\\secret\\results\\bgt.json", locator: "file:///secret" };
+    },
+  });
+  f.put(fakeSnap({ taskId: "t-res", jobId: "job-res", ownerSessionId: "sess-lead", state: "completed", terminal: true, terminalState: "completed", terminalAt: 2000 }));
+  f.put(fakeSnap({ taskId: "t-run", jobId: "job-run", ownerSessionId: "sess-lead", state: "running" }));
+  f.put(fakeSnap({ taskId: "t-paused", jobId: "job-paused", ownerSessionId: "sess-lead", state: "paused" }));
+  f.put(fakeSnap({ taskId: "t-cancel", jobId: "job-cancel", ownerSessionId: "sess-lead", state: "cancelled", terminal: true, terminalState: "cancelled" }));
+  f.put(fakeSnap({ taskId: "t-anc", jobId: "job-anc", ownerSessionId: "sess-owner", state: "completed", terminal: true, terminalState: "completed" }));
+  const tool = toolFor(f.service);
+  const readCount = (): number => f.calls.filter((c: any) => c.op === "readResult").length;
+
+  // owner：按 taskId 默认分页（正文 > 4096 字节，默认 limit=4096 → 首段 + hasMore）
+  let r: any = await call(tool, lead, { action: "result", taskId: "t-res" });
+  check("owner 按 taskId 默认 offset=0 / limit=4096：ok:true 返回约定字段", r.ok === true && r.action === "result" && r.taskId === "t-res" && r.jobId === "job-res" && r.ownerSessionId === "sess-lead" && r.state === "completed" && r.terminal === true && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner" && r.offset === 0 && r.total === bigTotal && r.hasMore === true && typeof r.text === "string" && typeof r.nextOffset === "number" && r.nextOffset > 0 && r.nextOffset < bigTotal && utf8Bytes(r.text) <= 4096 && utf8Bytes(r.text) > 4000, JSON.stringify(r).slice(0, 300));
+  check("首段按 UTF-8 字节切且不切断多字节字符（nextOffset=已消费字节数，≤limit）", utf8Bytes(r.text) <= 4096 && utf8Bytes(r.text) > 4000 && !r.text.includes("\uFFFD") && bigBody.startsWith(r.text) && r.nextOffset === utf8Bytes(r.text), JSON.stringify({ bytes: utf8Bytes(r.text), next: r.nextOffset, total: bigTotal }));
+  const call1: any = f.calls.filter((c: any) => c.op === "readResult")[0];
+  check("服务入参 readResult(taskId, offset, limit) 为默认 0 / 4096（数值）", call1?.taskId === "t-res" && call1?.offset === 0 && call1?.limit === 4096, JSON.stringify(call1));
+  check("成功结果不透出服务的额外字段（path / locator 等被白名单过滤）且不附 gate", !("path" in r) && !("locator" in r) && r.gate === undefined && !JSON.stringify(r).includes("secret"), JSON.stringify(Object.keys(r)));
+
+  // 续读：传上一段 nextOffset，读完剩余部分；拼接与原文逐字节一致
+  const next: any = await call(tool, lead, { action: "result", taskId: "t-res", offset: r.nextOffset, limit: 8192 });
+  check("续读（offset=上一段 nextOffset, limit=8192）到末尾：hasMore:false、nextOffset=total、无替换符", next.ok === true && next.offset === r.nextOffset && next.hasMore === false && next.nextOffset === bigTotal && next.total === bigTotal && !next.text.includes("\uFFFD") && r.text + next.text === bigBody, JSON.stringify({ offset: next.offset, nextOffset: next.nextOffset, total: next.total, hasMore: next.hasMore }));
+  const call2: any = f.calls.filter((c: any) => c.op === "readResult")[1];
+  check("续读时服务收到调用方传入的上一段 nextOffset 与 limit=8192", call2?.offset === r.nextOffset && call2?.limit === 8192 && call2?.taskId === "t-res", JSON.stringify(call2));
+
+  // limit 边界 4 与 8192；by jobId
+  let rj: any = await call(tool, lead, { action: "result", jobId: "job-res", offset: 0, limit: 4 });
+  check("by jobId 定位同一任务且接受边界 limit=4", rj.ok === true && rj.action === "result" && rj.taskId === "t-res" && rj.jobId === "job-res" && rj.offset === 0 && rj.total === bigTotal && rj.hasMore === true && utf8Bytes(rj.text) <= 4 && utf8Bytes(rj.text) > 0 && bigBody.startsWith(rj.text), JSON.stringify(rj));
+  rj = await call(tool, lead, { action: "result", taskId: "t-res", limit: 8192 });
+  check("limit=8192 为上限合法：一次读完 hasMore:false、text 全文一致", rj.ok === true && rj.offset === 0 && rj.hasMore === false && rj.text === bigBody && rj.nextOffset === bigTotal, JSON.stringify({ ok: rj.ok, hasMore: rj.hasMore, next: rj.nextOffset }));
+  rj = await call(tool, lead, { action: "result", taskId: "t-res", offset: r.nextOffset, limit: 8192 });
+  check("按显式 nextOffset 续读尾部结果与默认续读相同", rj.ok === true && rj.offset === r.nextOffset && rj.text === next.text && rj.hasMore === false && rj.nextOffset === bigTotal);
+
+  // offset 在末尾 / 超出末尾：空文本、hasMore:false
+  let rEnd: any = await call(tool, lead, { action: "result", taskId: "t-res", offset: bigTotal, limit: 16 });
+  check("offset=total：ok:true、text 空、hasMore:false、nextOffset=total", rEnd.ok === true && rEnd.text === "" && rEnd.hasMore === false && rEnd.offset === bigTotal && rEnd.nextOffset === bigTotal && rEnd.total === bigTotal, JSON.stringify(rEnd));
+  rEnd = await call(tool, lead, { action: "result", taskId: "t-res", offset: bigTotal + 100, limit: 16 });
+  check("offset>total（安全整数）：不报错、空文本、hasMore:false", rEnd.ok === true && rEnd.text === "" && rEnd.hasMore === false && rEnd.total === bigTotal, JSON.stringify(rEnd));
+
+  // 非 completed 一律拒绝、不调用服务读取
+  for (const [id, label] of [["t-run", "running"], ["t-paused", "paused"], ["t-cancel", "cancelled（已终态但非 completed）"]] as const) {
+    const before = readCount();
+    const rr: any = await call(tool, lead, { action: "result", taskId: id });
+    check("任务未 completed（" + label + "）→ok:false、INVALID_STATE 且不调用 readResult", rr.ok === false && rr.code === "INVALID_STATE" && rr.action === "result" && rr.taskId === id && rr.callerSessionId === "sess-lead" && rr.authorizedAs === "owner" && typeof rr.reason === "string" && rr.reason.includes("completed") && readCount() === before, JSON.stringify(rr));
+  }
+  const runByJob: any = await call(tool, lead, { action: "result", jobId: "job-run" });
+  check("按 jobId 读未 completed 任务同样 INVALID_STATE（不调用 readResult）", runByJob.ok === false && runByJob.code === "INVALID_STATE" && runByJob.taskId === "t-run" && readCount() === 7, JSON.stringify({ runByJob, reads: readCount(), calls: f.calls.filter((c: any) => c.op === "readResult") }));
+
+  // 授权：真实存活祖先可读；旁系 / 外人不可以
+  // 正文总字节数 > 默认 limit=4096：读取全文需显式传合法上限 8192（分页契约见上文默认首段断言）。
+  let ra: any = await call(tool, parent, { action: "result", taskId: "t-anc", limit: 8192 });
+  check("存活祖先 parent 按 taskId 读取后代任务：authorizedAs=ancestor、callerSessionId=exec.agent、text=全文", ra.ok === true && ra.action === "result" && ra.taskId === "t-anc" && ra.ownerSessionId === "sess-owner" && ra.authorizedAs === "ancestor" && ra.callerSessionId === "sess-parent" && ra.text === bigBody && ra.hasMore === false, JSON.stringify(ra).slice(0, 300));
+  ra = await call(tool, grand, { action: "result", jobId: "job-anc", limit: 8192 });
+  check("更高层存活祖先 grand 按 jobId 读取：authorizedAs=ancestor", ra.ok === true && ra.taskId === "t-anc" && ra.authorizedAs === "ancestor" && ra.callerSessionId === "sess-grand" && ra.text === bigBody, JSON.stringify(ra).slice(0, 300));
+  ra = await call(tool, ownerAgent, { action: "result", taskId: "t-anc", limit: 8192 });
+  check("owner 自己读：authorizedAs=owner", ra.ok === true && ra.authorizedAs === "owner" && ra.callerSessionId === "sess-owner" && ra.text === bigBody);
+  let countBefore = readCount();
+  let rDeny: any = await call(tool, sibling, { action: "result", taskId: "t-anc" });
+  check("旁系会话读后代任务→UNAUTHORIZED，不调用 readResult、无 text", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && rDeny.action === "result" && rDeny.taskId === "t-anc" && readCount() === countBefore && !("text" in rDeny), JSON.stringify(rDeny));
+  rDeny = await call(tool, outsider, { action: "result", taskId: "t-res" });
+  check("跨会话外人按 taskId 读→UNAUTHORIZED，不调用 readResult", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && readCount() === countBefore && !("text" in rDeny), JSON.stringify(rDeny));
+  rDeny = await call(tool, outsider, { action: "result", jobId: "job-res", offset: 0, limit: 4 });
+  check("跨会话外人按 jobId 读→UNAUTHORIZED", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && readCount() === countBefore);
+  // 死祖先 / owner 不存活 / 无 agents 注册表：result 同样 fail-closed
+  liveAgents.delete("sess-parent");
+  rDeny = await call(tool, parent, { action: "result", taskId: "t-anc" });
+  check("祖先实例不存活时 result→UNAUTHORIZED", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && readCount() === countBefore, JSON.stringify(rDeny));
+  liveAgents.set("sess-parent", parent);
+  liveAgents.delete("sess-owner");
+  rDeny = await call(tool, grand, { action: "result", taskId: "t-anc" });
+  check("owner 不存活时祖先 result→UNAUTHORIZED", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && readCount() === countBefore);
+  liveAgents.set("sess-owner", ownerAgent);
+  const noAgents: any = toolFor(f.service, {});
+  rDeny = await call(noAgents, parent, { action: "result", taskId: "t-anc" });
+  check("无 agents 注册表时 result 祖先 fail-closed→UNAUTHORIZED", rDeny.ok === false && rDeny.code === "UNAUTHORIZED" && readCount() === countBefore, JSON.stringify(rDeny));
+  const ownerNoAgents: any = await call(noAgents, lead, { action: "result", taskId: "t-res", limit: 8192 });
+  check("无 agents 注册表时 owner 仍可读自己的结果", ownerNoAgents.ok === true && ownerNoAgents.text === bigBody && ownerNoAgents.authorizedAs === "owner");
+
+  // 伪造身份（绕过 schema 直接驱动核心）：自报 actorSessionId / ownerSessionId / authorizedAs 均无效
+  countBefore = readCount();
+  let s: any = await executeDelegateControl(f.service, hostCtx, { action: "result", taskId: "t-res", actorSessionId: "sess-lead", ownerSessionId: "sess-lead", callerSessionId: "sess-lead", authorizedAs: "owner" }, { agent: outsider, signal: undefined });
+  check("伪造身份参数：外人 result 仍 UNAUTHORIZED 且不调用 readResult", s.ok === false && s.code === "UNAUTHORIZED" && readCount() === countBefore, JSON.stringify(s));
+  s = await executeDelegateControl(f.service, hostCtx, { action: "result", taskId: "t-res", actorSessionId: "sess-outsider", ownerSessionId: "sess-owner", authorizedAs: "ancestor", limit: 8192 }, { agent: lead, signal: undefined });
+  check("owner 读结果不采纳自报身份：callerSessionId/authorizedAs 来自 exec.agent", s.ok === true && s.callerSessionId === "sess-lead" && s.authorizedAs === "owner" && s.text === bigBody, JSON.stringify(s).slice(0, 300));
+  s = await executeDelegateControl(f.service, hostCtx, { action: "result", taskId: "t-res" }, { agent: undefined });
+  check("exec.agent 缺失读 result→UNAUTHORIZED（不接受自报身份）", s.ok === false && s.code === "UNAUTHORIZED" && includesAll(s.reason, ["exec.agent"]), JSON.stringify(s));
+  s = await executeDelegateControl(f.service, hostCtx, { action: "result", taskId: "t-res" }, { agent: { id: "", session: {} } });
+  check("exec.agent 无 id 读 result→UNAUTHORIZED", s.ok === false && s.code === "UNAUTHORIZED");
+
+  // path / locator / 外部地址类参数一律拒绝，且不调用 readResult
+  countBefore = readCount();
+  for (const key of ["path", "locator", "filePath", "file", "url", "uri"]) {
+    const bad: any = await call(tool, lead, { action: "result", taskId: "t-res", [key]: "C:\\or\\anywhere\\elsewhere.json" });
+    check("result 附带 " + key + " 参数→CONFLICT 且不调用 readResult", bad.ok === false && bad.code === "CONFLICT" && bad.action === "result" && bad.taskId === "t-res" && bad.callerSessionId === "sess-lead" && bad.authorizedAs === "owner" && includesAll(bad.reason, ["不接受", key]) && !bad.reason.includes("elsewhere") && readCount() === countBefore && !("text" in bad), JSON.stringify(bad));
+  }
+  s = await executeDelegateControl(f.service, hostCtx, { action: "result", taskId: "t-res", path: "C:\\secret\\other-task.txt" }, { agent: outsider, signal: undefined });
+  check("外人带 path 仍先被授权拒绝（UNAUTHORIZED 优先，不泄露 path 是否有效）", s.ok === false && s.code === "UNAUTHORIZED" && readCount() === countBefore, JSON.stringify(s));
+  const fakeLoc: any = await call(tool, lead, { action: "result", locator: "/etc/passwd" });
+  check("只给 locator 不给 taskId→CONFLICT（需要 taskId 或 jobId）且不调用 readResult", fakeLoc.ok === false && fakeLoc.code === "CONFLICT" && readCount() === countBefore, JSON.stringify(fakeLoc));
+
+  // 参数校验：offset / limit 必须为安全整数且在界内
+  const badLimits: any[] = [0, 3, -1, 8193, 9000, 4.5, 4096.0001, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, "4096", null, true, {}];
+  for (const limit of badLimits) {
+    try {
+      const bad: any = await call(tool, lead, { action: "result", taskId: "t-res", limit });
+      // 合法 JSON 数值但非安全整数 / 越界：宿主 schema 放行，由执行期校验返回 CONFLICT。
+      check("非法 limit=" + String(limit) + "→CONFLICT「安全整数 / 范围」且不调用 readResult", bad.ok === false && bad.code === "CONFLICT" && bad.action === "result" && includesAll(bad.reason, ["limit"]) && readCount() === countBefore && !("text" in bad), JSON.stringify(bad));
+    } catch (error: any) {
+      // 非数值 / 非有限 JSON 数值（NaN、Infinity、字符串、null、布尔、对象）：宿主 schema 先以 ToolArgsError 拒绝，核心不会被调用。
+      check(
+        "非法 limit=" + String(limit) + "→宿主 schema 以 ToolArgsError 拒绝（field=limit）且不调用 readResult",
+        error?.name === "ToolArgsError" && includesAll(error?.message, ["invalid arguments", "limit"]) && readCount() === countBefore,
+        String(error?.stack ?? error),
+      );
+    }
+  }
+  const badOffsets: any[] = [-1, -100, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "0", null, true];
+  for (const offset of badOffsets) {
+    try {
+      const bad: any = await call(tool, lead, { action: "result", taskId: "t-res", offset });
+      check("非法 offset=" + String(offset) + "→CONFLICT「安全整数 / 范围」且不调用 readResult", bad.ok === false && bad.code === "CONFLICT" && includesAll(bad.reason, ["offset"]) && readCount() === countBefore && !("text" in bad), JSON.stringify(bad));
+    } catch (error: any) {
+      // 同 limit：非有限 JSON 数值 / 非数值由宿主 schema 先拒绝，必须断言为 ToolArgsError 且不触达 readResult。
+      check(
+        "非法 offset=" + String(offset) + "→宿主 schema 以 ToolArgsError 拒绝（field=offset）且不调用 readResult",
+        error?.name === "ToolArgsError" && includesAll(error?.message, ["invalid arguments", "offset"]) && readCount() === countBefore,
+        String(error?.stack ?? error),
+      );
+    }
+  }
+  const maxSafe: any = await call(tool, lead, { action: "result", taskId: "t-res", offset: Number.MAX_SAFE_INTEGER });
+  check("offset=Number.MAX_SAFE_INTEGER 属安全整数：放行并由服务决定（空片段 hasMore:false）", maxSafe.ok === true && maxSafe.hasMore === false && maxSafe.text === "", JSON.stringify(maxSafe));
+
+  // 定位参数互斥 / 缺失 / 不存在
+  let rr: any = await call(tool, lead, { action: "result", taskId: "t-res", batchId: "batch-A" });
+  check("result 带 batchId→CONFLICT（只读单个任务）", rr.ok === false && rr.code === "CONFLICT" && includesAll(rr.reason, ["batchId"]) && !("text" in rr), JSON.stringify(rr));
+  rr = await call(tool, lead, { action: "result", taskId: "t-res", itemId: "item-1" });
+  check("result 带 itemId→CONFLICT", rr.ok === false && rr.code === "CONFLICT" && !("text" in rr));
+  rr = await call(tool, lead, { action: "result" });
+  check("result 无定位参数→CONFLICT 且给出 taskId/jobId 提示", rr.ok === false && rr.code === "CONFLICT" && includesAll(rr.reason, ["taskId", "jobId"]) && !("text" in rr), JSON.stringify(rr));
+  rr = await call(tool, lead, { action: "result", taskId: "bgt-missing" });
+  check("result 不存在 taskId→NOT_FOUND 且不含 text", rr.ok === false && rr.code === "NOT_FOUND" && rr.action === "result" && includesAll(rr.reason, ["bgt-missing"]) && !("text" in rr), JSON.stringify(rr));
+  rr = await call(tool, lead, { action: "result", jobId: "job-missing" });
+  check("result 不存在 jobId→NOT_FOUND", rr.ok === false && rr.code === "NOT_FOUND" && !("text" in rr));
+
+  // list / status 不自动触发结果读取（无自动查询、不附正文）；未知 action 提示含 result
+  const beforeAuto = readCount();
+  const rList: any = await call(tool, lead, { action: "list", includeTerminal: true });
+  const rStatus: any = await call(tool, lead, { action: "status", taskId: "t-res" });
+  check("list / status 不调用 readResult，也不附 result 正文", readCount() === beforeAuto && rList.ok === true && !("text" in rList) && rStatus.ok === true && rStatus.state === "completed" && !("text" in rStatus) && !JSON.stringify(rList).includes("THE-END") && !JSON.stringify(rStatus).includes("THE-END"), JSON.stringify(rStatus).slice(0, 200));
+  const rBogus: any = await call(tool, lead, { action: "bogus" });
+  check("未知 action 的可用动作提示含 result", rBogus.ok === false && rBogus.code === "CONFLICT" && includesAll(rBogus.reason, ["result", "list", "status"]), JSON.stringify(rBogus));
+}
+{
+  // 多字节字符跨 limit 边界（limit=4 / 7）：逐段续读直至 hasMore:false，拼接与原文一致
+  const uni = "A中🚀B文C";
+  const f = makeFake({ readResult: async (_taskId: string, offset: number, limit: number) => sliceUtf8(uni, offset, limit) });
+  f.put(fakeSnap({ taskId: "t-uni", jobId: "job-uni", ownerSessionId: "sess-lead", state: "completed", terminal: true, terminalState: "completed" }));
+  const tool = toolFor(f.service);
+  for (const limit of [4, 7]) {
+    let assembled = "";
+    let cursor = 0;
+    let segments = 0;
+    let ok = true;
+    let r: any;
+    do {
+      r = await call(tool, lead, { action: "result", taskId: "t-uni", offset: cursor, limit });
+      if (r.ok !== true || r.offset !== cursor || r.total !== utf8Bytes(uni)) { ok = false; break; }
+      if (r.text.includes("\uFFFD")) ok = false;
+      if (utf8Bytes(r.text) > limit) ok = false;
+      if (r.hasMore && r.nextOffset <= cursor) ok = false; // 防止不前进导致死循环
+      assembled += r.text;
+      cursor = r.nextOffset;
+      segments += 1;
+    } while (r.hasMore === true && segments < 50);
+    check("UTF-8 多字节边界连续读（limit=" + limit + "）恢复原文、无替换符、不死循环、最后 hasMore:false", ok && r.hasMore === false && assembled === uni && cursor === utf8Bytes(uni) && segments >= 2 && segments < 50, JSON.stringify({ limit, assembled, cursor, segments, hasMore: r?.hasMore }));
+  }
+  const calls = f.calls.filter((c: any) => c.op === "readResult");
+  check("每次续读服务都收到调用方传入的 offset/limit（原样数值）", calls.length > 5 && calls.every((c: any) => typeof c.offset === "number" && c.taskId === "t-uni" && (c.limit === 4 || c.limit === 7)), JSON.stringify(calls.slice(0, 3)));
+}
+{
+  // 无可读结果 / 过期 / 服务抛错 / 服务损坏 / 服务缺失：简明失败，不透出底层错误与文件路径
+  const secret = "C:\\Users\\hidden\\dsh\\results\\bgt-1.json";
+  const toolOf = (handlers: any) => {
+    const f = makeFake(handlers);
+    f.put(fakeSnap({ taskId: "t-completed", jobId: "job-completed", ownerSessionId: "sess-lead", state: "completed", terminal: true, terminalState: "completed" }));
+    return { f, tool: toolFor(f.service) };
+  };
+  let { f, tool } = toolOf({ readResult: async () => undefined });
+  let r: any = await call(tool, lead, { action: "result", taskId: "t-completed" });
+  check("服务返回 undefined（无可读结果 / 已过期）→ok:false、NOT_FOUND、reason 简明、无 text", r.ok === false && r.code === "NOT_FOUND" && r.action === "result" && typeof r.reason === "string" && r.reason.includes("过期") && !("text" in r) && !("hasMore" in r) && !("nextOffset" in r) && !JSON.stringify(r).includes("secret") && !JSON.stringify(r).includes("C:\\"), JSON.stringify(r));
+  check("无可读结果仍带身份（授权通过后才读取）：authorizedAs=owner / callerSessionId", r.taskId === "t-completed" && r.jobId === "job-completed" && r.callerSessionId === "sess-lead" && r.authorizedAs === "owner");
+  const undefCall: any = f.calls.find((c: any) => c.op === "readResult");
+  check("读取入参为 taskId / offset=0 / limit=4096", undefCall?.taskId === "t-completed" && undefCall?.offset === 0 && undefCall?.limit === 4096, JSON.stringify(undefCall));
+
+  ({ f, tool } = toolOf({ readResult: async () => { throw new Error("ENOENT: no such file or directory, open '" + secret + "'"); } }));
+  r = await call(tool, lead, { action: "result", taskId: "t-completed" });
+  const serialized = JSON.stringify(r);
+  check("服务抛错（底层错误含文件路径）→ok:false、INVALID_STATE，绝不透出底层错误文本 / 路径 / ENOENT / stack", r.ok === false && r.code === "INVALID_STATE" && r.action === "result" && typeof r.reason === "string" && !serialized.includes("ENOENT") && !serialized.includes("hidden") && !serialized.includes("bgt-1.json") && !serialized.includes("open '") && !("text" in r) && !("stack" in r), serialized);
+
+  ({ f, tool } = toolOf({ readResult: async () => ({ ok: true, text: 123, path: secret }) }));
+  r = await call(tool, lead, { action: "result", taskId: "t-completed" });
+  check("服务返回非法切片（text 非 string）→ok:false（NOT_FOUND 简明失败），不透出服务返回的其他字段", r.ok === false && r.code === "NOT_FOUND" && !("text" in r) && !JSON.stringify(r).includes("hidden") && !("path" in r), JSON.stringify(r));
+
+  ({ f, tool } = toolOf({ readResult: async () => ({ text: "半截", offset: -1, nextOffset: 2, total: 4, hasMore: false, path: secret }) }));
+  r = await call(tool, lead, { action: "result", taskId: "t-completed" });
+  check("服务返回越界切片（offset=-1）→拒绝且不透出 path", r.ok === false && r.code === "NOT_FOUND" && !("text" in r) && !JSON.stringify(r).includes("hidden"), JSON.stringify(r));
+
+  const fNo = makeFake();
+  fNo.put(fakeSnap({ taskId: "t-completed", jobId: "job-completed", ownerSessionId: "sess-lead", state: "completed", terminal: true, terminalState: "completed" }));
+  const svcNoRead: any = { ...fNo.service };
+  delete svcNoRead.readResult;
+  r = await call(toolFor(svcNoRead), lead, { action: "result", taskId: "t-completed" });
+  check("后台服务未实现 readResult→CAPABILITY_UNAVAILABLE 简明失败（不崩溃、无 text、无 stack）", r.ok === false && r.code === "CAPABILITY_UNAVAILABLE" && r.action === "result" && typeof r.reason === "string" && !("text" in r) && !("stack" in r), JSON.stringify(r));
+
+  // 真实 registry：running→INVALID_STATE；服务启用后，completed 任务按页返回真实原文；
+  // 伪造引用 / 绑定不符的引用被丢弃→NOT_FOUND；跨会话优先 UNAUTHORIZED。
+  const w = world();
+  const realTool = toolFor(w.registry);
+  const tReal = await spawn(w.registry, "sess-lead", "job-real");
+  const rRun: any = await call(realTool, lead, { action: "result", taskId: tReal.taskId });
+  check("真实 registry：未 completed 任务→INVALID_STATE（不读取结果）", rRun.ok === false && rRun.code === "INVALID_STATE" && !("text" in rRun), JSON.stringify(rRun));
+
+  const realDir = fs.mkdtempSync(path.join(os.tmpdir(), "cohub-control-result-"));
+  try {
+    const raw = "已完成任务的完整原文🚀🧪：\n" + "中文逐字节恢复…👨‍👩‍👧‍👦𠀀é".repeat(180) + "\nEND-原文";
+    const rawBytes = Buffer.from(raw, "utf8");
+    const locator = path.join(realDir, "完整原文-result.txt");
+    let saved: any;
+    const spillStore: any = {
+      saveText(request: any) {
+        const content = String(request?.content ?? "");
+        fs.writeFileSync(locator, content, "utf8");
+        saved = request;
+        return { locator, bytes: Buffer.byteLength(content, "utf8") };
+      },
+    };
+    const budgetCtx: any = {
+      get(name: string) {
+        return name === "spillStore" ? spillStore : hostCtx.get(name);
+      },
+      logger: { warn() {} },
+    };
+    let ref: any;
+    const budgeted = await budgetSubagentResult(budgetCtx, { agent: lead }, raw, {
+      maxChars: 240,
+      scope: "control-test",
+      label: "job-real",
+      enabled: true,
+      toolName: "delegate",
+      onFullResult: (value: any) => { ref = value; },
+    });
+    check("真实原文先落盘并产出私有引用（返回给模型的只是裁剪文本）", saved?.content === raw && ref !== undefined && Object.keys(ref).length === 1 && ref.total === rawBytes.length && budgeted !== raw && budgeted.length < raw.length, JSON.stringify({ hasSaved: saved !== undefined, ref, kept: budgeted.length, raw: raw.length }));
+    const settled = await w.registry.settleTask(tReal.taskId, {
+      state: "completed",
+      outcome: "completed",
+      stopReason: "completed",
+      fullResult: { taskId: tReal.taskId, attempt: tReal.attempt, dispatchId: tReal.dispatchId, ref },
+    });
+    check("真实 registry：completed 结算凭 taskId/attempt/dispatchId 绑定接收私有引用", settled === true, JSON.stringify({ settled, attempt: tReal.attempt, dispatchId: tReal.dispatchId }));
+
+    const pages: string[] = [];
+    let cursor = 0;
+    let guard = 0;
+    let page: any;
+    let firstPage: any;
+    let paginationOkay = true;
+    do {
+      // 首段不传 offset/limit（验证默认 offset=0 / limit=4096），续读显式传 offset/limit。
+      const args: any = cursor === 0 && guard === 0
+        ? { action: "result", taskId: tReal.taskId }
+        : { action: "result", taskId: tReal.taskId, offset: cursor, limit: 4096 };
+      page = await call(realTool, lead, args);
+      if (guard === 0) firstPage = page;
+      if (page?.ok !== true || page.action !== "result" || page.offset !== cursor || page.total !== rawBytes.length || typeof page.text !== "string" || typeof page.hasMore !== "boolean" || typeof page.nextOffset !== "number" || page.nextOffset <= cursor || page.nextOffset > rawBytes.length || page.nextOffset !== cursor + Buffer.byteLength(page.text, "utf8")) {
+        paginationOkay = false;
+        break;
+      }
+      if (Object.keys(page).some((key) => ["path", "locator", "file", "filePath", "url", "stack"].includes(key)) || JSON.stringify(page).includes(locator)) {
+        paginationOkay = false;
+        break;
+      }
+      pages.push(page.text);
+      cursor = page.nextOffset;
+      guard += 1;
+    } while (page.hasMore === true && guard < 100);
+    check("真实 registry 服务：默认分段返回原文前缀（逐字节一致），带身份且不带路径/locator/stack", firstPage?.ok === true && firstPage.action === "result" && firstPage.taskId === tReal.taskId && firstPage.jobId === "job-real" && firstPage.callerSessionId === "sess-lead" && firstPage.authorizedAs === "owner" && firstPage.offset === 0 && firstPage.total === rawBytes.length && firstPage.hasMore === true && Buffer.from(firstPage.text, "utf8").equals(rawBytes.subarray(0, Buffer.byteLength(firstPage.text, "utf8"))) && !("path" in firstPage) && !("locator" in firstPage) && !("stack" in firstPage), JSON.stringify({ firstPage: firstPage === undefined ? undefined : Object.keys(firstPage), nextOffset: firstPage?.nextOffset, hasMore: firstPage?.hasMore }));
+    const joined = pages.join("");
+    check("真实 registry 服务：按 offset/limit 多页读取，中文与 emoji 逐字节拼回原文且最终 hasMore:false", paginationOkay && guard >= 3 && guard < 100 && page?.hasMore === false && cursor === rawBytes.length && joined === raw && Buffer.from(joined, "utf8").equals(rawBytes) && !joined.includes("\uFFFD"), JSON.stringify({ paginationOkay, pages: guard, cursor, total: rawBytes.length, hasMore: page?.hasMore }));
+
+    const firstTiny: any = await call(realTool, lead, { action: "result", taskId: tReal.taskId, offset: 0, limit: 4 });
+    check("真实 registry 服务：limit=4 返回完整首字符且回传 offset/nextOffset/total/hasMore/authorizedAs", firstTiny.ok === true && firstTiny.action === "result" && firstTiny.taskId === tReal.taskId && firstTiny.callerSessionId === "sess-lead" && firstTiny.authorizedAs === "owner" && firstTiny.offset === 0 && firstTiny.nextOffset === Buffer.byteLength(firstTiny.text, "utf8") && firstTiny.nextOffset <= 4 && raw.startsWith(firstTiny.text) && firstTiny.total === rawBytes.length && firstTiny.hasMore === true, JSON.stringify(firstTiny));
+
+    const rForeign: any = await call(realTool, outsider, { action: "result", taskId: tReal.taskId });
+    check("真实 registry：跨会话优先 UNAUTHORIZED（不暴露结果内容）", rForeign.ok === false && rForeign.code === "UNAUTHORIZED" && !("text" in rForeign), JSON.stringify(rForeign));
+
+    // 伪造引用：结算保留终态并丢弃引用；已 completed 但无可读结果 → NOT_FOUND（无 text / 路径）。
+    const tForged = await spawn(w.registry, "sess-lead", "job-forged");
+    const forgedRef = { total: ref.total };
+    const forgedSettled = await w.registry.settleTask(tForged.taskId, {
+      state: "completed",
+      outcome: "completed",
+      stopReason: "completed",
+      fullResult: { taskId: tForged.taskId, attempt: tForged.attempt, dispatchId: tForged.dispatchId, ref: forgedRef },
+    });
+    const forgedSlice = await w.registry.readResult(tForged.taskId, 0, 64);
+    const rForged: any = await call(realTool, lead, { action: "result", taskId: tForged.taskId });
+    check("真实 registry：伪造引用不入库→终态仍 completed，readResult 返回 undefined、工具为 NOT_FOUND 且无 text/路径", forgedSettled === true && forgedSlice === undefined && rForged.ok === false && rForged.code === "NOT_FOUND" && !("text" in rForged) && !("stack" in rForged) && !JSON.stringify(rForged).includes(locator), JSON.stringify({ forgedSettled, forgedSlice, rForged }));
+
+    // 绑定不一致（dispatchId 不符）时私有引用同样不被接受。
+    const tWrong = await spawn(w.registry, "sess-lead", "job-wrong");
+    await w.registry.settleTask(tWrong.taskId, {
+      state: "completed",
+      outcome: "completed",
+      stopReason: "completed",
+      fullResult: { taskId: tWrong.taskId, attempt: tWrong.attempt, dispatchId: "disp-other", ref },
+    });
+    const wrongSlice = await w.registry.readResult(tWrong.taskId, 0, 64);
+    const rWrong: any = await call(realTool, lead, { action: "result", taskId: tWrong.taskId });
+    check("真实 registry：dispatchId 与当前绑定不符的引用被丢弃→readResult 返回 undefined、工具为 NOT_FOUND，不泄露原文", wrongSlice === undefined && rWrong.ok === false && rWrong.code === "NOT_FOUND" && !("text" in rWrong) && !JSON.stringify(rWrong).includes("已完成任务的完整原文"), JSON.stringify({ wrongSlice, rWrong }));
+  } finally {
+    fs.rmSync(realDir, { recursive: true, force: true });
+  }
 }
 
 // ── 汇总 ─────────────────────────────────────────────────────────────────────

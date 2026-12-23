@@ -10,8 +10,8 @@
 //   G. 工具集成（createDelegateTool）：缺省即后台、显式 false 才前台内联、
 //      已启动运行体后提交失败不回退前台（不重复派发；未提交时丢弃草稿回退前台一次）、jobId/childSessionId 绑定、
 //      自然完成结算、成员取消不误伤同批其他成员。
-//   H. 工具集成（createDelegateBatchTool）：缺省即后台（逐项 jobId）、显式 false 前台内联、显式 true 后台、
-//      提交失败逐项 error 不回退前台、成员隔离/整批取消、遗留 delegateBackground 配置不再读取。
+//   H. 工具集成（createDelegateBatchTool）：固定后台（不传/显式 false/显式 true/遗留 delegateBackground 配置
+//      均逐项提交独立 job，先提交后按实际结算）、逐项隔离、提交失败逐项 error 不回退前台、成员隔离/整批取消。
 // 用法：node test/background-tasks.ts（node >= 24 类型剥离；离线、不写盘）。
 import assert from "node:assert";
 import {
@@ -1405,66 +1405,97 @@ async function main(): Promise<void> {
     reg.dispose();
   });
 
-  await check("delegate_batch 矩阵（0.17.0）：缺省一律后台（不按角色/defaultFor 命中数判定）；显式 false 才前台内联；显式 true 仍后台；遗留 delegateBackground 配置（含 settings）不再读取", async () => {
+  await check("delegate_batch 矩阵（固定后台）：不传 / 显式 false / 显式 true / 遗留 delegateBackground（含 settings）均逐项提交独立 job，先提交后按实际结算、逐项隔离", async () => {
     const twoTasks = [{ id: "a", skill: "co-fixer", prompt: "改一处" }, { id: "b", skill: "co-explorer", prompt: "看看" }];
-    // 缺省 + 旧配置只命中一个角色：不再按 defaultFor 判定 → 仍然整批后台
-    {
+    // ① 提交阶段：不传 / 显式 false / 显式 true / 遗留配置都必须返回后台提交回执，而不是前台内联正文。
+    const variants: Array<{ name: string; legacy: Record<string, any>; args: any }> = [
+      {
+        name: "缺省 + 旧配置只命中一个角色",
+        legacy: { enabled: true, defaultFor: ["co-fixer"] },
+        args: { tasks: twoTasks },
+      },
+      {
+        name: "缺省 + 旧配置 enabled:false / defaultFor 为空",
+        legacy: { enabled: false, defaultFor: [] },
+        args: { tasks: twoTasks },
+      },
+      {
+        name: "显式 false + 旧配置 enabled:true 且全命中",
+        legacy: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] },
+        args: { tasks: twoTasks, background: false },
+      },
+      {
+        name: "显式 true + 旧配置 enabled:false",
+        legacy: { enabled: false, defaultFor: [] },
+        args: { tasks: twoTasks, background: true },
+      },
+    ];
+    for (const variant of variants) {
       const { reg } = newRegistry();
-      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer"] } } });
-      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
-      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"), text.slice(0, 240));
-      assert.ok(!text.includes("STUB-OUT"), "默认后台提交回执不得含正文");
-      assert.strictEqual(h.records.length, 2, "缺省一律后台，不看 defaultFor 是否命中");
-      await h.records[0].done;
-      await h.records[1].done;
+      const h = makeBatchHarness({
+        config: { backgroundTasks: reg, delegateBackground: variant.legacy },
+        delayMs: 12,
+      });
+      const text: string = await h.tool.execute(variant.args, h.exec);
+      assert.ok(text.includes("后台提交结果") && text.includes("不等待结果"), variant.name + "：应返回后台提交回执 " + text.slice(0, 240));
+      assert.ok(text.includes("bjob-1") && text.includes("bjob-2"), variant.name + "：回执应含两个独立 jobId " + text.slice(0, 240));
+      assert.ok(!text.includes("STUB-OUT"), variant.name + "：提交回执不得含前台正文");
+      assert.strictEqual(h.records.length, 2, variant.name + "：两项应各注册一个独立 job（不整批合并、不回退前台内联）");
+      assert.strictEqual(h.envelopes.length, 1, variant.name + "：提交应发射一次 envelope");
+      assert.deepStrictEqual(h.envelopes[0].results.map((r: any) => r.status), ["submitted", "submitted"], variant.name + "：信封只到 submitted");
+      assert.strictEqual(h.envelopes[0].results[0].jobId, "bjob-1", variant.name + "：首项 jobId");
+      assert.strictEqual(h.envelopes[0].results[1].jobId, "bjob-2", variant.name + "：次项 jobId");
+      assert.notStrictEqual(h.records[0].id, h.records[1].id, variant.name + "：两项 jobId 必须独立");
+      assert.ok(String(h.records[0].spec.label).includes("a") && String(h.records[1].spec.label).includes("b"), variant.name + "：每项 label 各自带 taskId");
+      assert.strictEqual(h.records[0].spec.owner, "p-batch", variant.name + "：首项 owner");
+      assert.strictEqual(h.records[1].spec.owner, "p-batch", variant.name + "：次项 owner");
+      assert.strictEqual(h.records[0].spec.kind, "delegate_batch", variant.name + "：首项 kind");
+      assert.strictEqual(h.records[1].spec.kind, "delegate_batch", variant.name + "：次项 kind");
+      const tasks = reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" });
+      assert.strictEqual(tasks.length, 2, variant.name + "：控制表应登记两个独立任务");
+      const byItem: Record<string, any> = {};
+      for (const task of tasks) byItem[task.itemId!] = task;
+      assert.strictEqual(byItem.a?.jobId, "bjob-1", variant.name + "：a → bjob-1");
+      assert.strictEqual(byItem.b?.jobId, "bjob-2", variant.name + "：b → bjob-2");
+      // ② 结算阶段：提交返回后再分别等待真实 job.done，按实际结果确认逐项完成、互不取消。
+      const outcomes = await Promise.all(h.records.map((rec: any) => rec.done));
+      assert.deepStrictEqual(outcomes.map((done: any) => done.status), ["completed", "completed"], variant.name + "：两个 job 各自实际结算 completed");
+      assert.ok(String(outcomes[0].result).includes("STUB-OUT-1"), variant.name + "：job-1 结果带首项正文");
+      assert.ok(String(outcomes[1].result).includes("STUB-OUT-2"), variant.name + "：job-2 结果带次项正文");
+      assert.ok(await waitFor(() => reg.get(byItem.a.taskId)?.state === "completed" && reg.get(byItem.b.taskId)?.state === "completed", 500), variant.name + "：a、b 的受管任务均按实际结算 completed");
+      assert.strictEqual(reg.get(byItem.a.taskId)?.outcome, "completed", variant.name + "：a outcome");
+      assert.strictEqual(reg.get(byItem.b.taskId)?.outcome, "completed", variant.name + "：b outcome");
+      assert.strictEqual(h.spawned.length, 2, variant.name + "：两个独立 job 各派发一次，不重复派发");
+      assert.ok(h.records.every((rec: any) => rec.cancelCalls === 0), variant.name + "：逐项隔离——任一 job 完成/失败路径均不取消另一项");
       reg.dispose();
     }
-    // 缺省 + 旧配置 enabled:false / defaultFor 为空 → 仍然默认后台
-    {
-      const { reg } = newRegistry();
-      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
-      const text: string = await h.tool.execute({ tasks: twoTasks }, h.exec);
-      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"), text.slice(0, 240));
-      assert.strictEqual(h.records.length, 2);
-      await h.records[0].done;
-      await h.records[1].done;
-      reg.dispose();
-    }
-    // 显式 false：前台内联等待整批结果（即使带旧配置 enabled:true 且全命中）
-    {
-      const { reg } = newRegistry();
-      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: true, defaultFor: ["co-fixer", "co-explorer"] } } });
-      const text: string = await h.tool.execute({ tasks: twoTasks, background: false }, h.exec);
-      assert.ok(text.includes("## 已完成任务") && text.includes("STUB-OUT-1") && text.includes("STUB-OUT-2"));
-      assert.strictEqual(h.records.length, 0);
-      assert.strictEqual(h.spawned.length, 2);
-      assert.strictEqual(reg.list().length, 0);
-      reg.dispose();
-    }
-    // 显式 true：后台（带旧配置 enabled:false 也不影响）
-    {
-      const { reg } = newRegistry();
-      const h = makeBatchHarness({ config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } } });
-      const text: string = await h.tool.execute({ tasks: twoTasks, background: true }, h.exec);
-      assert.ok(text.includes("后台提交结果") && text.includes("bjob-1") && text.includes("bjob-2"));
-      assert.strictEqual(h.records.length, 2);
-      await h.records[0].done;
-      await h.records[1].done;
-      reg.dispose();
-    }
-    // 遗留 settings 热配置 delegateBackground 也不再读取：缺省仍后台；显式 false 才前台内联
+    // 遗留 settings 热配置 delegateBackground 同样不再读取：缺省与显式 false 都是独立后台 job，先提交后逐项结算。
     {
       const { reg } = newRegistry();
       const h = makeBatchHarness({
         config: { backgroundTasks: reg, delegateBackground: { enabled: false, defaultFor: [] } },
         settings: { delegateBackground: { enabled: false, defaultFor: ["co-fixer"] } },
+        delayMs: 12,
       });
       const bgText: string = await h.tool.execute({ tasks: [{ id: "solo", skill: "co-fixer", prompt: "x" }] }, h.exec);
-      assert.ok(bgText.includes("后台提交结果") && bgText.includes("bjob-1"), bgText.slice(0, 240));
-      await h.records[0].done;
+      assert.ok(bgText.includes("后台提交结果") && bgText.includes("不等待结果") && bgText.includes("bjob-1"), bgText.slice(0, 240));
+      assert.ok(!bgText.includes("STUB-OUT"), "缺省提交回执不得含正文");
+      assert.strictEqual(h.records.length, 1, "缺省先提交 1 个 solo job");
       const fgText: string = await h.tool.execute({ tasks: twoTasks, background: false }, h.exec);
-      assert.ok(fgText.includes("## 已完成任务") && fgText.includes("STUB-OUT-2") && fgText.includes("STUB-OUT-3"));
-      assert.strictEqual(h.records.length, 1, "缺省仍后台（1 个 solo job），显式 false 才前台内联");
+      assert.ok(fgText.includes("后台提交结果") && fgText.includes("不等待结果"), "显式 false 仍应返回后台提交回执 " + fgText.slice(0, 240));
+      assert.ok(fgText.includes("bjob-2") && fgText.includes("bjob-3"), "显式 false 两任务应各自提交为独立 job " + fgText.slice(0, 240));
+      assert.ok(!fgText.includes("STUB-OUT"), "显式 false 提交回执不得含正文（不得前台内联）");
+      assert.strictEqual(h.records.length, 3, "缺省 solo + 显式 false 两项 = 3 个独立 job");
+      assert.strictEqual(new Set(h.records.map((rec: any) => rec.id)).size, 3, "三次提交 jobId 互不复用");
+      assert.strictEqual(reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" }).length, 3, "控制表登记 3 个独立任务");
+      // 先提交后确认实际结算：三个 job 各自 done 完成，结果正文按项对应。
+      const outcomes = await Promise.all(h.records.map((rec: any) => rec.done));
+      assert.deepStrictEqual(outcomes.map((done: any) => done.status), ["completed", "completed", "completed"], "三个 job 均应实际结算 completed");
+      assert.ok(String(outcomes[0].result).includes("STUB-OUT-1"), "solo 结果带正文");
+      assert.ok(String(outcomes[1].result).includes("STUB-OUT-2"), "显式 false 首项结果带正文");
+      assert.ok(String(outcomes[2].result).includes("STUB-OUT-3"), "显式 false 次项结果带正文");
+      assert.ok(await waitFor(() => reg.list({ ownerSessionId: "p-batch", origin: "delegate_batch" }).every((task) => reg.get(task.taskId)?.state === "completed"), 500), "控制表 3 项全部按实际结算 completed");
+      assert.ok(h.records.every((rec: any) => rec.cancelCalls === 0), "逐项隔离：三次提交互不取消");
       reg.dispose();
     }
   });

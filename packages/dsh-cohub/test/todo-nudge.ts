@@ -128,8 +128,9 @@ function textOf(msg: any): string {
 }
 
 // ---- 用例 5：后台任务分支不注入 ----
-// 说明：后台判断位于调用点（exec/jobId 分支），不在 maybeDeferTodoNudge 内部；
-// 因此本组用「动态证明 nudge 不做后台过滤」+「调用点控制流静态断言」两段共同覆盖。
+// 说明：后台判断位于调用点（delegate.ts 的 jobId 分支），不在 maybeDeferTodoNudge 内部；
+// delegate_batch 已固定后台、前台调用点随旧前台执行体删除 → 不再注入 todo nudge。
+// 因此本组用「动态证明 nudge 不做后台过滤」（反例）+「调用点控制流静态断言」两段共同覆盖。
 {
   console.log("===== 用例 5：后台任务分支不注入 =====");
   check("nudge 本身不按 background 字段过滤（后台保护应由调用点保证）", () => {
@@ -149,17 +150,14 @@ function textOf(msg: any): string {
     const branchBody = src.slice(jobBranchAt, nudgeAt);
     assert.ok(/return\s/.test(branchBody), "jobId 分支内必须有 return 提前返回，后台任务才不会被注入");
   });
-  check("delegate_batch.ts：前台注入 1 次；后台批量分支在其之前 return（仅提交不注入）", () => {
+  check("delegate_batch.ts：仅后台提交，不再有前台 todo nudge 调用点（无 maybeDeferTodoNudge / deferContext 注入）", () => {
     const src = readFileSync(new URL("../src/delegate_batch.ts", import.meta.url), "utf8");
-    assert.equal(src.split("maybeDeferTodoNudge(exec)").length - 1, 1, "delegate_batch.ts 应只有 1 处注入调用点");
-    // 后台批量（顶层 background:true）只提交、不等结果 → 不能注入「立刻回写 todo」提醒；
-    // 该分支必须位于唯一注入点之前，并在分支体内 return 提前离开。
-    const bgAt = src.indexOf("if (args.background === true) {");
-    assert.ok(bgAt > -1, "未找到 delegate_batch 后台批量分支（代码结构已变）");
-    const nudgeAt = src.indexOf("maybeDeferTodoNudge(exec)");
-    assert.ok(bgAt < nudgeAt, "后台批量分支必须位于 nudge 注入点之前");
-    const branchBody = src.slice(bgAt, nudgeAt);
-    assert.ok(/return\s/.test(branchBody), "后台批量分支内必须有 return 提前返回，仅提交成功不注入");
+    // 旧前台内联执行体已删除：批量委派只剩后台提交路径，提交返回后不再催主代理回写 todo。
+    // 反例（nudge 本身不按 background 过滤）仍由本组第一条动态证明；这里是调用点侧的「不再注入」。
+    assert.equal(src.split("maybeDeferTodoNudge").length - 1, 0, "delegate_batch.ts 不应再出现 maybeDeferTodoNudge 调用/导入");
+    assert.equal(src.split("deferContext").length - 1, 0, "delegate_batch.ts 不应再向会话注入 deferContext");
+    // 仅后台路径的契约仍在：固定后台提交、不提供前台内联模式（legacy background 参数一并忽略）。
+    assert.ok(src.includes("固定后台、不提供前台内联模式"), "delegate_batch 仍应声明固定后台、不做前台内联");
   });
 }
 
@@ -215,10 +213,10 @@ check("子代理、不可查询或查询失败的工具表均不催回写", () =
 // ---- 用例 7：批4 入口瘦身 —— 调用点默认停用（原生提醒接管），nativeTakeover.todoReminder 开关恢复 ----
 {
   console.log("===== 用例 7：批4 调用点开关（nativeTakeover.todoReminder） =====");
-  for (const [file, branchNeedle] of [
-    ["../src/delegate.ts", "if (jobId !== undefined) {"],
-    ["../src/delegate_batch.ts", "if (args.background === true) {"],
-  ] as const) {
+  // delegate.ts（单发）仍保留受开关门控的前台调用点（jobId 后台分支在它之前 return）。
+  {
+    const file = "../src/delegate.ts";
+    const branchNeedle = "if (jobId !== undefined) {";
     const src = readFileSync(new URL(file, import.meta.url), "utf8");
     check(`${file}：调用点受 todoReminder 开关门控（默认 false → 不注入 deferContext）`, () => {
       assert.equal(src.split("if (todoReminder) maybeDeferTodoNudge(exec);").length - 1, 1, "调用点必须恰好 1 处且带开关门控");
@@ -229,6 +227,15 @@ check("子代理、不可查询或查询失败的工具表均不催回写", () =
       const branchAt = src.indexOf(branchNeedle);
       const gatedAt = src.indexOf("if (todoReminder) maybeDeferTodoNudge(exec);");
       assert.ok(branchAt > -1 && branchAt < gatedAt, "后台提前 return 分支必须仍在唯一调用点之前");
+    });
+  }
+  // delegate_batch.ts：仅后台委派，前台调用点已随旧前台执行体删除 → 无 todoReminder 门控、无 nudge 注入。
+  {
+    const file = "../src/delegate_batch.ts";
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    check(`${file}：仅后台提交，不再有 todoReminder 门控的前台 todo nudge 调用点`, () => {
+      assert.equal(src.split("maybeDeferTodoNudge").length - 1, 0, "仅后台委派不应再调用 maybeDeferTodoNudge");
+      assert.equal(src.split("todoReminder").length - 1, 0, "不应再读取 todoReminder 开关（前台调用点已删除）");
     });
   }
   check("native-takeover：缺省 / 旧调用方不带 nativeTakeover → todoReminder 默认 false", () => {

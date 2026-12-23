@@ -1,12 +1,13 @@
-// dsh-cohub/test/batch-background.ts —— delegate_batch 后台模式（顶层 background:true）门禁
+// dsh-cohub/test/batch-background.ts —— delegate_batch 固定后台提交门禁（schema 无 background 参数）
 //
 // 覆盖（对应 src/delegate_batch.ts 的 submitBackgroundBatch / DelegateBatchResult.status="submitted"）：
-//   ① 缺省即后台（0.17.0 固定默认）/ 显式 background:true → 每个合法 task 各注册 1 个独立 job，**立即返回**（返回时 job 均未结算）；
-//      仅显式 background:false → 不触碰 jobs 服务，仍按前台路径 spawn + 等待结果；
+//   ① 固定后台：schema 仅接受 tasks（无 background 参数）；缺省、绕过 schema 显式传 background:false / true
+//      → 一律忽略旧参数并走后台提交：每个合法 task 各注册 1 个独立 job，**立即返回**（返回时 job 均未结算）；
 //      返回文本/结构体只写「已提交」，并给出 job_output / job_kill 用法；
 //   ③ 逐项独立：部分无效（skill 写错 / 粒度超限）不启动 job；部分 jobs.start 失败（容量满）
 //      只让该项 error，其它已提交 job 不被取消、不被重启；
-//   ④ jobs 服务缺失 / owner 无法解析 → 逐项 error，**不回退前台**（spawn 次数恒为 0）；
+//   ④ jobs 服务缺失 / owner 无法解析 → 逐项 error，**绝不回退前台**（spawn 次数恒为 0），
+//      即使绕过 schema 传 background:false 也一样；
 //   ⑤ 生命周期：job 正常完成（done → completed，结果可读）、单项超时（done → failed 含「超时」，
 //      dispose 已调用、无遗留 timer）、job_kill（done → killed）、父轮 abort（done → killed）、
 //      「提交返回不结束后台任务」（返回后 cancel 从未被调用，done 仍能完成）；
@@ -16,6 +17,7 @@
 //       子代理用 ctx.subagents.startActivation 桩。离线、不触网络、不触用户配置、不写盘。
 // 用法：node test/batch-background.ts（node >= 24 类型剥离）
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+import { createDelegateControlTool } from "../src/delegate-control.ts";
 
 /** 收集无主拒绝：取消 / 超时 / 孤儿清理都必须有主 */
 const unhandled: unknown[] = [];
@@ -227,7 +229,51 @@ function byId(results: any[]): Record<string, any> {
 }
 
 async function main() {
-  // ── 用例 1：缺省即后台（0.17.0 固定默认）；仅显式 false 前台内联 ──
+  // ── 用例 0：schema 门禁 —— 公开 delegate_batch 只有后台，parameters 不再暴露 background ──
+  {
+    group("用例 0：schema 无 background 参数，仅 tasks");
+    const h = makeHarness();
+    check("工具名 delegate_batch", h.tool.name === "delegate_batch");
+    const props = h.tool.parameters?.properties ?? {};
+    check("parameters 仅含 tasks（无 background）",
+      JSON.stringify(Object.keys(props)) === JSON.stringify(["tasks"]));
+    check("background 不在 parameters.properties", !Object.prototype.hasOwnProperty.call(props, "background"));
+    check("tasks 为必填数组（根级 required 数组含 tasks）",
+      props.tasks?.type === "array" && Array.isArray(h.tool.parameters?.required)
+      && h.tool.parameters.required.length === 1 && h.tool.parameters.required[0] === "tasks");
+    check("任务项 properties 仍只有 id/skill/prompt/scope",
+      JSON.stringify(Object.keys(props.tasks?.items?.properties ?? {})) === JSON.stringify(["id", "skill", "prompt", "scope"]));
+    check("任务项 additionalProperties:false（多余字段仍被参数校验拒绝）",
+      props.tasks?.items?.additionalProperties === false);
+    const skillDesc = String(props.tasks?.items?.properties?.skill?.description ?? "");
+    check("skill 说明不把静态内置名单写死为唯一合法值（无「选 1」/「合法值」措辞）",
+      skillDesc.includes("常用内置角色") && skillDesc.includes("静态名称提示")
+      && !/选\s*1/.test(skillDesc) && !skillDesc.includes("唯一合法值")
+      && !/其余\s*\d+\s*个/.test(skillDesc));
+    check("skill 说明以运行时快照与当前团队为准并允许已注册自定义角色",
+      skillDesc.includes("运行时角色快照") && skillDesc.includes("当前团队名单")
+      && skillDesc.includes("config.customRoles") && skillDesc.includes("config.disabledSkills")
+      && skillDesc.includes("activeTeam") && skillDesc.includes("co-orchestrator"));
+    check("skill 说明保留内置名称提示（含 co-oracle / co-fixer / co-team-member）",
+      skillDesc.includes("co-oracle") && skillDesc.includes("co-fixer") && skillDesc.includes("co-team-member"));
+    const desc = String(h.tool.description ?? "");
+    check("描述声明固定后台且不提供前台内联", desc.includes("固定后台") && desc.includes("不提供前台内联"));
+    check("描述回执以完成通知为主、禁定时轮询且不推荐 wait:true",
+      desc.includes("完成通知") && desc.includes("禁止定时轮询")
+      && !/wait\s*:\s*true/.test(desc));
+    check("描述统一取回口径：已内联完整正文直接使用 / 缺正文 job_output 一次 / 被裁剪受管任务 delegate_control result 按 nextOffset 分页",
+      desc.includes("通知已内联完整正文时直接使用") && desc.includes("缺正文时再按该任务返回的 jobId 用 job_output({ job_id }) 非阻塞读一次")
+      && desc.includes("被裁剪的受管任务凭 jobId 用 delegate_control({ action: \"result\", jobId })")
+      && desc.includes("按 nextOffset 分页续读"));
+    const control = createDelegateControlTool({}, { backgroundTasks: {} as any });
+    const controlDesc = String(control?.description ?? "");
+    check("delegate_control 描述同口径：已内联完整正文直接使用 / 缺正文 job_output 一次 / 被裁剪受管任务 result 按 nextOffset 分页",
+      controlDesc.includes("通知已内联完整正文时直接使用，不重复读") && controlDesc.includes("缺正文时才按 jobId 用 job_output 非阻塞读一次")
+      && controlDesc.includes("result 只对被裁剪的受管任务按需调用") && controlDesc.includes("按 nextOffset 分页续读")
+      && controlDesc.includes("不重复读已取到的段"));
+  }
+
+  // ── 用例 1：缺省即后台；绕过 schema 的 legacy background 参数一律忽略并固定后台 ──
   {
     group("用例 1：省略 background → 默认后台提交（返 jobId，不等结果）");
     const h = makeHarness({ delayMs: 1 });
@@ -242,15 +288,28 @@ async function main() {
     const done = await settle(h.jobs!.started[0]);
     check("后台 job 结算 completed 且结果带正文", done.status === "completed" && String(done.result).includes("STUB-OUT-1"));
 
-    group("用例 1b：显式 background:false → 前台内联（不触碰 jobs）");
+    group("用例 1b：绕过 schema 显式 background:false → 仍固定后台（忽略旧参数，绝不回退前台）");
     const h2 = makeHarness({ delayMs: 1 });
     const text2: string = await h2.tool.execute(
       { background: false, tasks: [{ id: "a", skill: "co-fixer", prompt: "改一处" }] },
       h2.exec,
     );
-    check("jobs.start 未被调用", h2.jobs!.started.length === 0);
-    check("前台 spawn 1 次", h2.spawned.length === 1);
-    check("前台返回文本含完成段与正文", text2.includes("## 已完成任务") && text2.includes("STUB-OUT-1"));
+    check("legacy false 仍走后台：jobs.start 被调用 1 次", h2.jobs!.started.length === 1);
+    check("返回后台提交回执并含 jobId", text2.includes("后台提交结果") && text2.includes("job-1"));
+    check("返回文本不含前台完成段（未前台等待）", !text2.includes("## 已完成任务") && !text2.includes("STUB-OUT-1"));
+    check("仍按每任务 1 次启动子代理", h2.spawned.length === 1);
+    const done2 = await settle(h2.jobs!.started[0]);
+    check("后台 job 结算 completed 且结果带正文", done2.status === "completed" && String(done2.result).includes("STUB-OUT-1"));
+
+    group("用例 1c：legacy background:true → 同样固定后台（不再做模式判定）");
+    const h3 = makeHarness({ delayMs: 1 });
+    const text3: string = await h3.tool.execute(
+      { background: true, tasks: [{ id: "b", skill: "co-fixer", prompt: "改一处" }] },
+      h3.exec,
+    );
+    check("jobs.start 被调用 1 次", h3.jobs!.started.length === 1);
+    check("返回后台提交回执并含 jobId", text3.includes("后台提交结果") && text3.includes("job-1"));
+    await settle(h3.jobs!.started[0]);
   }
 
   // ── 用例 2：background:true → 每项独立 job + 立即返回 ──
@@ -275,10 +334,18 @@ async function main() {
     check("工具已立即返回（未等待结果）", text.includes("后台提交结果") && text.includes("不等待结果"));
     check("返回文本含两个 jobId", text.includes("job-1") && text.includes("job-2"));
     check("回包给出非阻塞读取用法（jobId 占位回显）", text.includes("job_output({ job_id: \"<jobId>\" })"));
-    check("回包默认等完成通知、不把 wait:true 当默认取法",
-      text.includes("默认等完成通知") && text.includes("通知已带完整正文时不要重复读"));
-    check("回包保留显式阻塞依赖与取消能力", text.includes("显式阻塞依赖") && text.includes("job_kill({ job_id:"));
-    check("回包不诱导反复轮询", text.includes("禁止反复 job_output / job_list") && text.includes("睡眠或空转"));
+    check("回包默认等完成通知、声明已内联完整正文直接使用，不把 wait:true 当默认取法",
+      text.includes("默认等完成通知") && text.includes("通知已内联完整正文时直接使用，不要重复读"));
+    check("回包以 DSH 通知优先：缺正文时按 jobId 非阻塞读一次，被裁剪受管任务 result 按 nextOffset 分页，取消与逐项失败隔离说明保留",
+      text.includes("DSH 完成通知优先") && text.includes("缺正文时，再按 jobId 用 job_output({ job_id: \"<jobId>\" }) 非阻塞读一次")
+      && text.includes("被裁剪的受管任务凭 jobId 用 delegate_control({ action: \"result\", jobId: \"<jobId>\" }) 按 nextOffset 分页续读")
+      && text.includes("job_kill({ job_id: \"<jobId>\" })")
+      && text.includes("同一批里某一项失败不会取消其它已提交的 job"));
+    check("回包不诱导反复轮询：正向给出真实禁令（不要反复 job_output / job_list、睡眠或空转、重复派发）",
+      text.includes("不要反复 job_output / job_list、睡眠或空转，也不要重复派发"));
+    check("回包无积极引导阻塞轮询的写法（无 wait:true / 定时轮询 / 每轮轮询 / 循环或睡眠等待指令）",
+      !/wait\s*:\s*true/i.test(text)
+      && !/定时|轮询|每轮|逐轮|循环|setInterval|setTimeout|\bsleep\b|\bwhile\s*\(|反复\s+(调用|读取|轮询)/i.test(text));
     check("返回文本给出 job_kill 用法", text.includes("job_kill({ job_id:"));
     check("返回文本不含子代理正文（仅提交，不是完成）", !text.includes("STUB-OUT"));
     check("两个 job label 各自带 taskId", String(rec1.spec.label).includes("t1")
@@ -377,6 +444,16 @@ async function main() {
     );
     check("未 spawn", h2.spawned.length === 0);
     check("错误指明 session id 契约", text2.includes("session id"));
+
+    group("用例 4c：宿主无 jobs + 绕过 schema 传 background:false → 该项 error，绝不前台");
+    const h3 = makeHarness({ jobs: null });
+    const text3: string = await h3.tool.execute(
+      { background: false, tasks: [{ id: "z", skill: "co-fixer", prompt: "任务" }] },
+      h3.exec,
+    );
+    check("未 spawn（无前台兜底）", h3.spawned.length === 0);
+    check("错误指明 jobs 服务不可用", text3.includes("jobs 服务不可用"));
+    check("返回无前台完成段", !text3.includes("## 已完成任务"));
   }
 
   // ── 用例 5：生命周期（完成 / 超时 / kill / 父轮 abort / 提交返回不杀）──

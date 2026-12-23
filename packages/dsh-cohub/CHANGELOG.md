@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- **委派提示词与文档更正（未发布）**：按 DSH 实际公开面，`delegate_batch` 对外只支持 `tasks`；技能源文档、brief、README 与配置注释不再要求传 `background`、去掉同步/异步模式切换与同步重跑回退、不强制每轮 `list`、不轮询、不建议 `wait: true`。结果依赖 DSH 完成通知：通知已含结果不重复读，缺正文才按 `jobId` 用 `job_output` 非阻塞读一次；用户要进度或改方向时按需 `list` / `status`。暂停只在下一 step 之前生效（运行中的命令先完成），沿用原墙钟上限，恢复原任务；宿主缺能力时明确拒绝。
+- **受管任务结果读取口径（未发布）**：纯调度角色（orchestrator / co-team-lead）不再为读取被预算裁剪的受管后台任务结果而按 locator 再委派子代理——CoHub 任务完成通知已有正文/结果就直接采用，不重复读；需要更多且通知缺正文时才按 `jobId` 用 `job_output` 非阻塞读一次；被裁剪的已完成任务可按原 `taskId` 或 `jobId` 用 `delegate_control({ action: "result", jobId, offset: 0, limit: 4096 })` 读取，`offset` / `limit` 按 UTF-8 字节计、`limit` 4..8192，按 `nextOffset` / `hasMore` 按需续读。仅 `state=completed` 的受管任务可读；原文过期或不可用要如实说明，不得凭 locator/路径读取任务。非任务来源的 locator 纪律不变。
+
 ## [0.17.0] - 2026-12-23
 
 本版把后台委派与 `delegate_control` 固定为默认能力，移除两个配置开关。**破坏性变更**：省略 `background` 的委派默认后台提交。

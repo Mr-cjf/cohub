@@ -153,7 +153,10 @@ const ORCH_KEYS: [string, string][] = [
   ['批量并行(工具层 allSettled)', 'Promise.allSettled'],
   ['消息层多 tool_use 并发', 'tool_use'],
   ['写冲突串行', '写冲突'],
-  ['失败处理状态枚举', 'completed/failed/error'],
+  // 固定后台后旧的完成态枚举 completed/failed/error 不再是公开提交口径：
+  // 提交态 submitted + 逐项 error 隔离（终态枚举由运行时测试覆盖）。
+  ['失败处理状态枚举', 'status: "submitted"'],
+  ['失败逐项隔离(无效项只 error 自身)', '该 task 单独返回 error'],
   ['中止断点续跑', '从中断处继续'],
   // 「代码审查/UI 审查必须由专责代理执行」的措辞已迁到 planner.md（:69），
   // 由 test/skills-contract.ts 用例 2 断言，此处不再重复。
@@ -210,18 +213,32 @@ console.log('planner brief 并行判据(独立验收/非文件数/写冲突/批�
 // ③f2 orchestrator brief 并行/专责语义：brief 受 ≤300 字硬约束，只承载高层契约；
 // 正文 orchestrator.md 的细粒度并行语义由 ③e 断言（子代理内部聚合 / 独立验收并行 / 写冲突精确限定）。
 const orchBrief = COHUB_SKILLS.find((x: any) => x.name === 'co-orchestrator')!.brief;
-const okOrchBrief = orchBrief.includes('并行省墙钟')                    // 并行是为了省墙钟而非凑数
-  && orchBrief.includes('无第二个独立任务时 tasks 单元素即推荐')          // 反向：无独立任务不并行
-  && orchBrief.includes('单批≤maxParallelBatch')                        // 批次上限语义完整
+// brief ≤300 字只承载高层后台委派契约；旧语义中放不进 brief 的细则改在正文 orchContent 断言。
+const okOrchBrief = orchBrief.includes('delegate_batch/ask_user_question/job_*') // 仅调度工具保留
+  && orchBrief.includes('delegate_batch 公开只支持 tasks（单任务也用它）') // 固定后台、单任务同入口
+  && orchBrief.includes('通知已含结果不重复读')                           // 后台结果回收：通知优先
+  && orchBrief.includes('缺正文才按 jobId 非阻塞读一次')                   // 缺正文才读一次
+  && orchBrief.includes('不轮询')                                        // 禁止轮询
+  && orchBrief.includes('暂停到下一 step 前才停')                          // 暂停语义保留
+  && orchBrief.includes('沿用墙钟上限')                                   // 暂停不改预算
+  && orchBrief.includes('resume 恢复原任务')                             // 恢复原任务（不重派）
+  && orchBrief.includes('缺能力明确拒绝')                                 // 宿主缺能力明确拒绝
   && orchBrief.includes('纯调度')                                       // 纯调度禁止保留
   && orchBrief.includes('ask_user_question')                            // 审批工具保留
   && orchBrief.includes('co-fixer')                                     // 执行专责保留
-  && orchBrief.includes('co-designer')                                  // 专责保留：UI/视觉类才派 co-designer
-  && orchBrief.includes('已核实事实')                                    // 增量边界（不重跑探索）保留
   && orchBrief.includes('T0') && orchBrief.includes('T3')               // 任务分档保留
-  && orchBrief.includes('≤10 分钟')                                     // 单执行墙钟预算保留
+  && orchBrief.includes('无依赖同批并行、有依赖串行')                      // 并行判据保留
+  && orchBrief.includes('单包≤3诉求/≤2模块域')                           // 粒度硬上限保留
   && !orchBrief.includes('同文件/依赖串行');                             // 负断言：旧笼统"同文件一律串行"语义已删除
-console.log('orchestrator brief 语义(专责co-designer/墙钟优先/批次上限/档位):', okOrchBrief ? 'PASS' : 'FAIL');
+// 正文细则保留（brief 受 ≤300 字硬约束承载不了的部分，不在 brief 中，但不得在正文丢失）：
+const okOrchDetail = orchContent.includes('并行是为省墙钟，不是为凑数')      // 并行省墙钟而非凑数
+  && orchContent.includes('没有第二个独立任务时')                         // 反向：无独立任务不强行凑批
+  && orchContent.includes('单批 ≤ `schedule.maxParallelBatch`')          // 批次上限语义完整
+  && orchContent.includes('只有 UI 改动的 T1/T2 才需 co-designer')        // 专责保留：UI/视觉类才派 co-designer
+  && orchContent.includes('已核实的事实')                                // 增量边界（不重跑探索）保留
+  && orchContent.includes('缺省 600000ms = 10 分钟');                    // 单执行墙钟预算保留
+console.log('orchestrator brief 语义(后台通知/暂停恢复/纯调度/并行/档位):', okOrchBrief ? 'PASS' : 'FAIL');
+console.log('orchestrator 正文细则(并行省墙钟/不强行凑批/批次上限/专责co-designer/增量边界/≤10分钟):', okOrchDetail ? 'PASS' : 'FAIL');
 
 // ③g 生成源一致：COHUB_SKILLS.content 与磁盘 skills/*.md 完全一致（需先 bun run build 重新生成）
 // 磁盘文件按 checkout 可能为 CRLF/CR，而模板字面量运行时恒为 LF：比较前仅规范化换行，其余字符/空格/内容严格相等
@@ -351,7 +368,7 @@ const okCouncil21 = cSpecs.length === 2
   && String(out21).includes('Council: 2/2 councillors responded');
 console.log('council 走 0.2.1 startActivation（delivery=caller / 无 persona 字段 / 模型路由）:', okCouncil21 ? 'PASS' : 'FAIL');
 
-const allOk = okSkills && okContent && okBrief && okDelegate && okOrch && okLayers && okBriefBudget && okPlannerBrief && okOrchBrief && okGen && okRouting && okAgg && okCouncil21;
+const allOk = okSkills && okContent && okBrief && okDelegate && okOrch && okLayers && okBriefBudget && okPlannerBrief && okOrchBrief && okOrchDetail && okGen && okRouting && okAgg && okCouncil21;
 console.log('');
 console.log(allOk ? '✅ 全部 PASS' : '❌ 存在 FAIL');
 process.exit(allOk ? 0 : 1);

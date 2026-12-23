@@ -37,6 +37,7 @@ import {
 } from "../src/route-receipt.ts";
 import type { RouteReceipt } from "../src/route-receipt.ts";
 import { makeToolRunContext, makeSessionHeader, makeSessionId } from "./types/test-stubs.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 let pass = 0;
 let fail = 0;
@@ -244,20 +245,27 @@ async function runDelegate(options: StubOptions & { routes: SkillRouteConfig[]; 
 
 async function runBatch(options: StubOptions & { routes: SkillRouteConfig[]; tasks: any[]; args?: any }) {
   const bucket = makeStubCtx(options);
-  const envelopes: any[] = [];
+  const jobs = createBackgroundJobsFixture();
+  jobs.attachToContext(bucket.ctx);
   const tool: any = createDelegateBatchTool(bucket.ctx, () => options.routes, {});
-  const text: string = await tool.execute(
-    { tasks: options.tasks, background: false, ...(options.args ?? {}) },
+  const submitted = await jobs.submit(
+    tool,
+    { tasks: options.tasks, ...(options.args ?? {}) },
     makeToolRunContext({
       agent: {
         id: "p-route-receipt",
         session: { header: makeSessionHeader({ delegationDepth: 0, id: makeSessionId("p-route-receipt") }) },
       },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
     }),
   );
-  return { text, envelope: envelopes[0], ...bucket };
+  return {
+    text: submitted.text,
+    envelope: submitted.envelope,
+    submitted,
+    settleAll: () => jobs.settleAll(submitted),
+    ...bucket,
+  };
 }
 
 function resultOf(envelope: any, index: number): any {
@@ -403,12 +411,17 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     tasks: [{ id: "inh", skill: "co-fixer", prompt: "继承路由" }],
   });
   const entry = resultOf(batchInherited.envelope, 0);
-  check("批量未配路由 → 条目带 routeReceipt", entry?.routeReceipt !== undefined);
-  check("批量未配路由 → 回执 confirmed 且带实际值",
-    entry?.routeReceipt?.phase === "confirmed" && entry?.routeReceipt?.actual?.provider === "pa");
-  check("批量未配路由 → 正文含实际路由",
-    String(entry?.result ?? "").includes("实际 pa/m1"));
+  check("批量未配路由 → 仅提交独立后台 job", entry?.status === "submitted" && typeof entry?.jobId === "string");
+  check("批量未配路由 → 提交回执 pending/selected，不冒充实际值",
+    entry?.routeReceipt?.phase === "selected" && entry?.routeReceipt?.jobId === entry?.jobId
+    && entry?.routeReceipt?.actual === undefined && !String(batchInherited.text ?? "").includes("实际 pa/m1"));
   check("批量未配路由 → 未读盘", batchInherited.reads.length === 0);
+  const [inheritedOutcome] = await batchInherited.settleAll();
+  const inheritedResult = String(inheritedOutcome?.result ?? "");
+  check("批量未配路由 → job 最终 completed，结果才确认实际路由 pa/m1",
+    inheritedOutcome?.status === "completed" && inheritedResult.includes("confirmed")
+    && inheritedResult.includes("实际 pa/m1") && inheritedResult.includes("child=c1"), inheritedOutcome);
+  check("批量未配路由 → job 结算后仍未读盘", batchInherited.reads.length === 0);
 }
 
 // ---- 用例 4：预选 vs 实际（同名不同供应商 → mismatch=provider） ----
@@ -494,16 +507,27 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   });
   const r1 = resultOf(run.envelope, 0);
   const r2 = resultOf(run.envelope, 1);
+  check("提交阶段两个 task 各注册一个独立 job", run.submitted.jobs.length === 2
+    && r1?.status === "submitted" && r2?.status === "submitted"
+    && typeof r1?.jobId === "string" && typeof r2?.jobId === "string" && r1.jobId !== r2.jobId);
+  check("提交条目只带 pending/selected 回执（无 childId / actual）",
+    r1?.routeReceipt?.phase === "selected" && r2?.routeReceipt?.phase === "selected"
+    && r1?.routeReceipt?.jobId === r1?.jobId && r2?.routeReceipt?.jobId === r2?.jobId
+    && r1?.routeReceipt?.actual === undefined && r2?.routeReceipt?.actual === undefined);
+  check("提交回执不冒充实际路由", !String(run.text ?? "").includes("实际 pa/m1")
+    && !String(run.text ?? "").includes("实际 pb/m2"));
+  const outcomes = await run.settleAll();
+  const result1 = String(outcomes[0]?.result ?? "");
+  const result2 = String(outcomes[1]?.result ?? "");
   check("两个 task 都被 spawn", run.spawned.length === 2);
-  check("t1 回执归属 c1", r1?.routeReceipt?.childId === "c1");
-  check("t1 实际 provider 为 pa", r1?.routeReceipt?.actual?.provider === "pa");
-  check("t2 回执归属 c2", r2?.routeReceipt?.childId === "c2");
-  check("t2 实际 provider 为 pb", r2?.routeReceipt?.actual?.provider === "pb");
-  check("t1 不串到 c2 的实际值", r1?.routeReceipt?.actual?.provider !== "pb");
-  check("两项都 completed（回执不改变成败）",
-    r1?.status === "completed" && r2?.status === "completed");
-  check("批量正文里两段回执各自归属",
-    String(run.text ?? "").includes("child=c1") && String(run.text ?? "").includes("child=c2"));
+  check("t1 的 job 最终 completed，回执归属 c1 且实际 pa/m1",
+    outcomes[0]?.status === "completed" && result1.includes("child=c1")
+    && result1.includes("实际 pa/m1") && !result1.includes("child=c2") && !result1.includes("实际 pb/m2"), outcomes[0]);
+  check("t2 的 job 最终 completed，回执归属 c2 且实际 pb/m2",
+    outcomes[1]?.status === "completed" && result2.includes("child=c2")
+    && result2.includes("实际 pb/m2") && !result2.includes("child=c1") && !result2.includes("实际 pa/m1"), outcomes[1]);
+  check("两项回执不改变成败：两个 job 都以 completed 结算", outcomes.length === 2
+    && outcomes.every((outcome) => outcome.status === "completed"));
   check("并发路径也未读盘", run.reads.length === 0);
   check("回执只带小字段（不挂会话对象/事件，防内存泄漏）",
     JSON.stringify(r1?.routeReceipt ?? {}).length < 600);
@@ -526,19 +550,27 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     headerFor: (_spec: any, childId: string) => (childId === "c2" ? { provider: "pb", model: "m2" } : { provider: "pa", model: "m1" }),
   });
   const entry = resultOf(run.envelope, 0);
+  check("严格契约也先提交后台 job，不把提交当结果",
+    entry?.status === "submitted" && !String(run.text ?? "").includes(LEGAL));
+  const [outcome] = await run.settleAll();
+  const finalResult = String(outcome?.result ?? "");
   check("strict 违约触发一次重写（spawn=2）", run.spawned.length === 2);
-  check("正文来自重写子会话（合规 JSON）", String(entry?.result ?? "").includes(LEGAL));
-  check("回执归属重写子会话 c2", entry?.routeReceipt?.childId === "c2");
-  check("回执实际值取自重写子会话（pb/m2）",
-    entry?.routeReceipt?.actual?.provider === "pb" && entry?.routeReceipt?.actual?.model === "m2");
-  check("回执不是首版的 pa/m1", entry?.routeReceipt?.actual?.provider !== "pa");
+  check("job 最终 completed 且正文来自重写子会话（合规 JSON）",
+    outcome?.status === "completed" && finalResult.includes(LEGAL), outcome);
+  // 同前缀也可能有既有的路由降级告警（如忽略不支持的推理强度）；这里只取带 child 归属的回执日志，
+  // 否则会把告警当成回执证据。下方对归属、实际值、mismatch 的断言保持不变。
+  const routeLog = run.logs.find((line) => line.includes("[cohub route]") && line.includes("child=")) ?? "";
+  check("结构化回执归属重写子会话 c2", routeLog.includes("child=c2") && !routeLog.includes("child=c1"), routeLog);
+  check("结构化回执实际值取自重写子会话（pb/m2）",
+    routeLog.includes("实际 pb/m2") && !routeLog.includes("实际 pa/m1"), routeLog);
   check("重写子会话已 dispose（快照必须更早）", run.disposed.includes("c2"));
   check("mismatch 如实列出 provider/model",
-    JSON.stringify(entry?.routeReceipt?.mismatch) === JSON.stringify(["provider", "model"]));
+    routeLog.includes("实际≠预选：provider/model"), routeLog);
   check("严格契约激活 → 正文里不追加回执段（可解析性优先）",
-    String(entry?.result ?? "").includes("路由回执") === false);
+    finalResult.includes("路由回执") === false);
   check("严格契约激活 → 回执进结构化日志（不漏报）",
     run.logs.some((line) => line.includes("[cohub route]") && line.includes("child=c2")));
+  check("严格契约 job 结算后仍未读盘", run.reads.length === 0);
 }
 
 // ---- 用例 9：失败路径（reject 原文透传 / 失败出口 / 批量失败） ----
@@ -588,11 +620,22 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     failOutcome: true,
   });
   const badEntry = resultOf(batchFailed.envelope, 0);
-  check("批量失败条目状态为 failed", badEntry?.status === "failed");
-  check("批量失败：error 文本尾部带回执",
-    String(badEntry?.error ?? "").includes("[路由回执 child=c1"));
-  check("批量失败：条目带 routeReceipt",
-    badEntry?.routeReceipt?.phase === "confirmed" && badEntry?.routeReceipt?.actual?.provider === "pb");
+  check("批量失败场景提交阶段仍是 submitted，不预判终态",
+    badEntry?.status === "submitted" && typeof badEntry?.jobId === "string"
+    && badEntry?.routeReceipt?.phase === "selected" && badEntry?.routeReceipt?.actual === undefined);
+  check("批量失败场景提交侧不回显实际 provider pb",
+    !String(batchFailed.text ?? "").includes("实际 pb/m1"));
+  const [badOutcome] = await batchFailed.settleAll();
+  const badDetail = String(badOutcome?.detail ?? "");
+  check("批量失败以 job failed.detail 结算（不是提交条目 error）", badOutcome?.status === "failed", badOutcome);
+  check("批量失败：job.detail 尾部带回执 child=c1",
+    badDetail.includes("[路由回执 child=c1"), badDetail);
+  check("批量失败：job.detail 回执为 confirmed，实际 provider 为 pb",
+    badDetail.includes("confirmed") && badDetail.includes("实际 pb/m1") && badDetail.includes("实际≠预选：provider"), badDetail);
+  // 失败结算的既有「失败原文」通道（delegate-failure.ts 优先级①）会读一次子会话，与路由回执无关。
+  // 回执本身仍零读盘：除这一次失败原文读取外不得再有任何读取（成功/提交路径仍断言 reads 为空）。
+  check("批量失败路径仅既有失败原文读取一次（c1），回执不额外读盘",
+    JSON.stringify(batchFailed.reads) === JSON.stringify(["c1"]), batchFailed.reads);
 }
 
 // ---- 用例 10：后台（提交时 selected / 跑完 confirmed） ----
@@ -626,7 +669,6 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     routes: [{ name: "co-fixer", provider: "pa", model: "m1" }],
     tasks: [{ id: "bg-task", skill: "co-fixer", prompt: "后台任务" }],
     headerFor: () => ({ provider: "pa", model: "m1" }),
-    args: { background: true },
   });
   const bgEntry = resultOf(bgBatch.envelope, 0);
   check("批量后台条目状态 submitted", bgEntry?.status === "submitted");
@@ -636,6 +678,12 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   check("批量后台提交行同行带 job 回执",
     String(bgBatch.text ?? "").includes("[路由回执 job=" + String(bgEntry?.jobId)));
   check("批量后台提交未读盘", bgBatch.reads.length === 0);
+  const [bgOutcome] = await bgBatch.settleAll();
+  const bgResult = String(bgOutcome?.result ?? "");
+  check("批量后台 job 最终 completed，result 才带实际路由 pa/m1",
+    bgOutcome?.status === "completed" && bgResult.includes("confirmed")
+    && bgResult.includes("child=c1") && bgResult.includes("实际 pa/m1") && bgResult.startsWith("OK"), bgOutcome);
+  check("批量后台 job 结算后未读盘", bgBatch.reads.length === 0);
 }
 
 // ---- 用例 10b：后台 job 的终态 result 含「同名换商」回执（job_output 渲染的就是这段 result） ----
@@ -697,10 +745,20 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     tasks: [{ id: "plain", skill: "co-fixer", prompt: "普通任务" }],
     withoutSessionsService: true,
   });
-  check("delegate_batch 同类情形：文本无回执段", !String(batch.text ?? "").includes("路由回执"));
-  check("delegate_batch 同类情形：条目无 routeReceipt 字段",
-    resultOf(batch.envelope, 0) !== undefined && resultOf(batch.envelope, 0).routeReceipt === undefined);
+  const plainEntry = resultOf(batch.envelope, 0);
+  // 后台提交先给 job 归属的 pending 回执（无预选、无实际）；它不是正文，也不伪造实际路由。
+  check("delegate_batch 同类情形：提交条目 submitted 且只带 pending/selected 回执（无预选/实际）",
+    plainEntry?.status === "submitted" && plainEntry?.routeReceipt?.phase === "selected"
+    && plainEntry?.routeReceipt?.jobId === plainEntry?.jobId
+    && plainEntry?.routeReceipt?.selected === undefined && plainEntry?.routeReceipt?.actual === undefined);
+  check("delegate_batch 同类情形：提交回执不冒充实际路由",
+    !String(batch.text ?? "").includes("实际 pa/m1") && !String(batch.text ?? "").includes("confirmed"));
   check("零噪音路径也未读盘", batch.reads.length === 0);
+  const [plainOutcome] = await batch.settleAll();
+  check("delegate_batch 同类情形：job 最终正文逐字等于子代理输出，无回执尾段",
+    plainOutcome?.status === "completed" && plainOutcome?.result === "OK"
+    && !String(plainOutcome?.result ?? "").includes("路由回执"), plainOutcome);
+  check("delegate_batch 同类情形：job 结算后也未读盘", batch.reads.length === 0);
 }
 
 // ---- 用例 13：热切换（同名 co-fixer 换供应商，两次派发互不串线） ----
@@ -767,9 +825,18 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
       { id: "b2", skill: "co-fixer", prompt: "批量任务二" },
     ],
   });
-  check("批量：两条都按实际路由确认", String(batch.text).split("实际 pa/m1").length - 1 === 2, batch.text);
+  check("批量：提交阶段两条都只到 selected，不冒充实测", batch.submitted.jobs.length === 2
+    && !String(batch.text).includes("实际 pa/m1") && !String(batch.text).includes("confirmed"), batch.text);
+  const batchOutcomes = await batch.settleAll();
+  const receiptCount = batchOutcomes.reduce((count, outcome) =>
+    count + (String(outcome?.result ?? "").split("实际 pa/m1").length - 1), 0);
+  check("批量：两个 job 完整结束后都按实际路由 pa/m1 确认",
+    batchOutcomes.length === 2 && batchOutcomes.every((outcome) => outcome.status === "completed"
+      && String(outcome?.result ?? "").includes("confirmed") && String(outcome?.result ?? "").includes("child=c")),
+    batchOutcomes);
+  check("批量：两条真实路由回执各出现一次（观察器优先于已释放会话）", receiptCount === 2, receiptCount);
   check("批量：观察器全部退订", batch.listenerCount() === 0, batch.listenerCount());
-  check("批量：仍未读盘", batch.reads.length === 0);
+  check("批量：结算后仍未读盘", batch.reads.length === 0);
 }
 
 // ---- 用例 15：RouteEpochObserver 的归属护栏（继承前缀 / 非 header / 半证据 / 上限）----

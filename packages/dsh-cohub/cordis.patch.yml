@@ -163,11 +163,12 @@
         #   delegate_control 是固定能力：工具始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用，
         #   子代理会话不可见、不可执行；无需也无法通过配置启停。
         #   动作：list / status / steer / pause / resume / cancel（cancel 支持 batchId 整批与 batchId+itemId 成员）；
-        #   每轮新用户消息由工具说明引导先 list 发现仍活跃的后台任务。
+        #   按需使用：用户要进度或改方向时才 list / status，不做每轮固定 list。
         #   只有任务 owner 或真实存活的祖先会话可控制；整批/成员取消仅 owner。
-        #   pause / resume 仍集中受 native-capabilities 门控：rc.4 宿主恒返 CAPABILITY_UNAVAILABLE（不支持暂停/恢复）。
-        #   后台委派同为固定默认：delegate_batch 缺省或 background:true 一律后台提交（每项独立 jobId），
-        #   显式 background:false 才前台内联；不再读取 delegateBackground.enabled / defaultFor，也不按角色判定。
+        #   pause / resume 受 native-capabilities 门控：缺能力时返回 CAPABILITY_UNAVAILABLE 明确拒绝；
+        #   暂停到下一 step 前才停（运行中命令先完成），沿用原墙钟上限，resume 恢复原任务。
+        #   后台委派固定：delegate_batch 公开只支持 tasks，每项独立后台提交，结果依赖 DSH 完成通知；
+        #   通知已含结果不重复读，缺正文才按 jobId 非阻塞读一次。
         #   请勿再写 delegateControl / delegateBackground 配置段。
         # nativeTakeover（批4 入口瘦身恢复开关）：三个键**默认全 false** = 由 DSH 原生能力接管；
         # 只有严格布尔 true 才恢复 cohub 自有入口（"true" / 1 一律按 false）。cohub 设置页不渲染这三个键，

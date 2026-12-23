@@ -43,6 +43,7 @@ import { Session } from "@deepseek-ai/dsh-session";
 import { normalize, resolve as resolvePath } from "node:path";
 import { makeToolRunContext, makeSessionId, makeSubagentRun, makeStubFs } from "./types/test-stubs.ts";
 import { failureAbortedText } from "../src/delegate-failure.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 /**
  * 最小 fs 后端（测试边界，明确标注）：dsh-fs 的 FileSystem 是抽象 seam，
@@ -203,6 +204,9 @@ async function registerParentAgent(root: any, id: string) {
 {
   console.log("===== 层 2：真实 delegate 工具下一 execute 见 volatile 新值 =====");
   const root = await buildHost();
+  // 公开工具固定后台：jobs 用契约桩经真实 cordis root.provide 注入（插件 ctx.get("jobs") 可解析）
+  const backgroundJobs = createBackgroundJobsFixture();
+  backgroundJobs.attachToHost(root);
   const calls: any[] = [];
   // logger spy：捕获 delegate 每次 execute 打印的生效调度参数（验证下次 execute 读取的是新值）
   const logs: string[] = [];
@@ -234,19 +238,26 @@ async function registerParentAgent(root: any, id: string) {
   check("delegate 单发工具未注册（0.16.0 移除）", root.tools.get("delegate") === undefined);
   if (!batch) throw new Error("delegate_batch 工具未注册（tools.get 返回 undefined）");
 
-  const out1 = await batch.execute(
-    { tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务甲" }], background: false },
+  const submitted1 = await backgroundJobs.submit(
+    batch,
+    { tasks: [{ id: "t1", skill: "co-fixer", prompt: "任务甲" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
-  // 子代理真实输出必须原样回传（delegate_batch 前台返回逐任务正文段）；其后的 `[...]` 降级
-  // 提示是本测试 provider 的既有边界：
+  // 公开工具固定后台：execute 只返回提交回执 + jobId，任务正文只能从真实 job.done 的结算里取。
+  check("真实 execute 只返回后台提交回执（jobId，不含子代理结果）",
+    submitted1.jobs.length === 1 && typeof submitted1.jobs[0].jobId === "string"
+    && submitted1.text.includes(String(submitted1.jobs[0].jobId)) && submitted1.text.includes("后台提交结果")
+    && submitted1.results.length === 1 && submitted1.results[0]?.status === "submitted"
+    && !submitted1.text.includes("ok-child"));
+  const [job1] = await backgroundJobs.settleAll(submitted1);
+  // 子代理真实输出必须原样进入后台 job 的结算结果；其后的 `[...]` 降级提示是本测试 provider 的既有边界：
   // in-memory provider（external、无 prepareContinuable）不会在 ctx.agents 里留下子 Agent，
   // 故 toolFilter 施加路径如实登记「裁剪未生效」（src/delegate.ts:734-739）。
-  // 这是被测代码的 fail-soft 语义，不是环境红；关键是正文里必须出现子代理输出，
-  // 且**不得**出现 preset 降级（provider 已如实声明 agentPreset 能力）。
-  const out1Text = String(out1);
-  check("真实 execute 返回子代理结果",
-    out1Text.includes("ok-child") && !out1Text.includes("preset 未生效"));
+  // 这是被测代码的 fail-soft 语义，不是环境红；关键是结算正文里必须出现子代理输出，
+  // 且提交回执与结算正文都**不得**出现 preset 降级（provider 已如实声明 agentPreset 能力）。
+  check("后台 job 结算返回真实子代理结果",
+    job1?.status === "completed" && String(job1?.result ?? "").includes("ok-child")
+    && !submitted1.text.includes("preset 未生效") && !String(job1?.result ?? "").includes("preset 未生效"));
   check("子代理 start 收到委派 label", String(calls[0]?.label ?? "").startsWith("delegate_batch:t1:"));
 
   // volatile 更新：schedule batch 5→9（模拟设置卡片提交）
@@ -256,11 +267,14 @@ async function registerParentAgent(root: any, id: string) {
     schedule: { maxParallelBatch: 9, wallClockBudgetMs: 123 },
   } });
   check("提交后 schedule.get().batch=9", (entry.fiber?.effectiveConfig as any)?.schedule?.get?.()?.maxParallelBatch === 9);
-  await batch.execute(
-    { tasks: [{ id: "t2", skill: "co-fixer", prompt: "任务乙" }], background: false },
+  const submitted2 = await backgroundJobs.submit(
+    batch,
+    { tasks: [{ id: "t2", skill: "co-fixer", prompt: "任务乙" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
-  check("更新后下一 execute 仍正常（spawn 第二次）", calls.length === 2);
+  const [job2] = await backgroundJobs.settleAll(submitted2);
+  check("更新后下一 execute 仍正常（后台 job 结算并 spawn 第二次）",
+    job2?.status === "completed" && calls.length === 2);
   // 0.16.0：delegate 单发工具已移除，原「[cohub schedule] batch=9」日志打点随工具面消失。
   // volatile 生效证据由两条注册面断言承担：上一条 effectiveConfig 现读（schedule.get().batch=9）
   // 与下一条 reasoningEffort 转发（同一 volatile 提交链路、同一 execute 读法）。
@@ -271,12 +285,14 @@ async function registerParentAgent(root: any, id: string) {
     installPresets: false, councillors: [],
     skills: [{ name: "co-fixer", reasoningEffort: "low" }],
   } });
-  await batch.execute(
-    { tasks: [{ id: "t3", skill: "co-fixer", prompt: "任务丙" }], background: false },
+  const submitted3 = await backgroundJobs.submit(
+    batch,
+    { tasks: [{ id: "t3", skill: "co-fixer", prompt: "任务丙" }] },
     makeToolRunContext({ agent: parentAgent, signal: new AbortController().signal }),
   );
+  const [job3] = await backgroundJobs.settleAll(submitted3);
   check("提交 reasoningEffort 后下一 execute 转发 agentOptions.reasoningEffort",
-    calls[2]?.agentOptions?.reasoningEffort === "low");
+    job3?.status === "completed" && calls[2]?.agentOptions?.reasoningEffort === "low");
   check("转发时不含 provider/model 键（保持继承）",
     !("provider" in (calls[2]?.agentOptions ?? {})) && !("model" in (calls[2]?.agentOptions ?? {})));
   await root.fiber.dispose();
@@ -665,6 +681,8 @@ async function registerParentAgent(root: any, id: string) {
 {
   console.log("===== 层 8：250K 预算真实 apply（hook 与准入同源 + 热更新 / disable）=====");
   const root = await buildHost();
+  const backgroundJobs = createBackgroundJobsFixture();
+  backgroundJobs.attachToHost(root);
   const spawnCalls: any[] = [];
   root.subagents.registerProvider({
     name: "spawn",
@@ -723,10 +741,11 @@ async function registerParentAgent(root: any, id: string) {
   const runHook = (step: number) => pluginCtx.waterfall("agent/pre-step", { agent, messages: [], step }, nextDecision);
 
   // ① cap=200000 / input=220000：delegate_batch（单任务 tasks 单元素）准入按同一 cap 拒绝
-  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }], background: false });
+  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }] });
   check("cap=200000 input=220000：delegate_batch 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
     String(batchErr?.message ?? "").includes("context-gate") && String(batchErr?.message ?? "").includes("200000"));
   check("超额时未 spawn 子代理", spawnCalls.length === 0);
+  check("准入拒绝发生在提交前（未注册任何后台 job）", backgroundJobs.started.length === 0);
 
   // ② pre-step hook 读同一 cap：220000 ≥ 200000 → 触发原生压缩；且保持「先 next」结构
   const hookOut = await runHook(0);
@@ -735,8 +754,10 @@ async function registerParentAgent(root: any, id: string) {
     hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
 
   // ③ 压缩后实测 100000：delegate_batch 放行（同一测量源 / 同一 cap；单任务 tasks 单元素）
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "丙" }], background: false }, runCtx());
-  check("压缩后 delegate_batch 放行（真实 spawn）", spawnCalls.length === 1);
+  const submitted1 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "丙" }] }, runCtx());
+  const [job1] = await backgroundJobs.settleAll(submitted1);
+  check("压缩后 delegate_batch 放行（真实提交并完成后台 job，spawn 1 次）",
+    submitted1.jobs.length === 1 && job1?.status === "completed" && spawnCalls.length === 1);
 
   // ④ volatile 热更新 cap 200000→300000：输入 260000 时 hook 与准入同步（不压 / 不拦）
   pressure.projected = 260_000;
@@ -752,8 +773,10 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut2 = await runHook(1);
   check("hot update 后 hook 用新 cap：260000 < 300000 → 不压缩", compactions === beforeHot);
   check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "戊" }], background: false }, runCtx());
-  check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000）", spawnCalls.length === 2);
+  const submitted2 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "戊" }] }, runCtx());
+  const [job2] = await backgroundJobs.settleAll(submitted2);
+  check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000，后台 job 完成）",
+    submitted2.jobs.length === 1 && job2?.status === "completed" && spawnCalls.length === 2);
 
   // ⑤ disable（enabled=false）：立即不 auto 也不 gate（400000 也照放行，不留旧状态误挡）
   pressure.projected = 400_000;
@@ -767,8 +790,10 @@ async function registerParentAgent(root: any, id: string) {
   const hookOut3 = await runHook(2);
   check("disable 后 hook 不 auto（400000 也不压）", compactions === beforeOff);
   check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
-  await batch.execute({ tasks: [{ skill: "co-fixer", prompt: "庚" }], background: false }, runCtx());
-  check("disable 后 delegate_batch 准入不拦（超 cap 仍放行）", spawnCalls.length === 3);
+  const submitted3 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "庚" }] }, runCtx());
+  const [job3] = await backgroundJobs.settleAll(submitted3);
+  check("disable 后 delegate_batch 准入不拦（超 cap 仍放行，后台 job 完成）",
+    submitted3.jobs.length === 1 && job3?.status === "completed" && spawnCalls.length === 3);
   await root.fiber.dispose();
 }
 

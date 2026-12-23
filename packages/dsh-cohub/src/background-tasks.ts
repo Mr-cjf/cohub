@@ -66,9 +66,37 @@ import type {
   NativeCapabilityId,
   NativeCapabilityReport,
 } from "./native-capabilities.ts";
+import { createAgentPreStepHook, createBackgroundPauseGate } from "./background-pause.ts";
+import type {
+  BackgroundPauseGate,
+  BackgroundPauseRequest,
+  BackgroundPauseTarget,
+  BackgroundPreStepHook,
+  BackgroundStepOutcome,
+  BackgroundStepPauseOptions,
+} from "./background-pause.ts";
+
+export { createAgentPreStepHook, createBackgroundPauseGate, pauseTargetFromInfo } from "./background-pause.ts";
+export type {
+  BackgroundPauseGate,
+  BackgroundPauseGateOptions,
+  BackgroundPauseRequest,
+  BackgroundPauseTarget,
+  BackgroundPreStepHook,
+  BackgroundPreStepNext,
+  BackgroundPreStepPayload,
+  BackgroundStepOutcome,
+  BackgroundStepPauseOptions,
+  BackgroundStepScope,
+} from "./background-pause.ts";
+import { readBackgroundResult } from "./background-result.ts";
+import type { BackgroundResultRef, BackgroundResultSlice } from "./background-result.ts";
 
 export const COHUB_BACKGROUND_TASKS_SERVICE = "cohubBackgroundTasks" as const;
 export const COHUB_BACKGROUND_TASKS_VERSION = 1 as const;
+
+/** 步骤边界暂停的 pending 默认等待上限（毫秒）：超过仍未真正阻塞则自动撤销并回到 running。 */
+export const DEFAULT_STEP_PAUSE_TIMEOUT_MS = 60_000;
 
 /** 每个 owner 会话默认保留的终态查询记录条数（超出后淘汰最旧的）。 */
 export const DEFAULT_MAX_TERMINAL_PER_OWNER = 50;
@@ -170,6 +198,18 @@ export interface BackgroundAttemptBinding {
   readonly runId?: string;
 }
 
+/**
+ * 完整原文引用的结算凭据（提交方内部交接用，绝不进入快照 / 事件 / 普通结果）。
+ * 仅当 taskId / attempt / dispatchId 与该任务当前绑定完全一致、且首次终态为 completed 时，
+ * 才把 ref 原子写入私有 Entry；取消 / 失败 / 重试 / 迟到一律丢弃。
+ */
+export interface BackgroundFullResultClaim {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly dispatchId: string;
+  readonly ref: BackgroundResultRef;
+}
+
 export interface BackgroundTaskSettlement {
   readonly state: BackgroundTerminalState;
   readonly outcome?: BackgroundTerminalOutcome;
@@ -179,6 +219,8 @@ export interface BackgroundTaskSettlement {
   readonly dispatchId?: string;
   readonly childSessionId?: string;
   readonly runId?: string;
+  /** 可选：最终原文的私有引用凭据；仅由提交方在首次 completed 结算时附带，不参与快照/事件。 */
+  readonly fullResult?: BackgroundFullResultClaim;
 }
 
 /** 最近一次 cancel 失败（抛错 / 异步 reject / 返回 ok:false）的记录。 */
@@ -253,6 +295,8 @@ export interface BackgroundControlResult {
   readonly messageId?: string;
   /** 仅 cancel：true 表示取消未确认生效，任务可能仍在运行（可再次 cancel）。 */
   readonly stillActive?: boolean;
+  /** 仅步骤边界 pause：true 表示暂停请求已登记待步骤边界阻塞（任务此刻为 interrupting，尚未 paused）。 */
+  readonly pending?: boolean;
 }
 
 export interface BackgroundSteerInput {
@@ -333,6 +377,11 @@ export interface BackgroundTaskRegistryOptions {
     readonly signal: AbortSignal;
   }) => unknown | Promise<unknown>;
   readonly hostAdapters?: BackgroundHostAdapters;
+  /**
+   * 可选步骤边界原地暂停（rc.4 同一活子会话）：必须显式 `{ enabled: true }` 才启用；
+   * 缺省 → 不启用，pause/resume 仍按原生能力门控拒绝（不篡改原生探针）。
+   */
+  readonly stepPause?: BackgroundStepPauseOptions;
   readonly maxTerminalPerOwner?: number;
   readonly maxTerminalTotal?: number;
 }
@@ -349,6 +398,12 @@ export interface BackgroundTasksService {
   get(taskId: string): BackgroundTaskSnapshot | undefined;
   findByJobId(jobId: string): BackgroundTaskSnapshot | undefined;
   list(filter?: BackgroundTaskListFilter): BackgroundTaskSnapshot[];
+  /**
+   * 读取已完成任务的最终原文分段（只接受任务 id 与分页参数，不接受路径 / locator）。
+   * 未完成、无私有引用、引用已失效（取消 / 失败 / 重试 / 迟到 / 淘汰 / 释放 / dispose）返回 undefined；
+   * 分页非法、内容过期或不完整由底层抛出 BackgroundResultError（消息不含路径）。
+   */
+  readResult(taskId: string, offset: number, limit: number): Promise<BackgroundResultSlice | undefined>;
   // ── 控制（供批 5 delegate-control 调用） ──
   steer(input: BackgroundSteerInput): Promise<BackgroundControlResult>;
   cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult>;
@@ -359,6 +414,10 @@ export interface BackgroundTasksService {
   // ── 能力与事件 ──
   nativeReport(): NativeCapabilityReport;
   controlGate(): BackgroundControlGate;
+  /** 可选步骤边界闸门（仅显式接入 stepPause.enabled 后存在）；未启用返回 undefined。 */
+  stepPauseGate(): BackgroundPauseGate | undefined;
+  /** 可选 `agent/pre-step` waterfall 中间件（仅显式接入后存在）；未启用返回 undefined。 */
+  preStepPauseHook(): BackgroundPreStepHook | undefined;
   on(listener: BackgroundEventListener): () => void;
   stats(): { readonly active: number; readonly terminal: number; readonly listeners: number };
   dispose(): void;
@@ -440,6 +499,23 @@ interface Entry {
   reason?: string;
   terminalEmitted: boolean;
   requestCancel?: BackgroundTaskCancelHandler;
+  /** 当前登记的步骤边界 pause 请求（token === controlId）；未登记为 undefined。 */
+  pauseToken?: string;
+  pauseMeta?: {
+    readonly controlId: string;
+    readonly actorSessionId: string;
+    readonly directionVersion: number;
+    readonly target: BackgroundPauseTarget;
+  };
+  /** 已就 pauseMeta.controlId 发出 pause applied（真正进入 paused 且保活）；清除暂停字段时一并复位。 */
+  pauseApplied?: boolean;
+  pauseTimer?: ReturnType<typeof setTimeout>;
+  /** 私有完整原文引用：仅首次 completed 终态且 task/attempt/dispatch 匹配时写入；绝不进快照/事件。 */
+  resultRef?: BackgroundResultRef;
+  /** resultRef 所属的绑定；读取与重验都必须与当前 attempt / dispatchId 一致。 */
+  resultBinding?: { readonly attempt: number; readonly dispatchId: string };
+  /** 会话释放后置 true：该 entry 不再接受新的 completed 引用（堵住结算与释放的竞态）。 */
+  resultRevoked?: boolean;
   readonly lock: Mutex;
 }
 
@@ -605,6 +681,142 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   /** 同一 task 的 steer 串行队列（S2）：前一次 send 完成并结算后，下一次才受理。 */
   const steerTails = new Map<string, Promise<void>>();
   let disposed = false;
+
+  // ── 可选步骤边界原地暂停（rc.4 同一活子会话；仅显式 stepPause.enabled 后创建闸门） ──
+  const stepPauseEnabled = options.stepPause?.enabled === true;
+  const rawStepPauseTimeout = options.stepPause?.timeoutMs;
+  const stepPauseTimeoutMs =
+    typeof rawStepPauseTimeout === "number" && Number.isFinite(rawStepPauseTimeout) && rawStepPauseTimeout >= 0
+      ? rawStepPauseTimeout
+      : DEFAULT_STEP_PAUSE_TIMEOUT_MS;
+  const pauseGate: BackgroundPauseGate | undefined = stepPauseEnabled
+    ? createBackgroundPauseGate({ onBlocked: confirmPauseBlocked, now })
+    : undefined;
+  const preStepHook: BackgroundPreStepHook | undefined = pauseGate === undefined ? undefined : createAgentPreStepHook(pauseGate);
+
+  function clearPauseFields(entry: Entry): void {
+    if (entry.pauseTimer !== undefined) {
+      try {
+        clearTimeout(entry.pauseTimer);
+      } catch {
+        /* 清理阶段不再抛错 */
+      }
+      entry.pauseTimer = undefined;
+    }
+    entry.pauseToken = undefined;
+    entry.pauseMeta = undefined;
+    entry.pauseApplied = undefined;
+  }
+
+  /** 取消/结算/换 attempt/会话释放/卸载：清除登记并解除闸门等待（绝不留下挂起 Promise）。 */
+  function invalidatePause(entry: Entry, outcome: BackgroundStepOutcome): void {
+    const meta = entry.pauseMeta;
+    const wasApplied = entry.pauseApplied === true;
+    const had = entry.pauseToken !== undefined || meta !== undefined || (pauseGate?.has(entry.taskId) ?? false);
+    // 已 accepted 但从未真正 paused：撤销必须给同一 controlId 一个明确终局 rejected（至多一条 applied 或 rejected）。
+    // 已 applied 的暂停不走 rejected；dispose 仍走静默清理（不发布新事件）。
+    if (meta !== undefined && !wasApplied) {
+      emitControl(entry, {
+        controlId: meta.controlId,
+        action: "pause",
+        stage: "rejected",
+        actorSessionId: meta.actorSessionId,
+        code: "CONFLICT",
+        message: "暂停请求在到达步骤边界前已撤销（" + outcome + "），未生效",
+        directionVersion: meta.directionVersion,
+      });
+    }
+    clearPauseFields(entry);
+    if (had) pauseGate?.cancel(entry.taskId, outcome);
+  }
+
+  /**
+   * 闸门在 pre-step 真正命中并准备阻塞时回调：在 entry 锁内二次确认身份（token / attempt / 活会话 / 状态），
+   * 只有此刻才转入 paused。返回 false → 闸门撤销请求，不阻塞。
+   */
+  function confirmPauseBlocked(req: BackgroundPauseRequest, markBlocked: () => boolean): Promise<boolean> | boolean {
+    const entry = entries.get(req.target.taskId);
+    if (entry === undefined) return false;
+    return entry.lock((): boolean => {
+      const meta = entry.pauseMeta;
+      if (disposed || entry.terminal !== undefined || meta === undefined || entry.pauseToken !== req.token) {
+        clearPauseFields(entry);
+        return false;
+      }
+      const target = meta.target;
+      const sameChild = (target.childSessionId ?? "") === (entry.childSessionId ?? "");
+      const sameRun = target.childSessionId !== undefined || (target.runId ?? "") === (entry.runId ?? "");
+      // 幂等：并发 pre-step 命中已确认的同一暂停请求时直接放行阻塞。
+      if (entry.state === "paused" && entry.attempt === target.attempt && sameChild && sameRun) return true;
+      if (entry.state !== "interrupting" || entry.attempt !== target.attempt || !sameChild || !sameRun) {
+        clearPauseFields(entry);
+        return false;
+      }
+      if (entry.pauseTimer !== undefined) {
+        try {
+          clearTimeout(entry.pauseTimer);
+        } catch {
+          /* ignore */
+        }
+        entry.pauseTimer = undefined;
+      }
+      // 顺序关键：先在 entry 锁内把闸门切到 blocked（建立 deferred），再发布 paused / pause applied 事件。
+      // 事件监听者同步调用 resume 会排入 entry 锁；锁释放后 release() 立即看到 blocked 并成功放行一次。
+      if (!markBlocked()) {
+        clearPauseFields(entry);
+        return false;
+      }
+      emitState(entry, { state: "paused", previous: "interrupting", reason: "paused", attempt: entry.attempt });
+      entry.state = "paused";
+      entry.updatedAt = now();
+      entry.pauseApplied = true;
+      emitControl(entry, {
+        controlId: meta.controlId,
+        action: "pause",
+        stage: "applied",
+        actorSessionId: meta.actorSessionId,
+        directionVersion: meta.directionVersion,
+      });
+      return true;
+    });
+  }
+
+  /** pending（尚未真正阻塞）超时：撤销请求并回到 running，不让任务永久停在 interrupting。 */
+  function onPausePendingTimeout(entry: Entry, controlId: string): void {
+    void entry
+      .lock((): void => {
+        const meta = entry.pauseMeta;
+        if (entry.pauseToken !== controlId) return;
+        // 同一请求的定时器已触发：先丢弃定时器句柄；是否允许撤销只看当前仍为 pending 的同一 token。
+        entry.pauseTimer = undefined;
+        if (
+          meta === undefined ||
+          meta.controlId !== controlId ||
+          entry.terminal !== undefined ||
+          entry.state !== "interrupting" ||
+          (pauseGate?.statusOf(entry.taskId) ?? undefined) !== "pending"
+        ) {
+          // 迟到回调（已确认 paused / 已换绑 / 已结算 / 闸门已 blocked）：不得撤销暂停、不得发 rejected、不得放行旧步骤。
+          return;
+        }
+        clearPauseFields(entry);
+        pauseGate?.cancel(entry.taskId, "pending-timeout");
+        const message = "步骤边界暂停超时：子会话未在限定时间内到达步骤边界，已撤销暂停请求并回到 running";
+        emitControl(entry, {
+          controlId,
+          action: "pause",
+          stage: "rejected",
+          actorSessionId: meta.actorSessionId,
+          code: "CONFLICT",
+          message,
+          directionVersion: entry.directionVersion,
+        });
+        emitState(entry, { state: "running", previous: "interrupting", reason: "pause-timeout" });
+        entry.state = "running";
+        entry.updatedAt = now();
+      })
+      .catch(() => undefined);
+  }
 
   function warn(message: string): void {
     try {
@@ -852,8 +1064,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       entry.runningPublished = true;
       entry.lastRunningAttempt = entry.attempt;
     }
-    if (entry.state === "paused") {
-      // paused 只能 → running / cancelled；非 cancelled 终态前先恢复 running（仅理论路径）
+    if (entry.state === "paused" && terminal !== "cancelled") {
+      // paused 只能 → running / cancelled；非 cancelled 终态前先恢复 running（仅理论路径）；取消直接 paused → cancelled，不得桥接 running。
       emitState(entry, { state: "running", previous: "paused", attempt: entry.attempt, dispatchId: entry.dispatchId, reason: "terminal-settlement" });
       entry.state = "running";
     }
@@ -904,7 +1116,18 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     };
   }
 
+  /** 只清私有引用（重试 / 非 completed 终态 / 淘汰）；不置 revoked，后续合法完成仍可写入。 */
+  function clearResultRef(entry: Entry): void {
+    entry.resultRef = undefined;
+    entry.resultBinding = undefined;
+  }
+
   function removeEntry(taskId: string): void {
+    const entry = entries.get(taskId);
+    if (entry !== undefined) {
+      clearResultRef(entry);
+      invalidatePause(entry, "session-released");
+    }
     entries.delete(taskId);
   }
 
@@ -962,13 +1185,47 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     }
   }
 
+  /**
+   * 完整原文引用能否绑定到当前 entry（凭据初筛 / await 后复核 / 终态事件前复核共用）。
+   * 独立函数每次读取 entry 当前字段，不沿用调用方跨 await 获得的旧收窄。
+   */
+  function resultBindingAllowed(
+    entry: Entry,
+    taskId: string,
+    attempt: number,
+    dispatchId: string,
+    requireCompleted: boolean,
+  ): boolean {
+    if (disposed || entry.resultRevoked === true || entry.taskId !== taskId) return false;
+    if (entry.attempt !== attempt || entry.dispatchId !== dispatchId) return false;
+    return requireCompleted
+      ? entry.terminal === "completed" && entry.outcome === "completed"
+      : entry.terminal === undefined;
+  }
+
   /** 终态结算（调用方已持有 entry 锁）：只写一次终态并尽力发布事件。 */
-  function finalizeTerminal(entry: Entry, s: { state: BackgroundTerminalState; stopReason?: string; reason?: string }): void {
+  function finalizeTerminal(
+    entry: Entry,
+    s: { state: BackgroundTerminalState; stopReason?: string; reason?: string },
+    acceptedResult?: { readonly ref: BackgroundResultRef; readonly attempt: number; readonly dispatchId: string },
+  ): void {
     if (entry.terminal !== undefined) return;
+    invalidatePause(entry, "cancelled");
     const at = now();
     entry.terminal = s.state;
     // cancelled 不对应 outcome；其余终态 outcome === state。
     entry.outcome = s.state === "cancelled" ? undefined : s.state;
+    // 取消 / 失败 / 超时等非 completed 终态：不留可读原文引用。
+    if (s.state !== "completed") {
+      clearResultRef(entry);
+    } else if (
+      acceptedResult !== undefined &&
+      resultBindingAllowed(entry, entry.taskId, acceptedResult.attempt, acceptedResult.dispatchId, true)
+    ) {
+      // 必须在终态事件发布之前写入：订阅者在 completed 回调内同步 readResult 才能取到同一份引用。
+      entry.resultRef = acceptedResult.ref;
+      entry.resultBinding = { attempt: acceptedResult.attempt, dispatchId: acceptedResult.dispatchId };
+    }
     if (s.stopReason !== undefined) entry.stopReason = clipText(s.stopReason, 300);
     if (s.reason !== undefined) entry.reason = clipText(s.reason, 300);
     entry.terminalAt = at;
@@ -1113,6 +1370,25 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   async function bindAttempt(taskId: string, binding: BackgroundAttemptBinding): Promise<boolean> {
     const result = await withEntry(taskId, entry => {
       const attempt = Number.isInteger(binding.attempt) && binding.attempt >= 1 ? binding.attempt : entry.attempt;
+      // 重试 / 换派发：以本次绑定后的 dispatchId 比较；同 attempt 换 dispatchId 同样视为换绑。
+      const nextDispatch = nonEmpty(binding.dispatchId) ? binding.dispatchId : entry.dispatchId;
+      const dispatchChanged = (nextDispatch ?? "") !== (entry.dispatchId ?? "");
+      if (entry.pauseToken !== undefined || entry.pauseMeta !== undefined) {
+        const sameAttempt = attempt === entry.attempt;
+        const sameChild = !nonEmpty(binding.childSessionId) || binding.childSessionId === entry.childSessionId;
+        const sameRun = !nonEmpty(binding.runId) || entry.runId === undefined || binding.runId === entry.runId;
+        if (!sameAttempt || !sameChild || !sameRun || dispatchChanged) {
+          // 换 attempt / 换了子会话：旧请求作废、解除等待，interrupting 回滚到 running（不把新 attempt 误判 paused）。
+          invalidatePause(entry, "attempt-changed");
+          if (entry.state === "interrupting" || entry.state === "paused") {
+            emitState(entry, { state: "running", previous: entry.state, reason: "attempt-changed" });
+            entry.state = "running";
+            entry.updatedAt = now();
+          }
+        }
+      }
+      // 重试 / 换派发：旧 attempt 的原文引用立即作废（不留给新 attempt 读）。
+      if (attempt !== entry.attempt || dispatchChanged) clearResultRef(entry);
       entry.attempt = attempt;
       if (nonEmpty(binding.dispatchId)) entry.dispatchId = binding.dispatchId;
       if (nonEmpty(binding.childSessionId)) entry.childSessionId = binding.childSessionId;
@@ -1137,12 +1413,41 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return result === true;
   }
 
+  /**
+   * 校验带入结算的 ref 确实是本模块 registry 登记的冻结引用：读 offset===total 的空段不读盘；
+   * 伪造 / 非法 / 已失效一律丢弃（warn 只记事实，不记正文 / 路径）。
+   */
+  async function verifyFullResultRef(ref: unknown): Promise<BackgroundResultRef | undefined> {
+    if (typeof ref !== "object" || ref === null) return undefined;
+    const total = (ref as { total?: unknown }).total;
+    if (typeof total !== "number" || !Number.isInteger(total) || total < 0) return undefined;
+    try {
+      await readBackgroundResult(ref as BackgroundResultRef, total, 1);
+      return ref as BackgroundResultRef;
+    } catch {
+      warn("后台任务结算携带的完整原文引用无效，已丢弃（仅保留终态）。");
+      return undefined;
+    }
+  }
+
   async function settleTask(taskId: string, settlement: BackgroundTaskSettlement): Promise<boolean> {
     const entry = entries.get(taskId);
     if (entry === undefined) return false;
-    return await entry.lock(() => {
+    return await entry.lock(async () => {
       if (entry.terminal !== undefined) return false;
       if (!isBackgroundTerminalState(settlement.state)) return false;
+      // 旧 attempt / 旧 dispatch 的迟到结算不得覆盖当前绑定，也不得终结当前（可能已暂停的）attempt。
+      if (
+        settlement.attempt !== undefined &&
+        Number.isInteger(settlement.attempt) &&
+        settlement.attempt >= 1 &&
+        settlement.attempt !== entry.attempt
+      ) {
+        return false;
+      }
+      if (nonEmpty(settlement.dispatchId) && nonEmpty(entry.dispatchId) && settlement.dispatchId !== entry.dispatchId) {
+        return false;
+      }
       if (settlement.attempt !== undefined && Number.isInteger(settlement.attempt) && settlement.attempt >= 1) {
         entry.attempt = settlement.attempt;
       }
@@ -1158,14 +1463,48 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
           ...(nonEmpty(entry.runId) ? { runId: entry.runId } : {}),
         });
       }
+      // 完整原文凭据：仅「首次终态 + completed + task/attempt/dispatch 全部匹配当前绑定」才接受。
+      // 校验在 entry 锁内、finalize 之前 await；校验失败只丢弃引用，不影响终态结算。
+      let accepted: { readonly ref: BackgroundResultRef; readonly attempt: number; readonly dispatchId: string } | undefined;
+      const claim = settlement.fullResult;
+      if (
+        settlement.state === "completed" &&
+        claim !== undefined &&
+        claim !== null &&
+        typeof claim === "object" &&
+        claim.taskId === taskId &&
+        Number.isInteger(claim.attempt) &&
+        nonEmpty(claim.dispatchId) &&
+        resultBindingAllowed(entry, taskId, claim.attempt, claim.dispatchId, false)
+      ) {
+        const ref = await verifyFullResultRef(claim.ref);
+        // await 之后重新按 entry 当前字段复核：释放 / dispose / 撤销 / 绑定变化一律丢弃引用。
+        if (ref !== undefined && resultBindingAllowed(entry, taskId, claim.attempt, claim.dispatchId, false)) {
+          accepted = { ref, attempt: claim.attempt, dispatchId: claim.dispatchId };
+        }
+      }
       // B2：绝不伪造 dispatchId（原 "bg-<taskId>-1" 已移除）。没有真实 dispatchId 的终态只保留
       // 终态查询记录；仅「已绑定 jobId 且未派发即被取消」由 emitTerminalEvents 发 cancelled 终态事件
       // （省略 dispatchId，以 taskId 关联 —— S7）。
-      finalizeTerminal(entry, {
-        state: settlement.state,
-        ...(settlement.stopReason === undefined ? {} : { stopReason: settlement.stopReason }),
-        ...(settlement.reason === undefined ? {} : { reason: settlement.reason }),
-      });
+      finalizeTerminal(
+        entry,
+        {
+          state: settlement.state,
+          ...(settlement.stopReason === undefined ? {} : { stopReason: settlement.stopReason }),
+          ...(settlement.reason === undefined ? {} : { reason: settlement.reason }),
+        },
+        accepted,
+      );
+      // 引用已在 finalize 内、completed 终态事件发布前写入（订阅者可同步读取）。
+      // 事件回调可能同步释放 / dispose：撤销后不得保留绑定，此处按 entry 当前字段复核清理。
+      if (
+        accepted !== undefined &&
+        entry.resultBinding?.attempt === accepted.attempt &&
+        entry.resultBinding?.dispatchId === accepted.dispatchId &&
+        !resultBindingAllowed(entry, taskId, accepted.attempt, accepted.dispatchId, true)
+      ) {
+        clearResultRef(entry);
+      }
       return true;
     });
   }
@@ -1173,6 +1512,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   function discardTask(taskId: string, _reason?: string): boolean {
     const entry = entries.get(taskId);
     if (entry === undefined || entry.terminal !== undefined) return false;
+    invalidatePause(entry, "cancelled");
     entry.requestCancel = undefined;
     removeEntry(taskId);
     return true;
@@ -1207,6 +1547,36 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       out.push(snapshot(entry));
     }
     return out;
+  }
+
+  /**
+   * 读取已完成任务的最终原文分段：只认私有 Entry 持有的引用，不接受路径 / locator。
+   * - 仅 terminal === completed 且 outcome === completed、存在私有引用、绑定与当前 attempt/dispatchId 一致时可读；
+   * - 读后重验（不持锁等待，但期间被淘汰 / 释放 / dispose / 绑定变化 → 丢弃已读分段并返回 undefined）；
+   * - 不存在 / 未完成 / 引用已失效一律 undefined；非法分页 / 过期由 readBackgroundResult 抛错。
+   */
+  async function readResult(taskId: string, offset: number, limit: number): Promise<BackgroundResultSlice | undefined> {
+    if (typeof taskId !== "string" || taskId.length === 0) return undefined;
+    const entry = entries.get(taskId);
+    if (entry === undefined) return undefined;
+    const ref = entry.resultRef;
+    const binding = entry.resultBinding;
+    if (ref === undefined || binding === undefined) return undefined;
+    const readable = (): boolean =>
+      !disposed &&
+      entry.resultRevoked !== true &&
+      entries.get(taskId) === entry &&
+      entry.resultRef === ref &&
+      entry.resultBinding === binding &&
+      entry.terminal === "completed" &&
+      entry.outcome === "completed" &&
+      entry.attempt === binding.attempt &&
+      entry.dispatchId === binding.dispatchId;
+    if (!readable()) return undefined;
+    const slice = await readBackgroundResult(ref, offset, limit);
+    // 读后重验：失效（淘汰 / 释放 / dispose / 绑定变化 / 引用被清）不返回原文。
+    if (!readable()) return undefined;
+    return slice;
   }
 
   // ── 控制 API ────────────────────────────────────────────────────────────────
@@ -1556,6 +1926,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       }
       // 取消请求已发出：结算 cancelled（first-wins）。
       entry.cancelFailed = undefined;
+      // 只有确认取消成功才撤销暂停（pending 未生效的 pause 会补 rejected）；取消执行失败时保留原暂停/闸门/可恢复性。
+      invalidatePause(entry, "cancelled");
       // S3：成功取消的 applied 必须先于它触发的终态 state(cancelled) 发出：
       // 消费方按 accepted → applied → terminal 读事件；先发 terminal 会把迟到的 applied 当越序。
       emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
@@ -1605,6 +1977,81 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       };
       if (actor !== entry.ownerSessionId) return deny("UNAUTHORIZED", "控制指令只能由任务 owner 会话发出");
       if (entry.terminal !== undefined) return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      // ── 可选：步骤边界原地暂停（rc.4 同一活子会话；仅显式 stepPause.enabled 后启用） ──
+      // 不篡改原生探针；未显式接入时走下面完全不变的原生门控 + hostAdapters 路径。
+      if (stepPauseEnabled && pauseGate !== undefined) {
+        const wantedStep: BackgroundTaskState = action === "pause" ? "running" : "paused";
+        // 已真正暂停时再次 pause：幂等返回当前 paused 状态（不新建请求、不 kill）。
+        if (action === "pause" && entry.state === "paused") {
+          return {
+            kind: "done",
+            result: { ok: true, action, taskId, controlId: entry.pauseToken ?? controlId, state: "paused", directionVersion: entry.directionVersion, reason: "任务已在步骤边界暂停" },
+          };
+        }
+        if (entry.state === wantedStep) {
+          if (action === "pause") {
+            if (!nonEmpty(entry.childSessionId)) {
+              return deny("INVALID_STATE", "步骤边界暂停需要真实绑定的子会话（childSessionId 尚未绑定），无法原地暂停", { capability: "subagents.pauseResume" });
+            }
+            emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
+            emitState(entry, { state: "interrupting", previous: "running", reason: "pause-requested" });
+            entry.state = "interrupting";
+            entry.updatedAt = now();
+            const target: BackgroundPauseTarget = {
+              taskId,
+              jobId: entry.jobId,
+              ownerSessionId: entry.ownerSessionId,
+              attempt: entry.attempt,
+              ...(nonEmpty(entry.dispatchId) ? { dispatchId: entry.dispatchId } : {}),
+              ...(nonEmpty(entry.childSessionId) ? { childSessionId: entry.childSessionId } : {}),
+              ...(nonEmpty(entry.runId) ? { runId: entry.runId } : {}),
+            };
+            pauseGate.request(target, controlId);
+            entry.pauseToken = controlId;
+            entry.pauseMeta = { controlId, actorSessionId: actor, directionVersion: entry.directionVersion, target };
+            if (stepPauseTimeoutMs > 0) {
+              entry.pauseTimer = setTimeout(() => onPausePendingTimeout(entry, controlId), stepPauseTimeoutMs);
+              if (typeof (entry.pauseTimer as any)?.unref === "function") (entry.pauseTimer as any).unref();
+            }
+            // 锁内登记后立即返回 interrupting + pending（不等待真正阻塞、不 kill、不重派）。
+            return {
+              kind: "done",
+              result: {
+                ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion, pending: true,
+                reason: "pause 请求已登记：等待当前 attempt 的子会话到达下一步骤边界后原地暂停",
+              },
+            };
+          }
+          // resume：释放同一个 Promise，回到 running（终态不可回退已在上方 TERMINAL 拦截）。
+          if (!pauseGate.release(taskId)) {
+            return deny("INVALID_STATE", "任务当前没有等待恢复的步骤边界暂停请求", { capability: "subagents.pauseResume" });
+          }
+          clearPauseFields(entry);
+          emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
+          emitState(entry, { state: "running", previous: "paused", reason: "resumed" });
+          entry.state = "running";
+          entry.updatedAt = now();
+          emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
+          // stepPause 分支已在锁内完成释放与 app 回执：必须包成 done，绝不落到下面原生 adapter 分支（否则 phase.adapter is not a function 且重复 applied）。
+          return {
+            kind: "done",
+            result: { ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion },
+          };
+        }
+        // 状态不是 wantedStep：仍在 interrupting（已有 pending 请求）时给出明确 pending 语义，否则按 INVALID_STATE 拒绝。
+        if (entry.state === "interrupting" && entry.pauseToken !== undefined && entry.pauseMeta !== undefined) {
+          if (action === "pause") {
+            return {
+              kind: "done",
+              result: {
+                ok: true, action, taskId, controlId: entry.pauseToken, state: entry.state, directionVersion: entry.directionVersion, pending: true,
+                reason: "pause 请求已登记，等待子会话到达步骤边界（interrupting / pending）",
+              },
+            };
+          }
+          return deny("INVALID_STATE", "任务仍在等待到达步骤边界（interrupting / pending），尚未真正暂停，无法 resume", { capability: "subagents.pauseResume" });
+        }
+      }
       // ① 原生能力门控：rc.4 上 pause/resume 恒被拒（主因 subagents.pauseResume 缺失）。
       const denial = backgroundControlDenial(nativeReport(), action);
       if (denial !== undefined) return deny("CAPABILITY_UNAVAILABLE", denial.reason, { capability: denial.capability, fallback: denial.fallback });
@@ -1749,6 +2196,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     const reason = nonEmpty(releaseOptions.reason) ? releaseOptions.reason : "owner-released";
     const results: BackgroundControlResult[] = [];
     const targets = [...entries.values()].filter(entry => entry.ownerSessionId === owner);
+    // 释放：在途任务先立即吊销其引用资格（堵住「校验中 → 释放完成后写入」的竞态）。
+    for (const target of targets) {
+      target.resultRevoked = true;
+      clearResultRef(target);
+    }
     for (const target of targets) {
       if (target.terminal !== undefined) continue;
       if (target.jobId === undefined) {
@@ -1756,6 +2208,13 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         continue;
       }
       results.push(await cancel({ taskId: target.taskId, actorSessionId: owner, reason }));
+    }
+    // cancel 期间才结算完成 / 新登记的 entry 同样吊销：释放后不留可读原文。
+    for (const entry of entries.values()) {
+      if (entry.ownerSessionId === owner) {
+        entry.resultRevoked = true;
+        clearResultRef(entry);
+      }
     }
     if (releaseOptions.purgeTerminal === true) {
       for (const entry of [...entries.values()]) {
@@ -1794,7 +2253,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    pauseGate?.cancelAll("disposed");
     for (const entry of entries.values()) {
+      clearPauseFields(entry);
+      entry.resultRevoked = true;
+      clearResultRef(entry);
       const handler = entry.requestCancel;
       if (entry.terminal === undefined && handler !== undefined && nonEmpty(entry.jobId)) {
         try {
@@ -1826,6 +2289,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     get,
     findByJobId,
     list,
+    readResult,
     steer,
     cancel,
     pause,
@@ -1834,6 +2298,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     releaseSession,
     nativeReport,
     controlGate,
+    stepPauseGate: () => pauseGate,
+    preStepPauseHook: () => preStepHook,
     on,
     stats,
     dispose,

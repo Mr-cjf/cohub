@@ -17,11 +17,13 @@ import { createDelegateTool, buildAgentOptions } from "../src/delegate.ts";
 import type { SkillRouteConfig } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 let pass = 0;
 let fail = 0;
-function check(name: string, cond: boolean) {
-  console.log("  " + name + ": " + (cond ? "PASS" : "FAIL"));
+function check(name: string, cond: boolean, detail?: unknown) {
+  console.log("  " + name + ": " + (cond ? "PASS" : "FAIL")
+    + (!cond && detail !== undefined ? " ｜ 诊断: " + (typeof detail === "string" ? detail : JSON.stringify(detail)) : ""));
   if (cond) pass++; else fail++;
 }
 function group(title: string) {
@@ -101,17 +103,24 @@ async function runDelegate(options: CtxOptions & { routes: SkillRouteConfig[]; s
 /** 跑一次真实 delegate_batch 工具（子代理换成本地桩），回传返回文本 + 结构化事件包。 */
 async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; tasks: any[] }) {
   const { ctx, spawned } = makeStubCtx(options);
-  const envelopes: any[] = [];
+  const jobs = createBackgroundJobsFixture();
+  jobs.attachToContext(ctx);
   const tool: any = createDelegateBatchTool(ctx, () => options.routes, {});
-  const text: string = await tool.execute(
-    { tasks: options.tasks, background: false },
-    {
+  const submitted = await jobs.submit(
+    tool,
+    { tasks: options.tasks },
+    makeToolRunContext({
       agent: { id: "p-route-degrade", session: { header: makeSessionHeader({ delegationDepth: 0 }) } },
       signal: new AbortController().signal,
-      onBatchEvents: (envelope: any) => { envelopes.push(envelope); },
-    },
+    }),
   );
-  return { text, envelope: envelopes[0], spawns: spawned.length };
+  return {
+    text: submitted.text,
+    envelope: submitted.envelope,
+    submitted,
+    settleAll: () => jobs.settleAll(submitted),
+    spawns: () => spawned.length,
+  };
 }
 
 // ---- 用例 1：provider 未注册 → 可观测 + 走继承（不是失败） ----
@@ -214,12 +223,18 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
   check("delegate_batch route 未命中：结果条目无 degrade 字段",
     batchNoRoute.envelope?.results?.[0] !== undefined
     && batchNoRoute.envelope.results[0].degrade === undefined);
+  check("delegate_batch route 未命中：提交条目为 submitted",
+    batchNoRoute.envelope?.results?.[0]?.status === "submitted");
+  const [noRouteOutcome] = await batchNoRoute.settleAll();
+  check("delegate_batch route 未命中：job 最终 completed 且无降级提示",
+    noRouteOutcome?.status === "completed" && noRouteOutcome?.result === "OK"
+    && !String(noRouteOutcome?.result ?? "").includes("降级提示"), noRouteOutcome);
 }
 
 // ---- 用例 6：delegate_batch 每 task 独立槽，不跨 task 串味 ----
 {
   group("用例 6：delegate_batch 两个 task 各触发一种降级，互不污染");
-  const { text, envelope, spawns } = await runBatch({
+  const { text, envelope, spawns, settleAll } = await runBatch({
     providers: ["tokenproto"],
     models: { tokenproto: ["deepseek-v4-flash"] },
     routes: [
@@ -232,17 +247,22 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
     ],
   });
   const results: any[] = envelope?.results ?? [];
-  check("两个 task 都被 spawn（降级不阻断派发）", spawns === 2);
   check("批级降级段按 taskId 标注", text.includes("t-missing 路由 provider 未注册")
     && text.includes("t-fallback 路由未配置 model"));
+  check("两个 task 都先提交为独立后台 job（降级不阻断提交）",
+    results.length === 2 && results.every((entry) => entry?.status === "submitted" && typeof entry?.jobId === "string"));
   check("t-missing 条目 degrade 含「未注册」", String(results[0]?.degrade ?? "").includes("未注册"));
   check("t-missing 条目 degrade 不含「回退」（不串味）",
     !String(results[0]?.degrade ?? "").includes("回退"));
   check("t-fallback 条目 degrade 含「回退」", String(results[1]?.degrade ?? "").includes("回退"));
   check("t-fallback 条目 degrade 不含「未注册」（不串味）",
     !String(results[1]?.degrade ?? "").includes("未注册"));
-  check("两个 task 均 completed（降级不改变成败判定）",
-    results[0]?.status === "completed" && results[1]?.status === "completed");
+  const outcomes = await settleAll();
+  check("两个 task 都被 spawn（降级不阻断 job 运行）", spawns() === 2);
+  check("两个 job 均 completed，最终结果都以子代理正文 OK 开头（降级不改变成败判定）",
+    outcomes.length === 2 && outcomes.every((outcome) => outcome.status === "completed"
+      && String(outcome.result ?? "").startsWith("OK")),
+    outcomes);
 }
 
 console.log("");
