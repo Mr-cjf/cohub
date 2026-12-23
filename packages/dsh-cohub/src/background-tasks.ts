@@ -13,10 +13,11 @@
  *   - cancel 先进入 interrupting，外部取消（requestCancel / jobs.kill）的返回被检查：
  *     抛错 / 异步失败 / 返回 ok:false → 不结算终态，记 cancelFailed 保留 interrupting（可再次 cancel），
  *     返回 ok:false + CONFLICT + stillActive:true；返回 already-finished → 按实际终态结算
- *     （结果里的 jobStatus 或 jobs.get 映射），绝不谎称 cancelled。
- *   - steer 受理时 directionVersion 递增；只有在已有更新方向受理时才返回 STALE_DIRECTION
- *     （串行化后不会因并发 steer 出现）；锁外发送期间若任务终态，返回 TERMINAL 并在拒因写明
- *     「消息可能已送达，仅结果作废」。
+ *     （结果里的 jobStatus 或 jobs.get(jobId, actor) 映射；查不到可识别终态时保守保留
+ *     interrupting 并报告 CONFLICT，绝不把未知当 failed），绝不谎称 cancelled。
+ *   - steer 只有投递成功才递增 directionVersion（失败不增，不出现「版本已增但无 accepted」）；
+ *     只有在已有更新方向受理时才返回 STALE_DIRECTION（串行化后不会因并发 steer 出现）；
+ *     锁外发送期间若任务终态，返回 TERMINAL 并在拒因写明「消息可能已送达，仅结果作废」。
  *   - 绝不伪造 dispatchId：只有真实绑定（bindAttempt / settleTask 的 dispatchId）才发布
  *     task-created / state 事件；无真实 dispatchId 的取消只发 cancelled 终态事件（省略 dispatchId，
  *     以 taskId 关联，S7）；其它无真实绑定的终态只保留查询记录（B2）。
@@ -35,6 +36,7 @@
  * `ctx.get(COHUB_BACKGROUND_TASKS_SERVICE)` 拿到服务，并用 `on()` 订阅事件。
  */
 import {
+  BACKGROUND_CONTROL_REJECT_CODES,
   BACKGROUND_EVENT_CONTROL,
   BACKGROUND_EVENT_STATE,
   BACKGROUND_EVENT_TASK_CREATED,
@@ -237,6 +239,8 @@ export interface BackgroundCancelFailure {
   readonly controlId: string;
   readonly message: string;
   readonly at: number;
+  /** 取消执行器抛错时的原始原生错误码（如 JOB_FOREIGN_SESSION）；供诊断与重试判断，不改变拒绝码集合。 */
+  readonly code?: string;
 }
 
 export interface BackgroundTaskSnapshot {
@@ -292,6 +296,8 @@ export interface BackgroundControlResult {
   readonly taskId: string;
   readonly controlId: string;
   readonly code?: BackgroundControlRejectCode;
+  /** 原生错误码（如 UNAUTHORIZED / JOB_FOREIGN_SESSION）；与 code 并存，保留原始失败类别。 */
+  readonly errorCode?: string;
   readonly reason?: string;
   readonly capability?: NativeCapabilityId;
   readonly fallback?: string;
@@ -370,9 +376,14 @@ export interface BackgroundTaskRegistryOptions {
   /** 注入原生发送实现；缺省从 ctx 解析 subagents.sendMessage。 */
   readonly sendMessage?: (input: {
     readonly sender: string;
+    /** 已解析出的 live Agent 对象（原生 sendMessage 的 sender 契约）；解析失败时不提供。 */
+    readonly senderAgent?: unknown;
     readonly targetSessionId: string;
     readonly message: string;
-    readonly signal?: AbortSignal;
+    /** 原生 ContentBlock[]：单条 text block。 */
+    readonly content: readonly { readonly type: "text"; readonly text: string }[];
+    /** 真实 AbortSignal（调用方缺省时为永不自取消的哨兵）。 */
+    readonly signal: AbortSignal;
   }) => unknown | Promise<unknown>;
   readonly hostAdapters?: BackgroundHostAdapters;
   readonly maxTerminalPerOwner?: number;
@@ -429,6 +440,9 @@ function nextId(prefix: string, at: number): string {
   idCounter += 1;
   return prefix + "-" + at.toString(36) + "-" + idCounter.toString(36);
 }
+
+/** 调用方未提供 AbortSignal 时的哨兵：真实 AbortSignal 实例（原生 options.signal.throwIfAborted() 需要）。 */
+const NEVER_ABORT_SIGNAL: AbortSignal = new AbortController().signal;
 
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -566,6 +580,63 @@ export function getFallbackBackgroundRegistry(
   });
   if (key !== undefined) FALLBACK_BACKGROUND_REGISTRIES.set(key, registry);
   return registry;
+}
+
+interface CancelDispatchOutcome {
+  readonly kind: "requested" | "already-finished" | "failed";
+  readonly message?: string;
+  readonly jobStatus?: string;
+  /** 抛错时带上的原生错误码（JOB_FOREIGN_SESSION 等），仅用于如实报告。 */
+  readonly errorCode?: string;
+}
+
+/**
+ * S1：解释提交方 requestCancel / 原生 jobs.kill 的返回值（宽松兼容旧契约的 void）。
+ * 该判定是「是否已请求取消」的单一事实源：控制表用它结算，提交方用它决定是否 abort 本地运行体。
+ */
+function interpretCancelOutcome(returned: unknown): CancelDispatchOutcome {
+  if (returned === null || returned === undefined) return { kind: "requested" };
+  if (typeof returned === "string") {
+    return returned === "already-finished" ? { kind: "already-finished" } : { kind: "requested" };
+  }
+  if (typeof returned === "object") {
+    const record = returned as Record<string, unknown>;
+    const status = typeof record.status === "string" ? record.status : undefined;
+    const jobStatus = nonEmpty(record.jobStatus)
+      ? record.jobStatus
+      : nonEmpty(record.jobState)
+        ? record.jobState
+        : undefined;
+    if (status === "already-finished" || record.alreadyFinished === true) {
+      return { kind: "already-finished", ...(jobStatus === undefined ? {} : { jobStatus }) };
+    }
+    if (record.ok === false || status === "failed" || status === "error") {
+      const message = nonEmpty(record.message)
+        ? record.message
+        : nonEmpty(record.detail)
+          ? record.detail
+          : nonEmpty(record.error)
+            ? record.error
+            : "取消执行器返回失败";
+      return {
+        kind: "failed",
+        message: clipText(message, 300),
+        ...(nonEmpty(record.code) ? { errorCode: record.code } : {}),
+      };
+    }
+    // 宽松：旧契约的 { ok: true } / { status: "killed" } / { jobId, status: "requested" } 等均视为已请求取消。
+    return { kind: "requested" };
+  }
+  // number / boolean 等（例如 handler 内 Array.push 的返回值）→ 视为已请求取消。
+  return { kind: "requested" };
+}
+
+/**
+ * 提交方（delegate / delegate_batch 的 requestCancel）用：只有「已请求取消」才应 abort 本地运行体。
+ * already-finished / 明确失败时任务仍在原生侧运行或已自然结束，abort 会造成终态与返回值不一致。
+ */
+export function isCancelRequested(returned: unknown): boolean {
+  return interpretCancelOutcome(returned).kind === "requested";
 }
 
 export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOptions = {}): BackgroundTasksService {
@@ -968,9 +1039,39 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return entry.lock(() => fn(entry));
   }
 
-  async function dispatchSend(sender: string, target: string, message: string, signal?: AbortSignal): Promise<unknown> {
+  /**
+   * 原生 sendMessage 的 sender 必须是 live Agent 对象（manager.rootOf 以 `ctx.agents.get(caller.id) === caller`
+   * 校验，字符串或失效会话都会被判 UNAUTHORIZED）。这里按 actor 会话 id 取回真实 Agent；取不到则明确失败。
+   */
+  function resolveLiveSender(sessionId: string): any {
+    if (!nonEmpty(sessionId)) return undefined;
+    const agents: any = resolveService("agents");
+    if (agents === null || agents === undefined || typeof agents.get !== "function") return undefined;
+    try {
+      const agent = agents.get(sessionId);
+      return agent === null || agent === undefined ? undefined : agent;
+    } catch (error) {
+      warn("[cohub background-tasks] agents.get 抛错，按发送方不可用处理：" + describeError(error));
+      return undefined;
+    }
+  }
+
+  async function dispatchSend(senderId: string, target: string, message: string, signal?: AbortSignal): Promise<unknown> {
+    // rc.4 原生契约：content 是 ContentBlock[]，options.signal 必填（首行 signal.throwIfAborted()）。
+    const content = [{ type: "text" as const, text: message }];
+    const usableSignal =
+      signal !== undefined && typeof (signal as any)?.aborted === "boolean" && typeof (signal as any)?.throwIfAborted === "function";
+    const effectiveSignal: AbortSignal = usableSignal ? signal! : NEVER_ABORT_SIGNAL;
+    const senderAgent = resolveLiveSender(senderId);
     if (typeof options.sendMessage === "function") {
-      return await options.sendMessage({ sender, targetSessionId: target, message, ...(signal === undefined ? {} : { signal }) });
+      return await options.sendMessage({
+        sender: senderId,
+        ...(senderAgent === undefined ? {} : { senderAgent }),
+        targetSessionId: target,
+        message,
+        content,
+        signal: effectiveSignal,
+      });
     }
     const subagents: any = resolveService("subagents");
     const send = subagents?.sendMessage;
@@ -979,7 +1080,16 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       error.capabilityUnavailable = true;
       throw error;
     }
-    return await send.call(subagents, sender, target, message, signal === undefined ? {} : { signal });
+    if (senderAgent === undefined) {
+      const error: any = new Error(
+        "原生 subagents.sendMessage 需要活着的发送方 Agent：agents 注册表里找不到会话 " + senderId +
+        "（sender 必须是 live Agent，字符串或已失效会话会被 rootOf 判为越权）",
+      );
+      error.code = "UNAUTHORIZED";
+      error.senderUnavailable = true;
+      throw error;
+    }
+    return await send.call(subagents, senderAgent, target, content, { signal: effectiveSignal });
   }
 
   function extractMessageId(returned: unknown): string | undefined {
@@ -1221,9 +1331,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         return deny("INVALID_STATE", "任务当前状态为 " + entry.state + "，尚不能 steer（需要已绑定子代理会话的 running 任务）");
       }
       if (typeof input.message !== "string" || input.message.trim().length === 0) return deny("CONFLICT", "steer 需要非空 message");
-      // 新方向受理：directionVersion 递增（旧方向随后返回的结果一律 STALE_DIRECTION）。
-      entry.directionVersion += 1;
-      entry.updatedAt = now();
+      // accepted 先发（基线 directionVersion）：版本只在锁外投递成功后递增，失败不增、不回滚。
       emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
       return { kind: "proceed", directionVersion: entry.directionVersion, target: entry.childSessionId, actor, message: input.message };
     });
@@ -1244,13 +1352,14 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       const reject = (
         code: BackgroundControlRejectCode,
         reason: string,
-        extra: { capability?: NativeCapabilityId; fallback?: string } = {},
+        extra: { capability?: NativeCapabilityId; fallback?: string; errorCode?: string } = {},
       ): BackgroundControlResult => {
         emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message: reason, directionVersion: entry.directionVersion });
         return {
           ok: false, action, taskId, controlId, code, reason, state: entry.state, directionVersion: entry.directionVersion,
           ...(extra.capability === undefined ? {} : { capability: extra.capability }),
           ...(extra.fallback === undefined ? {} : { fallback: extra.fallback }),
+          ...(extra.errorCode === undefined ? {} : { errorCode: extra.errorCode }),
         };
       };
       if (entry.terminal !== undefined) {
@@ -1261,12 +1370,24 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         return reject("STALE_DIRECTION", "已有更新的 steer 方向受理（当前 directionVersion=" + entry.directionVersion + "）；消息可能已送达子代理 inbox，仅结果作废");
       }
       if (!sent) {
-        const reason = "原生 subagents.sendMessage 调用失败：" + describeError(sendError);
+        const nativeCode =
+          typeof (sendError as any)?.code === "string" && (sendError as any).code.length > 0 ? ((sendError as any).code as string) : undefined;
+        const reason =
+          "原生 subagents.sendMessage 调用失败：" + describeError(sendError) +
+          (nativeCode === undefined ? "" : "（原生错误码 " + nativeCode + "）");
+        // 透传原生错误码（UNAUTHORIZED 等属于控制拒绝码集合的）；其它原生码保留在 errorCode，拒绝码用 CONFLICT。
+        const passthrough = nativeCode !== undefined && (BACKGROUND_CONTROL_REJECT_CODES as readonly string[]).includes(nativeCode)
+          ? (nativeCode as BackgroundControlRejectCode)
+          : undefined;
+        const extra = { ...(nativeCode === undefined ? {} : { errorCode: nativeCode }) };
         if ((sendError as any)?.capabilityUnavailable === true) {
-          return reject("CAPABILITY_UNAVAILABLE", reason, { capability: "subagents.sendMessage" });
+          return reject("CAPABILITY_UNAVAILABLE", reason, { capability: "subagents.sendMessage", ...extra });
         }
-        return reject("CONFLICT", reason);
+        return reject(passthrough ?? "CONFLICT", reason, extra);
       }
+      // 投递成功才推进方向版本：此前版本保持基线，失败路径不会出现「版本已增但无 applied」。
+      entry.directionVersion = phase.directionVersion + 1;
+      entry.updatedAt = now();
       emitControl(entry, {
         controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion,
         ...(messageId === undefined ? {} : { message: "inbox messageId=" + clipText(messageId, 80) }),
@@ -1276,46 +1397,6 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         ...(messageId === undefined ? {} : { messageId }),
       };
     });
-  }
-
-  interface CancelDispatchOutcome {
-    readonly kind: "requested" | "already-finished" | "failed";
-    readonly message?: string;
-    readonly jobStatus?: string;
-  }
-
-  /** S1：解释提交方 requestCancel / 原生 jobs.kill 的返回值（宽松兼容旧契约的 void）。 */
-  function interpretCancelOutcome(returned: unknown): CancelDispatchOutcome {
-    if (returned === null || returned === undefined) return { kind: "requested" };
-    if (typeof returned === "string") {
-      return returned === "already-finished" ? { kind: "already-finished" } : { kind: "requested" };
-    }
-    if (typeof returned === "object") {
-      const record = returned as Record<string, unknown>;
-      const status = typeof record.status === "string" ? record.status : undefined;
-      const jobStatus = nonEmpty(record.jobStatus)
-        ? record.jobStatus
-        : nonEmpty(record.jobState)
-          ? record.jobState
-          : undefined;
-      if (status === "already-finished" || record.alreadyFinished === true) {
-        return { kind: "already-finished", ...(jobStatus === undefined ? {} : { jobStatus }) };
-      }
-      if (record.ok === false || status === "failed" || status === "error") {
-        const message = nonEmpty(record.message)
-          ? record.message
-          : nonEmpty(record.detail)
-            ? record.detail
-            : nonEmpty(record.error)
-              ? record.error
-              : "取消执行器返回失败";
-        return { kind: "failed", message: clipText(message, 300) };
-      }
-      // 宽松：旧契约的 { ok: true } / { status: "killed" } / { jobId, status: "requested" } 等均视为已请求取消。
-      return { kind: "requested" };
-    }
-    // number / boolean 等（例如 handler 内 Array.push 的返回值）→ 视为已请求取消。
-    return { kind: "requested" };
   }
 
   function mapJobStatusToTerminal(status: unknown): BackgroundTerminalState | undefined {
@@ -1329,29 +1410,53 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return undefined;
   }
 
-  /** S1：already-finished 时按实际终态结算（结果里的 jobStatus 优先，其次宿主 jobs.get；未知时按 failed）。 */
-  function resolveAlreadyFinishedTerminal(jobId: string, hinted?: string): BackgroundTerminalState {
+  type AlreadyFinishedTerminalResolution =
+    | { readonly kind: "resolved"; readonly state: BackgroundTerminalState }
+    | { readonly kind: "unknown"; readonly message: string; readonly errorCode?: string };
+
+  /**
+   * S1：already-finished 时按实际终态结算（结果里的 jobStatus 优先，其次宿主 jobs.get(jobId, actor)）。
+   * 原生 jobs.get(id, caller?) 带 owner 围栏（job.owner.id !== caller → JOB_FOREIGN_SESSION），
+   * 必须以 actor（任务 owner 会话）作 caller，否则 owned job 会被误判越权并吞成未知。
+   * 拿不到可识别终态时返回 unknown（附实际错误与原生错误码），绝不把未知默认映射成 failed。
+   */
+  function resolveAlreadyFinishedTerminal(jobId: string, actor: string, hinted?: string): AlreadyFinishedTerminalResolution {
     const fromHint = mapJobStatusToTerminal(hinted);
-    if (fromHint !== undefined) return fromHint;
-    let actual: unknown;
+    if (fromHint !== undefined) return { kind: "resolved", state: fromHint };
+    let view: unknown;
     try {
       const jobsService: any = resolveService("jobs");
-      if (typeof jobsService?.get === "function") {
-        const view = jobsService.get(jobId);
-        if (typeof view === "string") {
-          actual = view;
-        } else if (view !== null && view !== undefined && typeof view === "object") {
-          const record = view as Record<string, unknown>;
-          actual = record.status ?? record.state;
-          if (actual === undefined && record.outcome !== null && typeof record.outcome === "object") {
-            actual = (record.outcome as Record<string, unknown>).status;
-          }
-        }
+      if (typeof jobsService?.get !== "function") {
+        return { kind: "unknown", message: "宿主 jobs.get 不可用，无法确认任务实际终态" };
       }
-    } catch {
-      actual = undefined;
+      view = jobsService.get(jobId, actor);
+    } catch (error) {
+      const rawCode = (error as any)?.code;
+      const errorCode = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
+      return {
+        kind: "unknown",
+        message: describeError(error),
+        ...(errorCode === undefined ? {} : { errorCode }),
+      };
     }
-    return mapJobStatusToTerminal(actual) ?? "failed";
+    let actual: unknown;
+    if (typeof view === "string") {
+      actual = view;
+    } else if (view !== null && view !== undefined && typeof view === "object") {
+      const record = view as Record<string, unknown>;
+      actual = record.status ?? record.state;
+      if (actual === undefined && record.outcome !== null && typeof record.outcome === "object") {
+        actual = (record.outcome as Record<string, unknown>).status;
+      }
+    }
+    const state = mapJobStatusToTerminal(actual);
+    if (state === undefined) {
+      return {
+        kind: "unknown",
+        message: "宿主 jobs.get 未返回可识别的终态（" + (actual === undefined ? "undefined" : String(actual)) + "）",
+      };
+    }
+    return { kind: "resolved", state };
   }
 
   async function cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult> {
@@ -1434,26 +1539,33 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         returned = phase.handler({ taskId, jobId: phase.jobId, reason, actorSessionId: actor });
       } else {
         const jobsService: any = resolveService("jobs");
-        returned = jobsService.kill(phase.jobId);
+        // 原生 jobs.kill(id, caller?) 带 owner 围栏（job.owner.id !== caller → JOB_FOREIGN_SESSION）：
+        // 这里 actor 已通过 owner 校验，必须以它作 caller，否则原生必判越权。
+        returned = jobsService.kill(phase.jobId, actor);
       }
       if (returned !== null && returned !== undefined && typeof (returned as any).then === "function") {
         returned = await returned;
       }
       dispatch = interpretCancelOutcome(returned);
     } catch (error) {
-      dispatch = { kind: "failed", message: describeError(error) };
+      dispatch = {
+        kind: "failed",
+        message: describeError(error),
+        ...(typeof (error as any)?.code === "string" && (error as any).code.length > 0 ? { errorCode: (error as any).code as string } : {}),
+      };
     }
 
     return await entry.lock((): BackgroundControlResult => {
       const reject = (
         code: BackgroundControlRejectCode,
         message: string,
-        extra: { stillActive?: boolean } = {},
+        extra: { stillActive?: boolean; errorCode?: string } = {},
       ): BackgroundControlResult => {
         emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message, directionVersion: entry.directionVersion });
         return {
           ok: false, action, taskId, controlId, code, reason: message, state: entry.state, directionVersion: entry.directionVersion,
-          ...extra,
+          ...(extra.stillActive === undefined ? {} : { stillActive: extra.stillActive }),
+          ...(extra.errorCode === undefined ? {} : { errorCode: extra.errorCode }),
         };
       };
       if (entry.terminal !== undefined) {
@@ -1464,20 +1576,36 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         // S1：取消失败 → 不结算终态，保留 interrupting，记录 cancelFailed，允许再次 cancel。
         const at = now();
         const detail = clipText(dispatch.message ?? "取消执行器失败", 300);
-        entry.cancelFailed = { controlId, message: detail, at };
+        entry.cancelFailed = { controlId, message: detail, at, ...(dispatch.errorCode === undefined ? {} : { code: dispatch.errorCode }) };
         entry.updatedAt = at;
         return reject(
           "CONFLICT",
-          "取消失败：" + detail + "；任务可能仍在运行（当前状态 " + entry.state + "），可再次 cancel",
-          { stillActive: true },
+          "取消失败：" + detail + (dispatch.errorCode === undefined ? "" : "（原生错误码 " + dispatch.errorCode + "）") +
+            "；任务可能仍在运行（当前状态 " + entry.state + "），可再次 cancel",
+          { stillActive: true, ...(dispatch.errorCode === undefined ? {} : { errorCode: dispatch.errorCode }) },
         );
       }
       if (dispatch.kind === "already-finished") {
-        // S1：job 已自然结束 → 按实际终态结算（绝不谎称 cancelled）。
-        const actual = resolveAlreadyFinishedTerminal(phase.jobId, dispatch.jobStatus);
-        entry.cancelFailed = undefined;
-        finalizeTerminal(entry, { state: actual, reason: "cancel: job already finished（" + actual + "）" });
-        return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + actual + " 结算，未取消");
+        // S1：job 已自然结束 → 按实际终态结算（绝不谎称 cancelled，也不把未知默认当 failed）。
+        const resolution = resolveAlreadyFinishedTerminal(phase.jobId, actor, dispatch.jobStatus);
+        if (resolution.kind === "resolved") {
+          entry.cancelFailed = undefined;
+          finalizeTerminal(entry, { state: resolution.state, reason: "cancel: job already finished（" + resolution.state + "）" });
+          return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + resolution.state + " 结算，未取消");
+        }
+        // 拿不到实际终态：按实际错误保守处理——不结算终态，记 cancelFailed，保留 interrupting，
+        // 等待自然结算或再次 cancel；绝不把未知映射成 failed。
+        const at = now();
+        const detail = clipText(resolution.message.length > 0 ? resolution.message : "无法确认任务实际终态", 300);
+        entry.cancelFailed = { controlId, message: detail, at, ...(resolution.errorCode === undefined ? {} : { code: resolution.errorCode }) };
+        entry.updatedAt = at;
+        return reject(
+          "CONFLICT",
+          "取消失败：job 已结束（already-finished），但无法确认实际终态：" + detail +
+            (resolution.errorCode === undefined ? "" : "（原生错误码 " + resolution.errorCode + "）") +
+            "；未结算终态（当前状态 " + entry.state + "），不把未知当作 failed，可再次 cancel 或等待自然结算",
+          { stillActive: true, ...(resolution.errorCode === undefined ? {} : { errorCode: resolution.errorCode }) },
+        );
       }
       // 取消请求已发出：结算 cancelled（first-wins）。
       entry.cancelFailed = undefined;

@@ -76,13 +76,20 @@ const hostCtx: any = {
   },
 };
 
-function makeNativeCtx(): { ctx: any; sends: any[]; kills: any[] } {
+function makeNativeCtx(): { ctx: any; sends: any[]; kills: any[]; killCallers: string[]; agentsSeen: any[]; sendSignals: any[] } {
   const sends: any[] = [];
   const kills: any[] = [];
+  const killCallers: string[] = [];
+  const agentsSeen: any[] = [];
+  const sendSignals: any[] = [];
   const services: any = {
     subagents: {
-      async sendMessage(sender: string, target: string, message: string, _opts?: any) {
-        sends.push({ sender, target, message });
+      // 与原生 dsh-subagent 0.3.0 契约一致：sender 必须是 Agent 对象、content 是 ContentBlock[]、
+      // options.signal 必填。这里记录原始值以便断言 cohub 没有退回字符串调用。
+      async sendMessage(sender: any, target: string, content: any, opts?: any) {
+        agentsSeen.push(sender);
+        sendSignals.push(opts?.signal);
+        sends.push({ sender: typeof sender === "string" ? sender : sender?.id, target, message: content?.[0]?.text });
         return "msg-" + sends.length;
       },
       interrupt() {
@@ -90,8 +97,9 @@ function makeNativeCtx(): { ctx: any; sends: any[]; kills: any[] } {
       },
     },
     jobs: {
-      async kill(jobId: string) {
+      async kill(jobId: string, caller?: string) {
         kills.push(jobId);
+        killCallers.push(caller as string);
         return true;
       },
       start() {
@@ -99,8 +107,9 @@ function makeNativeCtx(): { ctx: any; sends: any[]; kills: any[] } {
       },
     },
   };
-  const ctx: any = { get: (name: string) => services[name] };
-  return { ctx, sends, kills };
+  // 原生 subagents.sendMessage 的 rootOf 需要 ctx.agents.get(id) === sender，故必须提供 agents 注册表。
+  const ctx: any = { get: (name: string) => (name === "agents" ? agentsRegistry : services[name]) };
+  return { ctx, sends, kills, killCallers, agentsSeen, sendSignals };
 }
 
 function world(): { env: any; registry: any } {
@@ -475,6 +484,12 @@ group("G4 真实 registry：steer 成功投递 / 归属 / 拒码 / 终态文案"
   check("steer 成功 state=running、directionVersion 递增、controlId/messageId 原样", r.state === "running" && r.directionVersion === 2 && typeof r.controlId === "string" && r.messageId === "msg-1", JSON.stringify(r));
   check("steer 返回 callerSessionId/authorizedAs", r.callerSessionId === "sess-lead" && r.authorizedAs === "owner");
   check("steer 实际投递：sender=owner、target=childSessionId、message 原样", w.env.sends.length === 1 && same(w.env.sends[0], { sender: "sess-lead", target: "child-job-1", message: "请改为先跑单测" }), JSON.stringify(w.env.sends));
+  // 缺陷 1 回归：原生 sendMessage 的 sender 必须是 live Agent 对象（rootOf 校验），不能退化为 sessionId 字符串。
+  check(
+    "steer 投递的 sender 是 live Agent 对象、content 为 [{type:'text'}]、options.signal 是 AbortSignal",
+    w.env.agentsSeen.length === 1 && w.env.agentsSeen[0] === liveAgents.get("sess-lead") && w.env.sendSignals.every((signal: any) => signal instanceof AbortSignal),
+    JSON.stringify({ senders: w.env.agentsSeen.map((agent: any) => agent?.id), signals: w.env.sendSignals.map((signal: any) => String(signal)) }),
+  );
   let cur: any = w.registry.get(t1.taskId);
   check("steer 不改变任务生命周期状态，只推进方向版本", cur.state === "running" && cur.directionVersion === 2 && cur.terminal === false);
   r = await call(tool, lead, { action: "steer", jobId: "job-1", message: "第二条方向" });
@@ -575,6 +590,8 @@ group("G6 真实 registry：单任务 cancel（成功 / 定位 / 越权 / 终态
   r = await call(tool, lead, { action: "cancel", jobId: "job-2" });
   check("按 jobId cancel 成功", r.ok === true && r.cancelled === true && r.taskId === t2.taskId && r.jobId === "job-2" && r.state === "cancelled" && r.terminal === true, JSON.stringify(r));
   check("jobs.kill 记录 job-2", same(w.env.kills, ["job-1", "job-2"]));
+  // 缺陷 2 回归：原生 jobs.kill(id, caller) 带 owner 围栏，caller 必须是任务 owner session id。
+  check("jobs.kill 的 caller 均为任务 owner", same(w.env.killCallers, ["sess-lead", "sess-lead"]), JSON.stringify(w.env.killCallers));
   r = await call(tool, lead, { action: "cancel", taskId: t1.taskId });
   check("重复 cancel 已终态任务→TERMINAL 且不改写终态", r.ok === false && r.cancelled === false && r.code === "TERMINAL" && r.state === "cancelled" && r.terminal === true && r.taskId === t1.taskId, JSON.stringify(r));
   check("重复 cancel 不再调用 jobs.kill", same(w.env.kills, ["job-1", "job-2"]));
@@ -585,6 +602,7 @@ group("G6 真实 registry：单任务 cancel（成功 / 定位 / 越权 / 终态
   r = await call(tool, parent, { action: "cancel", taskId: tA.taskId, reason: "祖先决定取消" });
   check("存活祖先可单任务取消（authorizedAs=ancestor）", r.ok === true && r.cancelled === true && r.authorizedAs === "ancestor" && r.callerSessionId === "sess-parent" && r.state === "cancelled" && r.terminal === true, JSON.stringify(r));
   check("祖先取消仍以任务 owner 为服务 actor（jobs.kill 生效）", w.env.kills.includes("job-7") && w.registry.get(tA.taskId).state === "cancelled");
+  check("祖先取消以 owner sess-owner 作 jobs.kill caller", same(w.env.killCallers, ["sess-lead", "sess-lead", "sess-owner"]), JSON.stringify(w.env.killCallers));
 
   const t3 = await spawn(w.registry, "sess-lead", "job-3");
   const killsBefore = w.env.kills.length;

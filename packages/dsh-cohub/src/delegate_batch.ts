@@ -8,6 +8,7 @@ import { formatBackgroundBatchNotice } from "./background-notice.ts";
 import {
   decideBackgroundMode,
   getFallbackBackgroundRegistry,
+  isCancelRequested,
   type BackgroundAttemptBinding,
   type BackgroundTasksService,
 } from "./background-tasks.ts";
@@ -1264,18 +1265,28 @@ export function createDelegateBatchTool(
         batchId: bgBatchId,
         ...(typeof officeRootSessionId === "string" && officeRootSessionId.length > 0 ? { rootSessionId: officeRootSessionId } : {}),
         requestCancel: (info) => {
-          // S1：把 jobs.kill 的返回值/异常原样交给控制表解释（见 delegate.ts 同款注释）；
-          // 本地运行体无论如何都 abort。
+          // S1：把 jobs.kill 的返回值/异常原样交给控制表解释（见 delegate.ts 同款注释）。
+          // 原生 jobs.kill(id, caller?) 带 owner 围栏：caller 必须是任务 owner（= actor），否则 JOB_FOREIGN_SESSION。
+          // 只有「已请求取消」才 abort 本地运行体；kill 明确失败/已结束时不 abort，保证返回结果与最终终态一致。
+          const killFn = (jobs as any)?.kill;
+          if (typeof killFn !== "function") {
+            try { cancelAc.abort(); } catch { /* 已中止 */ }
+            return undefined;
+          }
           let killed: unknown;
           try {
-            const killFn = (jobs as any)?.kill;
-            killed = typeof killFn === "function" ? killFn.call(jobs, info.jobId) : undefined;
+            killed = killFn.call(jobs, info.jobId, info.actorSessionId);
           } catch (error) {
-            ctx.logger?.warn?.("[cohub background-batch] jobs.kill 失败（已改为 abort 本地运行体）：" + describeJobStartError(error));
-            try { cancelAc.abort(); } catch { /* 已中止 */ }
-            return { ok: false, message: describeJobStartError(error) };
+            ctx.logger?.warn?.("[cohub background-batch] jobs.kill 失败（任务仍在运行，不 abort 本地运行体）：" + describeJobStartError(error));
+            return {
+              ok: false,
+              message: describeJobStartError(error),
+              ...(typeof (error as any)?.code === "string" ? { code: (error as any).code } : {}),
+            };
           }
-          try { cancelAc.abort(); } catch { /* 已中止 */ }
+          if (isCancelRequested(killed)) {
+            try { cancelAc.abort(); } catch { /* 已中止 */ }
+          }
           return killed;
         },
       });
