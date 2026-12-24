@@ -1,6 +1,6 @@
 {
   "name": "dsh-cohub-office",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "CoHub 办公室插件：把 CoHub 委派生命周期（cohubLifecycle）投影为可浏览的办公室面板与官方右侧栏 tab；首期仅支持 CoHub 委派事件。",
   "type": "module",
   "engines": {
