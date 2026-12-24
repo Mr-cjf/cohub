@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.17.0**（后台委派与 `delegate_control` 固定默认启用，移除 `delegateBackground` / `delegateControl` 配置开关；含 DSH 原生能力整合与 `nativeTakeover`）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.18.0**（委派固定后台，移除前台选项；支持原生步骤边界暂停/恢复、同会话取消与引导、受管结果分页读取）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -188,22 +188,20 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ### 后台批量派发（`delegate_batch`）
 
-`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job，工具立即返回汇总（每项带自己的 `jobId`；不合法的 task 单独标 error 并说明原因，不影响其它项提交）。委派是异步的，结果依赖 DSH 完成通知送达。
+`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job，工具立即返回逐项提交回执（`status: "submitted"` + 各自 `jobId`；不合法的 task 单独标 error，不影响其它项提交）。委派固定后台，结果依赖 DSH 完成通知送达。
 
-> **提示词口径**：委派提示词、技能文档与 README 都不再要求传 `background` 或按同步/异步切换模式；需要取结果时，通知已含结果/正文就直接采用，不重复读；缺正文/结论时才按 `jobId` 用 `job_output` 非阻塞读一次。用户要求查看进度或改方向时，才按需 `job_list` / `delegate_control({ action: "status" })`（发现活跃任务用 `list`），不做定时轮询、不要求每轮先 `list`、不建议 `wait: true`。
+- **取结果**：通知已含结果或完整正文时直接采用，不重复读；只有缺正文才按 `jobId` 用 `job_output({ job_id })` 非阻塞读一次。用户要求查看进度或改方向时，才按需 `job_list` / `delegate_control({ action: "status" })`（发现活跃任务用 `list`），不做定时轮询、不要求每轮先 `list`、不建议 `wait: true`。被预算裁剪的已完成受管任务用 `delegate_control({ action: "result" })` 按 UTF-8 字节分页续读（见上文「被裁剪的受管任务结果」）。
+- **失败隔离**：单项准备或提交失败只在该项返回 error，其余已提交 job 照常运行；不改为同步重跑，也不影响其它项。单项超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
+- **原生暂停与恢复**：宿主提供可注册的 `agent/pre-step` waterfall 且钩子注册成功时，`delegate_control({ action: "pause", taskId | jobId })` 登记后仅在子会话下一步骤边界原地阻塞，不 kill、不重派、不打断正在执行的工具。返回 `state: "interrupting"` 且 `pending: true` 只表示等待到达边界，`state: "paused"` 才表示已暂停。`resume` 释放暂停，`cancel` 可直接取消已暂停任务，`steer` 向同一活子会话投递新方向，均在原任务上完成、不换会话。暂停期间**沿用原有墙钟上限**（不重置、不延长）；宿主不支持或钩子未注册成功时返回 `CAPABILITY_UNAVAILABLE` 明确拒绝，不得宣称已暂停或已恢复。
+- **取消**：单项可用 `job_kill({ job_id })`，也可用 `delegate_control({ action: "cancel", taskId | jobId })`；整批 / 成员用 `batchId`（可加 `itemId`）。`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）可按需使用 `list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，子代理会话不可见、不可执行。
 
-> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })`（含 `background: true`）请改写为 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 tasks；只传 `tasks`，不再接受 `background`，旧参数会被忽略）。单发与批量只有 tasks 元素个数不同；返回值由子代理正文变为逐项 `{ status, result, error }`，后台提交为 `submitted` + 各自 `jobId`。
-
-- **失败隔离**：单项提交失败只在该项返回 error，其余已提交 job 不受影响，不会被改成同步重跑，也不影响其它项。
-- 结果依赖 DSH 完成通知（通知已含结果不重复读，缺正文才非阻塞 `job_output` 读一次）；被裁剪的已完成受管任务可用 `delegate_control({ action: "result" })` 按 UTF-8 字节分页续读（见上文「被裁剪的受管任务结果」）；取消用 `job_kill`；`delegate_control` 默认注册，非子代理会话（主代理 / 纯调度队长）可按需用它读取结果 / 查看 / steer / 暂停 / 恢复 / 取消后台任务（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`）。
-- **暂停语义**：`pause` 只在**下一 step 之前**才停，正在运行的命令会先完成；暂停期间**沿用原有墙钟上限**（不重置、不延长）；`resume` 恢复原任务；宿主缺该能力时返回 `CAPABILITY_UNAVAILABLE` 明确拒绝，不得宣称已暂停或已恢复。
-- **失败隔离**：单项准备失败 / 派发失败 / 超时只影响该项，其余项照常提交与运行；同批内不共享可变引用。
-- 超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
-- 批量与单任务的提交形状一致：每项 `{ status: "submitted", jobId }`，不提供同步/异步模式切换。
+> **0.16.0 迁移**：`delegate` 单发工具已移除。原 `delegate({ skill, prompt })` 请改用 `delegate_batch({ tasks: [{ skill, prompt }] })`（单元素 `tasks`）；返回值由子代理正文变为逐项 `{ status, result, error }`（后台提交为 `submitted` + 各自 `jobId`）。
+>
+> **0.18.0 迁移（破坏性）**：`delegate_batch` 移除 `background` 前台选项，只公开 `tasks`；旧调用里的 `background`（包括 `background: false`）会被忽略并固定后台提交，不再前台内联等待。`delegateBackground` / `delegateControl` 配置键已于 0.17.0 移除，不再读取。
 
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（`delegate_batch` 同批并行委派）→ co-planner 方案 → 审核 → 执行 → 验证
-3. 子代理统一通过 `delegate_batch` 委派（单任务也用它，固定后台提交）；后台任务按需用 `job_list` / `job_output` / `job_kill` 与 `delegate_control` 查看状态、读取结果或暂停/恢复/取消。
+3. 子代理统一通过 `delegate_batch` 委派（单任务也用它，固定后台提交）；后台任务按需用完成通知 / `job_output` / `delegate_control` 查看状态、读取结果，或暂停、恢复、取消、改方向。
 
 ### 设置页（「CoHub 代理」）
 
@@ -330,7 +328,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 ### 后台控制面与原生接管开关
 
-`delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 公开只支持 `tasks`，每个合法 task 各自后台提交，不受配置控制。原配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
+`delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 公开只支持 `tasks`，每个合法 task 各自后台提交，不受配置控制；旧 `background` 参数（含 `false`）被忽略，不再有前台内联模式。原 `delegateBackground` / `delegateControl` 配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
 
 本节的开关只剩 `nativeTakeover` 三键，默认值均为 `false`，即由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。不配置与采用下列默认配置等价：
 
@@ -346,7 +344,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
       jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
 ```
 
-`delegate_control`（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验；`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本，UTF-8 字节分页，见上文「被裁剪的受管任务结果」）不再有 `delegateControl` 键：非子代理会话默认可用，`pause` / `resume` 受宿主能力门控（宿主不支持时返回 `CAPABILITY_UNAVAILABLE`；暂停到下一 step 前才停，沿用原墙钟上限，恢复原任务）。`delegateBackground` 键同样已移除：单任务与批量一律异步后台提交，公开参数只支持 `tasks`。
+`delegate_control`（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验；`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本，UTF-8 字节分页，见上文「被裁剪的受管任务结果」）不再有 `delegateControl` 键：非子代理会话默认可用。`pause` / `resume` 仅在宿主提供可注册的 `agent/pre-step` waterfall 且钩子注册成功时启用：在下一步骤边界原地暂停同一活子会话，不 kill、不重派；`state: "interrupting"` 且 `pending: true` 只表示等待到达边界，`state: "paused"` 才表示已暂停；`resume` / `cancel` / `steer` 作用于同一任务，暂停沿用原墙钟上限（不重置、不延长）。宿主不支持或钩子未注册成功时返回 `CAPABILITY_UNAVAILABLE`。`delegateBackground` 键同样已移除：单任务与批量一律异步后台提交，公开参数只支持 `tasks`；旧 `background`（含 `false`）被忽略，不再有前台内联模式。
 
 三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
 
@@ -360,7 +358,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 > 生效时机差异：`todoReminder` 与 `compactConfirm` 的服务端均在事件 / 调用时现读 volatile 值，`jobOutputView` 为纯客户端开关。若绕过 volatile 推送直接修改 profile 文件，已加载的插件不会自动应用新值：请重载 CoHub 插件行并刷新页面，让新配置同时到达服务端和客户端。
 
-**后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
+**后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。`delegate_batch` 的提交回执与提示词只引导按 DSH 完成通知取结果，被裁剪的已完成受管结果用 `delegate_control({ action: "result" })` 分页读回。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
 
 ### 按代理配置推理强度（reasoningEffort）
 

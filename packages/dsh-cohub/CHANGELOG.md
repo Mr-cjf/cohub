@@ -2,12 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.18.0] - 2026-12-24
 
-### 变更
+本版把委派固定为后台提交，移除最后的同步/异步切换；暂停/恢复改为原生步骤边界原地控制，并新增受管结果分页读取。**破坏性变更**：旧 `background: false` 不再前台等待。
 
-- **委派提示词与文档更正（未发布）**：按 DSH 实际公开面，`delegate_batch` 对外只支持 `tasks`；技能源文档、brief、README 与配置注释不再要求传 `background`、去掉同步/异步模式切换与同步重跑回退、不强制每轮 `list`、不轮询、不建议 `wait: true`。结果依赖 DSH 完成通知：通知已含结果不重复读，缺正文才按 `jobId` 用 `job_output` 非阻塞读一次；用户要进度或改方向时按需 `list` / `status`。暂停只在下一 step 之前生效（运行中的命令先完成），沿用原墙钟上限，恢复原任务；宿主缺能力时明确拒绝。
-- **受管任务结果读取口径（未发布）**：纯调度角色（orchestrator / co-team-lead）不再为读取被预算裁剪的受管后台任务结果而按 locator 再委派子代理——CoHub 任务完成通知已有正文/结果就直接采用，不重复读；需要更多且通知缺正文时才按 `jobId` 用 `job_output` 非阻塞读一次；被裁剪的已完成任务可按原 `taskId` 或 `jobId` 用 `delegate_control({ action: "result", jobId, offset: 0, limit: 4096 })` 读取，`offset` / `limit` 按 UTF-8 字节计、`limit` 4..8192，按 `nextOffset` / `hasMore` 按需续读。仅 `state=completed` 的受管任务可读；原文过期或不可用要如实说明，不得凭 locator/路径读取任务。非任务来源的 locator 纪律不变。
+### 变更（含破坏性变更）
+
+- **破坏性变更：委派只走后台。** `delegate_batch` 对外仅公开 `tasks`（每项 `id` / `skill` / `prompt` / `scope`）；旧 `background` 参数（含显式 `false`）被忽略，固定后台提交，每项返回 `submitted` + 各自 `jobId`，不再前台内联等待，提交失败也不改为同步重跑。`delegate` 单发工具自 0.16.0 已移除；本次移除的是批量工具的前台选项。`delegateBackground` / `delegateControl` 配置键延续 0.17.0 的移除状态，不再读取。
+- **原生步骤边界暂停与同会话恢复、取消、引导。** 宿主提供可注册的 `agent/pre-step` waterfall 且本插件注册成功时，`pause` 登记后仅在下一步骤边界原地阻塞同一活子会话，不 kill、不重派、不打断正在执行的工具；`state: "interrupting"` 且 `pending: true` 只表示等待到达边界，`state: "paused"` 才表示已暂停。`resume` 在同一任务原会话释放并继续，`cancel` 可直接取消已暂停任务，`steer` 向同一活子会话投递新方向，均不换会话、不重派。暂停期间沿用原墙钟上限（不重置、不延长）；宿主不支持或注册失败时返回 `CAPABILITY_UNAVAILABLE`，不宣称已暂停或已恢复。
+- **完成通知与受管结果分页。** 结果优先采用 DSH 完成通知：通知已含结果或完整正文时直接采用，不重复读；缺正文才按 `jobId` 用 `job_output` 非阻塞读一次；不强制每轮 `list`、不轮询、不建议 `wait: true`。被预算裁剪的已完成受管任务可按 `taskId` / `jobId` 调用 `delegate_control({ action: "result", offset, limit })` 读取原文：`offset` / `limit` 按 UTF-8 字节计，`limit` 范围 4..8192（默认 4096）；返回 `{ ok, text, offset, nextOffset, total, hasMore }`，按 `nextOffset` / `hasMore` 续读，不重复读已取到的段。仅 `state=completed` 的受管任务可读（未完成返回 `INVALID_STATE`，不做等待轮询）；原文过期或不可用时返回 `ok: false`（如 `NOT_FOUND`、`CAPABILITY_UNAVAILABLE` 或提示结果不可读/已过期），应如实说明，不得凭 locator / 路径读取任务，`result` 不接受 `path` / `locator` 等定位参数。非任务来源的 locator 纪律不变。
+- **简化回执与提示词口径。** 委派技能源文档、brief、README、配置注释与后台提交／控制回执统一为完成通知优先：去掉同步/异步模式切换与同步重跑回退，不再要求传 `background`、不强制每轮 `list`、不建议 `wait: true`；提交回执明示 `submitted` 不是完成、缺正文才按 `jobId` 读一次、被裁剪时用 `result` 分页、取消方式与逐项失败隔离，按需用 `status` / `list` 查看进度或改方向。
 
 ## [0.17.0] - 2026-12-23
 
