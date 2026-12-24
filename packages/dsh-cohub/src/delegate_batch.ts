@@ -402,6 +402,80 @@ export function createDelegateBatchTool(
     return text.length > 200 ? text.slice(0, 200) : text;
   }
 
+  /** 办公室失败阶段：startup=准备/启动（尚未拿到子代理句柄）；execution=拿到句柄后的执行 / 结果 / 预算。 */
+  type OfficeFailureStage = "startup" | "execution";
+  const OFFICE_FAILURE_MAX_CHARS = 200;
+  const OFFICE_FAILURE_PREFIX: Record<OfficeFailureStage, string> = {
+    startup: "后台任务启动失败：",
+    execution: "后台任务执行失败：",
+  };
+  const OFFICE_FAILURE_SUMMARY: Record<OfficeFailureStage, string> = {
+    startup: "后台任务启动失败",
+    execution: "后台任务执行失败",
+  };
+
+  /**
+   * 明显敏感形态判定（宁可误判为阶段概括，也不把疑似凭据送进办公室）：
+   * - JSON / 对象字面量里的带引号敏感键（含转义引号）：共享 maskSecrets 不识别带引号的键；
+   * - Authorization 头（Basic / Bearer 等均不给原文）；
+   * - PEM 私钥。
+   * 普通 `api_key=...` / `Bearer ...` 仍交给 maskSecrets 脱敏并保留可读原因（不走进这里）。
+   */
+  function isOfficeSensitiveFailure(raw: string): boolean {
+    try {
+      return /\\?["']\s*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|credential|private[_-]?key|set-cookie|cookie)\s*\\?["']\s*\\?\s*:/i.test(raw)
+        || /\bauthorization\b["']?\s*[:=]/i.test(raw)
+        || /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----/.test(raw);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * 办公室失败摘要（后台任务唯一出口：启动异常与 started.result 拒绝共用）：
+   * - 阶段前缀分辨启动 / 执行；有原因时「阶段：首行原因」；
+   * - 顺序固定：敏感形态预检 → 取首行 + 压空白 → maskSecrets 脱敏 → 按剩余预算截断（总长 ≤200）；
+   * - 错误对象不可靠（message getter 抛错 / 非字符串）只试探一次，异常一律回落阶段概括；
+   * - 全程不抛：脱敏 / 规范化任何一步异常都回落阶段概括，绝不拖垮派发或办公室终态；
+   * - 不传原文多行文本、堆栈、子会话正文；命中敏感形态时只给阶段概括。
+   */
+  function describeOfficeFailure(error: unknown, stage: OfficeFailureStage): string {
+    const summary = OFFICE_FAILURE_SUMMARY[stage];
+    let raw: string | undefined;
+    try {
+      if (typeof error === "string") raw = error;
+      else if (typeof error === "number" || typeof error === "boolean" || typeof error === "bigint" || typeof error === "symbol") {
+        raw = String(error);
+      } else if (error !== null && error !== undefined) {
+        // 只读一次 message：不再 fallback 到 String(error)/toString，避免重复触发不可靠 getter 或带出对象原文。
+        const message = (error as { message?: unknown }).message;
+        if (typeof message === "string") raw = message;
+        else if (typeof message === "number" || typeof message === "boolean" || typeof message === "bigint" || typeof message === "symbol") {
+          raw = String(message);
+        }
+      }
+    } catch {
+      return summary;
+    }
+    if (typeof raw !== "string" || raw.length === 0) return summary;
+    try {
+      if (isOfficeSensitiveFailure(raw)) return summary;
+      const firstLine = (raw.split(/\r?\n/)[0] ?? "").replace(/\s+/g, " ").trim();
+      if (firstLine.length === 0) return summary;
+      const masked = maskSecrets(firstLine);
+      if (masked.length === 0) return summary;
+      const prefix = OFFICE_FAILURE_PREFIX[stage];
+      const room = OFFICE_FAILURE_MAX_CHARS - prefix.length;
+      const clipped = masked.length > room
+        ? masked.slice(0, Math.max(0, room - 1)) + "…"
+        : masked;
+      const text = prefix + clipped;
+      return text.length > OFFICE_FAILURE_MAX_CHARS ? text.slice(0, OFFICE_FAILURE_MAX_CHARS) : text;
+    } catch {
+      return summary;
+    }
+  }
+
   /**
    * 中断标记错误：用字段 `batchInterrupt` 而不是 instanceof —— 类身份跨模块重载不稳定，
    * 字段判定才可靠。job 结算阶段据此区分 killed（取消）与 failed（超时）。
@@ -502,6 +576,11 @@ export function createDelegateBatchTool(
     let timer: ReturnType<typeof setTimeout> | null = null;
     let activeRun: any;
     let interruptReason: "cancelled" | "timeout" | undefined;
+    // 办公室终态失败原因（统一摘要：阶段 + 首行原因、先脱敏再截断、敏感形态仅阶段概括）；仅非中断失败赋值。
+    // 中断（超时 / 取消）继续走 finally 里既有的「超时 / 已取消」文案，绝不被这里的失败原因覆盖。
+    let officeFailureReason: string | undefined;
+    // 当前失败阶段：每次派发先视为启动，拿到子代理句柄后才算执行（result 拒绝 / 结果预算失败）。
+    let officeFailureStage: OfficeFailureStage = "startup";
     let resolveInterrupt: ((reason: "cancelled" | "timeout") => void) | null = null;
     // 中断通道用 **resolve** 而不是 reject：只结算一次、永远有人持有，天然不会产生无主拒绝
     const interrupt = new Promise<"cancelled" | "timeout">((resolve) => { resolveInterrupt = resolve; });
@@ -585,6 +664,7 @@ export function createDelegateBatchTool(
     };
     /** 一次真实派发：准备 → 启动 → 结果，全程与该 job 的截止 / 取消竞速 */
     const spawnAttempt = async (text: string): Promise<any> => {
+      officeFailureStage = "startup";
       officeAttempts.no += 1;
       const attemptNo = officeAttempts.no;
       const dispatchId = (input.officeDispatchPrefix ?? "batch")
@@ -685,6 +765,7 @@ export function createDelegateBatchTool(
         () => { /* 拒绝由下面的竞速消费 */ },
       );
       const started = await raceInterrupt(startPromise);
+      officeFailureStage = "execution";
       activeRun = started;
       childId = typeof started?.id === "string" ? started.id : "";
       try {
@@ -715,10 +796,15 @@ export function createDelegateBatchTool(
             typeof sr === "string" ? sr : undefined,
           );
         },
-        (error: any) => finish(
-          ac.signal.aborted ? "aborted" : "failed",
-          String((error as any)?.message ?? error),
-        ),
+        (error: any) => {
+          // 首终态已定（completed / 中断收口）时不再触碰错误文本，也不覆盖既有终态。
+          if (finished) return;
+          // result 拒绝属于执行阶段：与启动异常共用同一摘要出口；中断归因仍交给 finish 统一覆盖。
+          const reason = interruptReason !== undefined
+            ? undefined
+            : (officeFailureReason ??= describeOfficeFailure(error, "execution"));
+          finish(ac.signal.aborted ? "aborted" : "failed", reason);
+        },
       );
       return await raceInterrupt(started.result);
     };
@@ -873,6 +959,11 @@ export function createDelegateBatchTool(
     } catch (error) {
       // 中断（cancel / deadline）归因已由 batchInterrupt 明确给出 —— 原样抛，绝不被会话里的旧 partial 替换。
       if ((error as any)?.batchInterrupt !== undefined) throw error;
+      // 办公室终态失败原因：与 started.result 拒绝共用同一摘要出口（阶段 + 首行、先脱敏再截断、
+      // 敏感形态仅阶段概括）；result 拒绝路径已在拒绝回调里生成并缓存，这里不重复读取错误文本。
+      if (officeFailureReason === undefined) {
+        officeFailureReason = describeOfficeFailure(error, officeFailureStage);
+      }
       // run.result **真的 reject**（宿主抛错）：此时 activeRun 仍存活（finally 在其后才 dispose），
       // 先按失败原文同一套优先级取子会话末尾公开原文，再释放句柄并抛。
       // 旧实现只把 error.message 交给 job 结算，宿主一句概括（如 `… stopped with reason "error" …`）
@@ -919,7 +1010,7 @@ export function createDelegateBatchTool(
             : "failed",
         interruptReason === "timeout" ? "超时"
           : interruptReason === "cancelled" ? "已取消（job_kill / owner 释放）"
-            : undefined,
+            : officeFailureReason,
       );
       // timer / 监听器 / 子代理句柄一律在这里收口：不留 timer、不留 abort 监听、不留句柄
       if (timer !== null) { clearTimeout(timer); timer = null; }

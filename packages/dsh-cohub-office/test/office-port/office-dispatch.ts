@@ -47,8 +47,37 @@ function newDeferred(): Deferred {
 
 const tick = (ms = 60): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-const rootExec = (rootId: string, signal?: AbortSignal): any => ({
-  agent: { id: "agent-" + rootId, session: { header: { id: rootId, delegationDepth: 0 } } },
+// 有界条件等待（不是固定睡眠）：固定后台模式下 execute 只返回提交回执，
+// 必须等桩子代理真正被派发 / job 真正结算后再断言，否则看到的是「提交成功、尚未开始」的中间态。
+async function until(predicate: () => boolean, message = "桩执行应在有界时间内进入预期阶段"): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!predicate() && Date.now() < deadline) await tick(2);
+  assert.ok(predicate(), message);
+}
+
+interface StubJob { done: Promise<any>; cancel: () => void }
+
+// 固定后台的离线 job 服务桩：每个 task 调一次 jobs.start(spec) → spec.run() 立即启动运行体，
+// 返回 { cancel, done }；测试用 jobs[].done 等待真实后台结算（与 office-background-dispatch.ts 同一契约）。
+function makeJobs(): { jobs: StubJob[]; service: { start: (spec: any) => string } } {
+  const jobs: StubJob[] = [];
+  const service = {
+    start(spec: any) {
+      const handle = spec.run();
+      jobs.push({ done: handle.done, cancel: handle.cancel });
+      return "office-dispatch-job-" + jobs.length;
+    },
+  };
+  return { jobs, service };
+}
+
+const rootExec = (rootId: string, signal?: AbortSignal, jobsService?: any): any => ({
+  agent: {
+    id: "agent-" + rootId,
+    // 后台 job 的服务经 owner.ctx 解析（真实宿主同款路径）；不传时保持旧形状。
+    ...(jobsService === undefined ? {} : { ctx: { get: (name: string) => name === "jobs" ? jobsService : undefined } }),
+    session: { header: { id: rootId, delegationDepth: 0 } },
+  },
   signal: signal ?? new AbortController().signal,
 });
 
@@ -56,15 +85,20 @@ await test("batch：同角色并发 + 重复 task.id + 逆序完成 + 跨根 →
   const store = new OfficeStore({ now: () => Date.now() });
   const { observer } = officeLifecycle(store); // 两个 root 共享同一个 observer（同 index.ts）
   const spawns: Deferred[] = [];
-  const ctx = makeCtx(async () => {
+  let childA = 0;
+  const ctx = makeCtx(async (spec: any) => {
     const d = newDeferred();
     spawns.push(d);
-    const childId = "child-" + spawns.length;
+    // 固定后台下两个 batch 并发提交，spawn 的先后不再保证「root-A 的两条都先于 root-B」；
+    // 按调用方 root 分配稳定的 childId（A→child-1/2，B→child-3），归属断言不依赖调度顺序。
+    const fromB = spec?.parent?.session?.header?.id === "root-B";
+    const childId = fromB ? "child-3" : "child-" + (++childA);
     return { childId, id: childId, result: new Promise((res, rej) => {
       d.resolve = (v: any) => res(v);
       d.reject = (e: any) => rej(e);
     }), async dispose() {} };
   });
+  const { jobs, service } = makeJobs();
   const tool: any = createDelegateBatchTool(ctx, () => [], { observer });
   const signalA = new AbortController().signal;
   const runA = tool.execute(
@@ -72,20 +106,25 @@ await test("batch：同角色并发 + 重复 task.id + 逆序完成 + 跨根 →
       { id: "same", skill: "co-fixer", prompt: "任务A" },
       { id: "same", skill: "co-fixer", prompt: "任务B" },
     ] },
-    rootExec("root-A", signalA),
+    rootExec("root-A", signalA, service),
   );
   const runB = tool.execute(
     { tasks: [{ id: "same", skill: "co-fixer", prompt: "任务C" }] },
-    rootExec("root-B"),
+    rootExec("root-B", undefined, service),
   );
-  await tick();
-  // 逆序完成：B 的第二条先结算
+  const [reportA, reportB] = await Promise.all([runA, runB]);
+  assert.equal(jobs.length, 3, "两个 batch 共提交 3 个独立后台 job");
+  assert.match(String(reportA), /已提交: 2 \|/);
+  assert.match(String(reportB), /已提交: 1 \|/);
+  await until(() => spawns.length === 3, "两个 batch 共派发 3 次");
+  // 逆序完成：第二个派发的先结算，再第三个，最后第一个
   assert.equal(spawns.length, 3, "两个 batch 共派发 3 次");
   spawns[1].resolve(COMPLETED("out-2"));
   await tick();
   spawns[2].resolve(COMPLETED("out-3"));
   spawns[0].resolve(COMPLETED("out-1"));
-  await Promise.all([runA, runB]);
+  const settled = await Promise.all(jobs.map((job) => job.done));
+  assert.ok(settled.every((r) => r.status === "completed"), "三个后台 job 均 completed");
 
   const snapA = store.snapshot("root-A");
   const snapB = store.snapshot("root-B");
@@ -110,8 +149,12 @@ await test("batch：resolve 但 stopReason=error → failed（不是 completed�
     result: Promise.resolve({ output: [{ type: "text", text: "x" }], stopReason: "error", diagnostic: "boom" }),
     async dispose() {},
   }));
+  const { jobs, service } = makeJobs();
   const tool: any = createDelegateBatchTool(ctx, () => [], { observer });
-  await tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-E"));
+  await tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-E", undefined, service));
+  assert.equal(jobs.length, 1);
+  const settled = await jobs[0].done;
+  assert.equal(settled.status, "failed", "后台 job 自身结算为 failed");
   const run = store.snapshot("root-E").runs[0];
   assert.equal(run?.status, "failed");
 });
@@ -120,11 +163,17 @@ await test("batch：spawn 抛错 → failed，不残留 starting", async () => {
   const store = new OfficeStore({ now: () => Date.now() });
   const { observer } = officeLifecycle(store);
   const ctx = makeCtx(async () => { throw new Error("startActivation 失败：X"); });
+  const { jobs, service } = makeJobs();
   const tool: any = createDelegateBatchTool(ctx, () => [], { observer });
-  await tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-S"));
+  await tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-S", undefined, service));
+  assert.equal(jobs.length, 1);
+  const settled = await jobs[0].done;
+  assert.equal(settled.status, "failed", "spawn 抛错使后台 job 结算为 failed");
+  assert.match(String(settled.detail), /startActivation 失败/);
   const runs = store.snapshot("root-S").runs;
   assert.equal(runs.length, 1);
   assert.equal(runs[0].status, "failed");
+  // 复现点（0.18.0 固定后台路径）：后台 job 的 detail 带失败原文，但办公室终态未带 stopReason。
   assert.match(String(runs[0].error), /startActivation 失败/);
 });
 
@@ -138,13 +187,17 @@ await test("batch：result 永不 settle + 父取消 → aborted；迟到结果�
     result: new Promise((res, rej) => { pending.resolve = (v) => res(v); pending.reject = (e) => rej(e); }),
     async dispose() {},
   }));
+  const { jobs, service } = makeJobs();
   const tool: any = createDelegateBatchTool(ctx, () => [], { observer });
   const ac = new AbortController();
-  const done = tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-C", ac.signal));
-  await tick();
+  const submitted = tool.execute({ tasks: [{ id: "t", skill: "co-fixer", prompt: "p" }] }, rootExec("root-C", ac.signal, service));
+  await submitted;
+  assert.equal(jobs.length, 1);
+  await until(() => store.snapshot("root-C").runs[0]?.status === "running");
   assert.equal(store.snapshot("root-C").runs[0].status, "running", "已绑定子会话");
   ac.abort();
-  await done;
+  const settled = await jobs[0].done;
+  assert.equal(settled.status, "killed", "父级取消使后台 job 结算为 killed");
   assert.equal(store.snapshot("root-C").runs[0].status, "aborted");
   pending.resolve(COMPLETED("迟到结果"));
   await tick();
@@ -201,12 +254,16 @@ await test("batch：strict 契约重写也纳入观测（attempt 递增、各自
       async dispose() {},
     };
   });
+  const { jobs, service } = makeJobs();
   const tool: any = createDelegateBatchTool(
     ctx,
     () => ([{ name: "co-fixer", outputContract: "strict" }] as any),
     { observer },
   );
-  await tool.execute({ tasks: [{ id: "strict", skill: "co-fixer", prompt: "需要 JSON" }] }, rootExec("root-R"));
+  await tool.execute({ tasks: [{ id: "strict", skill: "co-fixer", prompt: "需要 JSON" }] }, rootExec("root-R", undefined, service));
+  assert.equal(jobs.length, 1, "strict 重写在同一个后台 job 内完成");
+  const settled = await jobs[0].done;
+  assert.equal(settled.status, "completed");
   assert.equal(n, 2, "契约重写确实发生第二次派发");
   const runs = store.snapshot("root-R").runs;
   assert.equal(runs.length, 2, "首次派发 + 重写各一条记录");

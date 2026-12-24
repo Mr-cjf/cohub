@@ -59,7 +59,7 @@ class MemoryFs extends makeStubFs() {}
 import ConfigEditor from "@deepseek-ai/dsh-config-editor";
 import SettingsForms from "@deepseek-ai/dsh-settings";
 import { mountRootInclude, evaluatePluginCompatibility, getDshRuntimeVersion } from "@deepseek-ai/dsh-app-boot";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -532,17 +532,67 @@ async function registerParentAgent(root: any, id: string) {
   console.log("===== 层 5：app-boot evaluatePluginCompatibility 真实执行 =====");
   const runtime = getDshRuntimeVersion();
   check("getDshRuntimeVersion() = 0.2.2-rc.1", runtime === "0.2.2-rc.1");
-  // 宿主优先看 engines.dsh。单独校验 peer，避免 engines 掩盖安装时的版本冲突。
-  const manifest = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8"));
-  const { engines, ...peerOnly } = manifest;
-  check("显式声明 engines.dsh", typeof engines?.dsh === "string");
-  for (const version of [runtime, "0.2.2-rc.3", "0.2.2", "0.3.0-rc.2", "0.3.0"]) {
-    check(`DSH ${version} 允许加载本包`, evaluatePluginCompatibility(manifest, {}, version) === undefined);
-    check(`DSH ${version} 满足所有 dsh peer`, evaluatePluginCompatibility(peerOnly, {}, version) === undefined);
-  }
-  for (const version of ["0.2.1", "0.3.0-rc.1", "0.4.0"]) {
-    const issue = evaluatePluginCompatibility(manifest, {}, version);
-    check(`DSH ${version} 仍由 engines.dsh 拒绝`, issue?.requirements["engines.dsh"] === engines?.dsh && issue?.exempted === false);
+  // 开发 SDK 基线仍为 0.2.2-rc.1；兼容声明以两个实际发布包的 manifest / lock 为准。
+  // 从测试文件定位仓库包目录，不依赖执行命令时的 cwd（包内 / 仓库根 / CI 路径一致）。
+  const packagesDir = fileURLToPath(new URL("../..", import.meta.url));
+  const declaredDshRange = "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1";
+  const accepted = [
+    "0.2.2-rc.1", "0.2.2-rc.3", "0.2.2",
+    "0.3.0-rc.2", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0",
+    "0.4.0-alpha.1",
+  ];
+  const rejected = ["0.2.1", "0.3.0-rc.1", "0.4.0-alpha.2", "0.4.0"];
+  // 与宿主 peer 核验口径一致：只看直接 @deepseek-ai/dsh 及 @deepseek-ai/dsh-*。
+  const dshPeersOf = (dependencies: Record<string, string> | undefined): [string, string][] => {
+    const direct = dependencies ?? {};
+    return Object.entries(direct).filter(([name]) =>
+      name === "@deepseek-ai/dsh" || name.startsWith("@deepseek-ai/dsh-"));
+  };
+  const plugins = ["dsh-cohub", "dsh-cohub-office"].map(name => {
+    const dir = join(packagesDir, name);
+    const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8"));
+    const { engines, ...peerOnly } = manifest;
+    return {
+      name,
+      manifest,
+      engines,
+      peerOnly,
+      peers: dshPeersOf(manifest.peerDependencies),
+      lockRoot: lock.packages?.[""],
+    };
+  });
+  for (const plugin of plugins) {
+    const { name, engines, peerOnly, peers, lockRoot } = plugin;
+    check(`${name}: engines.dsh 为约定的宿主范围`, engines?.dsh === declaredDshRange);
+    check(`${name}: 声明了直接 DSH peers`, peers.length > 0);
+    for (const [peer, range] of peers) {
+      check(`${name}: ${peer} 与 engines.dsh 范围不漂移`, range === engines?.dsh);
+    }
+    check(`${name}: lock 根 engines.dsh 不漂移`, lockRoot?.engines?.dsh === engines?.dsh);
+    const lockedPeers = dshPeersOf(lockRoot?.peerDependencies);
+    const lockPeersMatch = lockedPeers.length === peers.length
+      && peers.every(([peer, range]) =>
+        lockedPeers.some(([lockedPeer, lockedRange]) => lockedPeer === peer && lockedRange === range));
+    check(`${name}: lock 根直接 DSH peers 与 manifest 不漂移`, lockPeersMatch);
+    // 独立校验 engines 与全部直接 peers，避免 engines 掩盖安装时的 peer 冲突。
+    for (const version of accepted) {
+      check(`${name}: DSH ${version} 允许加载（engines.dsh）`,
+        evaluatePluginCompatibility(plugin.manifest, {}, version) === undefined);
+      check(`${name}: DSH ${version} 满足所有直接 DSH peers`,
+        evaluatePluginCompatibility(peerOnly, {}, version) === undefined);
+    }
+    for (const version of rejected) {
+      const issue = evaluatePluginCompatibility(plugin.manifest, {}, version);
+      check(`${name}: DSH ${version} 由 engines.dsh 拒绝`,
+        issue?.requirements["engines.dsh"] === engines?.dsh && issue?.exempted === false);
+      const peerIssue = evaluatePluginCompatibility(peerOnly, {}, version);
+      const unmet = (peerIssue?.requirements ?? {}) as Record<string, string>;
+      check(`${name}: DSH ${version} 被所有直接 DSH peers 拒绝`,
+        peers.length > 0 && Object.keys(unmet).length === peers.length
+        && peers.every(([peer, range]) => unmet[peer] === range)
+        && peerIssue?.exempted === false);
+    }
   }
   // 不兼容 pack → 官方 helper 返回结构化 issue（证明 helper 真实校验，不是文件存在即放行）
   const bad = {

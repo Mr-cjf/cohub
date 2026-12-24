@@ -894,6 +894,152 @@ async function main() {
     check("所有注入跳数都不留无主拒绝（含 dispose 同步 reject result 的分支）", scan.every(r => r.orphanReject === 0));
   }
 
+  // ── 用例 15：办公室终态失败原因（固定后台 spawn 抛错 → onAttempt.stopReason 带净化后的简短原因）──
+  {
+    group("用例 15a：后台 spawn 抛错 → 办公室 onAttempt 只发一次 failed，stopReason 带脱敏后的简短原因");
+    const attempts: any[] = [];
+    const starts: any[] = [];
+    const observer = {
+      onAttemptStart: (r: any) => { starts.push(r); },
+      onAttempt: (r: any) => { attempts.push(r); },
+    };
+    const h = makeHarness({
+      jobs: makeJobsService(),
+      config: { observer },
+      respond: () => {
+        throw new Error("startActivation 失败：api_key=supersecret123456\n    at startActivation (/secret/path.ts:1:1)\n" + "x".repeat(300));
+      },
+    });
+    await h.tool.execute({ tasks: [{ id: "office-err", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const rec = h.jobs!.started[0];
+    const done = await settleWithin(rec.done, 400);
+    check("后台 job 结算 failed 且 detail 含失败原文",
+      done !== "TIMEOUT" && done.status === "failed" && String(done.detail).includes("startActivation 失败"));
+    check("办公室 start 记录恰一次", starts.length === 1);
+    check("办公室终态 onAttempt 恰一次且为 failed", attempts.length === 1 && attempts[0].outcome === "failed");
+    const reason = String(attempts[0]?.stopReason ?? "");
+    check("stopReason 带失败原因（不再缺失）", reason.includes("startActivation 失败"));
+    check("stopReason 已脱敏（不含原始密钥）", !reason.includes("supersecret123456") && reason.includes("api_key=***"));
+    check("stopReason 单行且 ≤200 字符（不传堆栈 / 超长文本）",
+      !reason.includes("\n") && !reason.includes("at startActivation") && reason.length > 0 && reason.length <= 200);
+    check("启动失败摘要带启动阶段前缀（不与执行阶段混淆）",
+      reason.startsWith("后台任务启动失败：") && !reason.includes("执行失败"));
+    check("start 与 end 归属同一 dispatchId", starts[0]?.dispatchId === attempts[0]?.dispatchId);
+  }
+  {
+    group("用例 15b：正常 completed → 办公室终态仍为 completed（finally 的失败收口不覆盖已有终态、不重发事件）");
+    const attempts: any[] = [];
+    const observer = { onAttempt: (r: any) => { attempts.push(r); } };
+    const h = makeHarness({ jobs: makeJobsService(), config: { observer }, delayMs: 1 });
+    await h.tool.execute({ tasks: [{ id: "office-ok", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const rec = h.jobs!.started[0];
+    const done = await settleWithin(rec.done, 400);
+    check("后台 job 结算 completed", done !== "TIMEOUT" && done.status === "completed");
+    check("办公室终态只发一次且保持 completed / stopReason=completed",
+      attempts.length === 1 && attempts[0].outcome === "completed" && attempts[0].stopReason === "completed");
+  }
+  {
+    group("用例 15c：started.result 拒绝 → 办公室终态只发一次 failed，stopReason 为执行阶段脱敏摘要，job detail 仍保留原文");
+    const attempts: any[] = [];
+    const starts: any[] = [];
+    const observer = {
+      onAttemptStart: (r: any) => { starts.push(r); },
+      onAttempt: (r: any) => { attempts.push(r); },
+    };
+    const raw = "子代理 result 拒绝：api_key=resultsecret987654\n    at runResult (/secret/runner.ts:9:9)\n" + "y".repeat(400);
+    const h = makeHarness({
+      jobs: makeJobsService(),
+      config: { observer },
+      respond: () => Promise.reject(new Error(raw)),
+    });
+    await h.tool.execute({ tasks: [{ id: "office-result-reject", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const rec = h.jobs!.started[0];
+    const done = await settleWithin(rec.done, 400);
+    await new Promise(r => setTimeout(r, 5));
+    check("后台 job 结算 failed，detail 保留多行失败原文（未被办公室摘要的单行 / ≤200 截断改写）",
+      done !== "TIMEOUT" && done.status === "failed"
+      && String(done.detail).includes("子代理 result 拒绝：api_key=***")
+      && String(done.detail).includes("at runResult")
+      && String(done.detail).includes("y".repeat(400)));
+    check("办公室 start 记录恰一次", starts.length === 1);
+    check("办公室终态 onAttempt 只发一次且为 failed", attempts.length === 1 && attempts[0].outcome === "failed");
+    const reason = String(attempts[0]?.stopReason ?? "");
+    check("result 拒绝摘要分辨为执行阶段（不是启动阶段）",
+      reason.startsWith("后台任务执行失败：") && !reason.includes("启动失败"));
+    check("result 拒绝摘要已脱敏（不含原始密钥，保留脱敏占位）",
+      !reason.includes("resultsecret987654") && reason.includes("api_key=***"));
+    check("result 拒绝摘要单行且 ≤200 字符（不传堆栈 / 超长文本）",
+      !reason.includes("\n") && !reason.includes("at runResult") && reason.length > 0 && reason.length <= 200);
+    check("start 与 end 归属同一 dispatchId", starts[0]?.dispatchId === attempts[0]?.dispatchId);
+  }
+  {
+    group("用例 15d：started.result 拒绝含 JSON 密钥 / Authorization Basic → 摘要只给执行阶段概括，不泄原文 / 凭据 / 堆栈");
+    const leaks = [
+      "执行失败：{\"api_key\":\"JSONSECRET_A1B2C3\",\"nested\":{\"token\":\"TOKEN-XYZ-987\"}}\n    at run (/secret/stack.ts:1:1)",
+      "执行失败：Authorization: Basic dXNlcjpwYXNzd29yZA==\n    at run (/secret/stack.ts:2:2)",
+    ];
+    for (let i = 0; i < leaks.length; i += 1) {
+      const attempts: any[] = [];
+      const observer = { onAttempt: (r: any) => { attempts.push(r); } };
+      const h = makeHarness({
+        jobs: makeJobsService(),
+        config: { observer },
+        respond: () => Promise.reject(new Error(leaks[i])),
+      });
+      await h.tool.execute({ tasks: [{ id: "office-sensitive-" + i, skill: "co-fixer", prompt: "任务" }] }, h.exec);
+      const rec = h.jobs!.started[0];
+      const done = await settleWithin(rec.done, 400);
+      await new Promise(r => setTimeout(r, 5));
+      const reason = String(attempts[0]?.stopReason ?? "");
+      check("敏感形态 " + i + "：job 仍 failed 且办公室终态只发一次 failed",
+        done !== "TIMEOUT" && done.status === "failed" && attempts.length === 1 && attempts[0].outcome === "failed");
+      check("敏感形态 " + i + "：只给执行阶段概括（无原文 / 凭据 / 堆栈，≤200）",
+        reason === "后台任务执行失败"
+        && !reason.includes("JSONSECRET_A1B2C3") && !reason.includes("TOKEN-XYZ-987")
+        && !reason.includes("dXNlcjpwYXNzd29yZA") && !reason.includes("Authorization")
+        && !reason.includes("at run") && reason.length <= 200);
+    }
+  }
+  {
+    group("用例 15e：result 拒绝与取消 / 超时竞速 → 办公室终态与 stopReason 仍按中断归因且只发一次");
+    const timeoutAttempts: any[] = [];
+    const h = makeHarness({
+      jobs: makeJobsService(),
+      config: { observer: { onAttempt: (r: any) => { timeoutAttempts.push(r); } } },
+      settings: { schedule: { wallClockBudgetMs: 20 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不结算：只由超时结算 */ }),
+      settleOnAbort: true,
+      rejectOnAbort: true,                          // abort 时同步 reject result（进入 result 拒绝出口）
+    });
+    await h.tool.execute({ tasks: [{ id: "office-timeout", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const done = await settleWithin(h.jobs!.started[0].done, 400);
+    await new Promise(r => setTimeout(r, 5));
+    check("超时 job 仍 failed 且 detail 含超时",
+      done !== "TIMEOUT" && done.status === "failed" && String(done.detail).includes("超时"));
+    check("超时办公室终态只发一次 timeout / stopReason=超时（未被 result 拒绝改成 failed）",
+      timeoutAttempts.length === 1 && timeoutAttempts[0].outcome === "timeout" && timeoutAttempts[0].stopReason === "超时");
+
+    const cancelAttempts: any[] = [];
+    const h2 = makeHarness({
+      jobs: makeJobsService(),
+      config: { observer: { onAttempt: (r: any) => { cancelAttempts.push(r); } } },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不结算：只由 cancel 结算 */ }),
+      settleOnAbort: true,
+      rejectOnAbort: true,
+    });
+    await h2.tool.execute({ tasks: [{ id: "office-cancel", skill: "co-fixer", prompt: "任务" }] }, h2.exec);
+    const rec2 = h2.jobs!.started[0];
+    check("取消前子代理已启动", await waitFor(() => h2.spawned.length === 1, 300));
+    rec2.cancel();
+    const done2 = await settleWithin(rec2.done, 300);
+    await new Promise(r => setTimeout(r, 5));
+    check("取消 job 仍 killed", done2 !== "TIMEOUT" && done2.status === "killed");
+    check("取消办公室终态只发一次 aborted / stopReason=已取消（job_kill / owner 释放）",
+      cancelAttempts.length === 1 && cancelAttempts[0].outcome === "aborted"
+      && cancelAttempts[0].stopReason === "已取消（job_kill / owner 释放）");
+  }
+
   check("全程无 unhandledRejection（取消/超时/孤儿清理都不留无主拒绝）", unhandled.length === 0);
   console.log("\n总计：" + (pass + fail) + " 条断言，PASS " + pass + "，FAIL " + fail);
   process.exit(fail ? 1 : 0);

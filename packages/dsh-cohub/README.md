@@ -29,7 +29,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ### 1. 前置条件
 
-支持的 DSH 版本范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2`。`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖使用相同范围。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
+`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 这一个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
+
+> **未发布**：`0.4.0-alpha.1` 兼容是当前源码工作树中尚未发布的适配，npm 上已发布的 `dsh-cohub@0.18.0` 不包含此范围，不能理解为已发布版支持 alpha。发版后以新版本号提供；首屏版本锚点仍对应已发布的 `v0.18.0`。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -455,8 +457,8 @@ graphify:
 
 ## 兼容性
 
-宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0` 和 `^3.19.0`。
-本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页。
+宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3` 和 `^3.19.0 || 3.20.2-alpha.3`（各自保留原范围，额外仅接受所列精确 alpha 版本）。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` 已由本地 devDependencies 覆盖，alpha 适配须用下面的真实 SDK 门禁单独校验。
 注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
 - **0.1 的 settings namespace 机制已移除**：`installSettingsSection` / `settingsNamespace` 在
@@ -474,6 +476,34 @@ graphify:
   （真实 spawn/fork transport 的进程内实现、真实 LLM provider、preset 树真实挂载）由宿主集成验证覆盖，
   单测不冒称完全覆盖。
 - **continuable 子代理冷恢复后回到父 preset 全量工具**：`toolFilter` 不进 subagent descriptor，冷恢复（进程重启后接续）时子代理回到父 preset 的完整工具面。因此**工具隔离主要靠 `agentPreset` 承担**（`cohub-subagent-readonly` / `cohub-subagent-write`），不要把 `toolFilter` 当作安全边界。
+
+### 真实 SDK 兼容门禁（`test:dsh-compat`）
+
+从仓库根进入内核包，先确保内核自身依赖已安装，再对**独立安装**的目标版本 `@deepseek-ai/dsh` 运行兼容门禁（只读、离线，不读用户配置、不写文件）：
+
+```bash
+# 内核需已 npm ci（脚本使用内核 devDependencies 中的 semver）
+cd packages/dsh-cohub
+npm ci
+
+# SDK 目录可用独立空目录安装，不影响主树或内核的 devDependencies
+npm install --prefix <独立空目录> @deepseek-ai/dsh@<版本>
+
+npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路径> --version <精确版本>
+```
+
+- 脚本参数：`--sdk` 必须指向独立安装 `@deepseek-ai/dsh` 后的 `node_modules` **绝对路径**，`--version` 必须是完整精确版本号（不接受范围或前缀）；例如验证 `0.4.0-alpha.1` 时，`--version` 写 `0.4.0-alpha.1`，`--sdk` 写该独立安装目录下的 `node_modules` 绝对路径。
+- 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出。
+- 宿主兼容判定分两套：调用传入 SDK 的 app-boot `getDshRuntimeVersion` / `evaluatePluginCompatibility`，**仅判定** `dsh-cohub` 与 `dsh-cohub-office` 两个插件的 `engines.dsh`（不用于 peer 判定）；两包每条直接 `peerDependencies`（含可选 peer、`dsh-client-locale`、独立版本的 `cordis` / `schemastery`）则从该 SDK 显式安装清单读取实际版本，直接用标准 npm `semver.satisfies` 的默认 prerelease 语义逐条独立判定，不开启 `includePrerelease`、不依赖 `engines.dsh` 的结果，也不把 peer 伪装成 `engines.dsh`。范围须显式允许所需预发布版本（例如 `^4.1.0` 不匹配 `4.2.2-alpha.3`，必须写出 `4.2.2-alpha.3`）。
+- **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不代表已发布 npm 包包含该适配。
+
+### 旧 `test:rc5` 的用途（仅 DSH `0.2.2-rc.5`）
+
+`npm run test:rc5`（`node test/route-receipt-rc5.ts`）是**旧版 `0.2.2-rc.5` 的离线路由回执生命周期验收**，保留用于守住那条宿主生命周期，不是长期兼容门禁，也不验证 `0.4.0-alpha.1`：
+
+- 用安装态 `0.2.2-rc.5` SDK 起一个真实宿主（cordis + sessions + llm + tools + agent-loop + subagent 等），只把模型换成内存脚本 adapter（不发第三方请求），验证快速完成的子任务在 `await run.result` 返回时子会话已被宿主释放的情况下，`RouteEpochObserver` 仍能给出该 child 自己的 `provider` / `model`；并覆盖同模型换 provider、并发、重试、fork 归属与后台 job 回执贯通。
+- SDK 解析：用环境变量 `DSH_COHUB_RC5_SDK` 指向 rc.5 的 `node_modules`（`DSH_COHUB_RC5_VERSION` 可覆盖预期版本，缺省为 `0.2.2-rc.5`）；未设置时从测试文件所在包向上逐级探测已安装的 `node_modules`，仅当其中 `@deepseek-ai/dsh-subagent` 版本正好符合预期才使用。
+- 默认对应 **DSH `0.2.2-rc.5`**；找不到对应 SDK 或版本不符时打印 `SKIP` 并退出 0（不算失败）。因此「缺包与版本错误必须失败」的校验由上面的 `test:dsh-compat` 承担，不能拿 `test:rc5` 的 SKIP 当成兼容通过。
 
 ### 环境契约持久化
 
@@ -568,6 +598,9 @@ node test/env-sig-p3.ts    # 环境契约持久化（50 用例）
 node test/skills-contract.ts # 技能契约：四角色验证纪律 + 证据复用 + 扩大条件（直接读 skills/*.md）
 npm run test:runtime      # DSH 0.2 运行期契约（真实 schemastery/Volatile/defineTool + cordis 挂载）
 npm run test:host         # DSH 0.2 宿主集成门禁（真实 Loader/SettingsForms/subagents/app-boot preflight）
+npm run test:dsh-compat -- --sdk <独立安装 @deepseek-ai/dsh 后的 node_modules 绝对路径> --version <精确版本>
+                          # 真实安装态 SDK 兼容门禁（缺包/版本/导出/peer 错误一律失败，见「兼容性」）
+npm run test:rc5          # 旧版 0.2.2-rc.5 路由回执生命周期离线验收（找不到对应 SDK 时 SKIP，不代替门禁）
 ```
 
 ### 目录结构
@@ -580,6 +613,7 @@ scripts/
   guard-schema.ts       Config / ScheduleConfig schema 与 cordis.patch.yml 一致性校验
   build-client.js       src/client/index.js → lib/client.js
   audit-session.mjs     会话导出目录审计 / 回归
+  test-dsh-compat.mjs   真实安装态 DSH SDK 兼容门禁（engines.dsh / peer / 导出 / 版本）
   deploy-preset.ps1     手动部署内置 preset 到用户 preset root（幂等，防嵌套）
 src/
   index.ts              插件行入口（apply、Config schema、三切片 schema、preset 安装接线）
@@ -611,6 +645,7 @@ test/
   runtime-0.2.ts        DSH 0.2 运行期契约
   host-integration.ts   宿主集成门禁（真实 Loader / SettingsForms / subagents）
   skills-contract.ts    技能契约（四角色验证纪律 + 证据复用）
+  route-receipt-rc5.ts  旧版 0.2.2-rc.5 路由回执生命周期离线验收（test:rc5）
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）
   preset-schema.ts      preset YAML schema 断言（persona.prefix / 无 text: / 不挂 tool-cordis / 无 tab 缩进）

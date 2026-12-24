@@ -4,7 +4,7 @@
   "description": "CoHub 办公室插件：把 CoHub 委派生命周期（cohubLifecycle）投影为可浏览的办公室面板与官方右侧栏 tab；首期仅支持 CoHub 委派事件。",
   "type": "module",
   "engines": {
-    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2"
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1"
   },
   "main": "lib/index.js",
   "exports": {
@@ -58,8 +58,8 @@
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1 || ^0.3.0-rc.2"
+    "@deepseek-ai/cordis": "^4.1.0 || 4.2.2-alpha.3",
+    "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
