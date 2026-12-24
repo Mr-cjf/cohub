@@ -1,6 +1,6 @@
 # dsh-cohub-office
 
-> 本文对应 **v0.1.0**。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.1.1**（适配 DSH `0.4.0-alpha.1`，与内核 `dsh-cohub@0.18.1` 配套发布）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可交互的办公室场景，挂到 DeepSeek Harness
 的全局主视图与每个会话的右侧栏。内核 `dsh-cohub` 不依赖本包，本包只消费内核公开的服务与公共 API。
@@ -34,7 +34,7 @@ CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可�
 
 - **宿主版本范围**：`engines.dsh` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`。保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 这一个精确版本**；0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，不满足时插件不会加载。
 - **peer 范围**：`@deepseek-ai/dsh-home-paths` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`；`@deepseek-ai/cordis` 为 `^4.1.0 || 4.2.2-alpha.3`（保留原范围，额外仅接受所列精确 alpha 版本）。两者在 `peerDependenciesMeta` 中均标注为 `optional: true`。内核 `dsh-cohub` 对自身直接依赖声明同一套 DSH 版本范围，两包保持一致。
-- **未发布提示**：`0.4.0-alpha.1` 兼容是**当前源码工作树中尚未发布**的适配。npm 上已发布的 `dsh-cohub-office@0.1.0` 不包含此范围，已发布的内核 `0.18.0` 同样不包含，不能理解为已发布版支持 alpha。发版后以新版本号提供；首屏版本锚点仍对应已发布的 `v0.1.0`。
+- **配套发布**：本版 `dsh-cohub-office@0.1.1` 与内核 `dsh-cohub@0.18.1` 配套支持 DSH `0.4.0-alpha.1`；使用 alpha.1 时两包需同时升级到上述版本，仅升级其中一包不构成完整适配。此前已发布的 `dsh-cohub-office@0.1.0` 与 `dsh-cohub@0.18.0` 均不包含该适配。
 - **真实 SDK 校验**：门禁由内核包提供，一条命令同时校验 `dsh-cohub` 与 `dsh-cohub-office` 的 `engines.dsh` 和每条直接 peer；其中 `engines.dsh` 由传入 SDK 的 app-boot `evaluatePluginCompatibility` 判定，每条直接 peer 则从 SDK 显式安装清单读取实际版本，用标准 npm `semver.satisfies` 的默认 prerelease 语义独立判定（不依赖 `engines.dsh` 结果）。只读、离线，缺包、路径错误、版本不匹配或范围不兼容一律退出码 1 失败（绝不 SKIP）：
 
   ```bash
@@ -48,7 +48,7 @@ CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可�
   npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路径> --version <精确版本>
   ```
 
-  脚本参数：`--sdk` 必须是独立安装 `@deepseek-ai/dsh` 后的 `node_modules` 绝对路径，`--version` 必须是完整精确版本号（不接受范围或前缀，如 `0.4.0-alpha.1`）。通过只证明当前源码与该 SDK 兼容，不代表已发布版本支持 alpha。内核旧 `test:rc5` 只对应 DSH `0.2.2-rc.5` 的路由回执验收，不校验本包。
+  脚本参数：`--sdk` 必须是独立安装 `@deepseek-ai/dsh` 后的 `node_modules` 绝对路径，`--version` 必须是完整精确版本号（不接受范围或前缀，如 `0.4.0-alpha.1`）。通过只证明当前源码与该 SDK 兼容，不替代宿主加载插件时的版本校验。内核旧 `test:rc5` 只对应 DSH `0.2.2-rc.5` 的路由回执验收，不校验本包。
 
 ## 客户端注册项
 

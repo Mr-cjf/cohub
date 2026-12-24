@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.18.0**（委派固定后台，移除前台选项；支持原生步骤边界暂停/恢复、同会话取消与引导、受管结果分页读取）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.18.1**（适配 DSH `0.4.0-alpha.1`，新增真实 SDK 兼容门禁 `test:dsh-compat`，并修复后台子代理启动失败时办公室视图缺少失败原因）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -31,7 +31,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 `engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 这一个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> **未发布**：`0.4.0-alpha.1` 兼容是当前源码工作树中尚未发布的适配，npm 上已发布的 `dsh-cohub@0.18.0` 不包含此范围，不能理解为已发布版支持 alpha。发版后以新版本号提供；首屏版本锚点仍对应已发布的 `v0.18.0`。
+> **配套发布**：本版 `dsh-cohub@0.18.1` 与 `dsh-cohub-office@0.1.1` 配套支持 DSH `0.4.0-alpha.1`；使用 alpha.1 时两包需同时升级到上述版本，仅升级其中一包不构成完整适配。此前已发布的 `dsh-cohub@0.18.0` 不包含该适配。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -80,7 +80,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 安装办公室插件：
 
 ```bash
-dsh plugin --profile web add dsh-cohub-office@0.1.0
+dsh plugin --profile web add dsh-cohub-office@0.1.1
 ```
 
 办公室包通过内核公开的 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）订阅委派事件，因此需要内核
@@ -495,7 +495,7 @@ npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路�
 - 脚本参数：`--sdk` 必须指向独立安装 `@deepseek-ai/dsh` 后的 `node_modules` **绝对路径**，`--version` 必须是完整精确版本号（不接受范围或前缀）；例如验证 `0.4.0-alpha.1` 时，`--version` 写 `0.4.0-alpha.1`，`--sdk` 写该独立安装目录下的 `node_modules` 绝对路径。
 - 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出。
 - 宿主兼容判定分两套：调用传入 SDK 的 app-boot `getDshRuntimeVersion` / `evaluatePluginCompatibility`，**仅判定** `dsh-cohub` 与 `dsh-cohub-office` 两个插件的 `engines.dsh`（不用于 peer 判定）；两包每条直接 `peerDependencies`（含可选 peer、`dsh-client-locale`、独立版本的 `cordis` / `schemastery`）则从该 SDK 显式安装清单读取实际版本，直接用标准 npm `semver.satisfies` 的默认 prerelease 语义逐条独立判定，不开启 `includePrerelease`、不依赖 `engines.dsh` 的结果，也不把 peer 伪装成 `engines.dsh`。范围须显式允许所需预发布版本（例如 `^4.1.0` 不匹配 `4.2.2-alpha.3`，必须写出 `4.2.2-alpha.3`）。
-- **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不代表已发布 npm 包包含该适配。
+- **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不替代宿主加载插件时的版本校验。
 
 ### 旧 `test:rc5` 的用途（仅 DSH `0.2.2-rc.5`）
 

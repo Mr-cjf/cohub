@@ -2,12 +2,12 @@
 
 本文件记录 dsh-cohub-office 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.1] - 2026-12-24
 
 ### 变更
 
-- **DSH 0.4.0-alpha.1 兼容适配（源码，尚未发布）。** `engines.dsh` 与 `@deepseek-ai/dsh-home-paths` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2` 基础上额外仅接受精确版本 `0.4.0-alpha.1`；`@deepseek-ai/cordis` 的 peer 范围扩展为 `^4.1.0 || 4.2.2-alpha.3`；本地 dev 依赖仍锁 `0.2.2-rc.1`。已发布的 `0.1.0` 不包含这些改动。
-- README 补充兼容性说明：宿主版本与 peer 范围、真实 SDK 兼容门禁由内核 `npm run test:dsh-compat` 一并校验本包的 `engines.dsh`（传入 SDK 的 app-boot 判定）与直接 peer（标准 npm `semver.satisfies` 默认 prerelease 语义独立判定）。
+- **DSH 0.4.0-alpha.1 兼容适配（与内核 `dsh-cohub@0.18.1` 配套发布）。** `engines.dsh` 与 `@deepseek-ai/dsh-home-paths` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2` 基础上额外仅接受精确版本 `0.4.0-alpha.1`；`@deepseek-ai/cordis` 的 peer 范围扩展为 `^4.1.0 || 4.2.2-alpha.3`；本地 dev 依赖仍锁 `0.2.2-rc.1`。此前已发布的 `0.1.0` 不包含这些改动。
+- 真实 SDK 兼容门禁由内核 `dsh-cohub@0.18.1` 提供（`npm run test:dsh-compat`），一条命令同时校验本包的 `engines.dsh`（传入 SDK 的 app-boot 判定）与直接 peer（标准 npm `semver.satisfies` 默认 prerelease 语义独立判定）；本包不新增单独的兼容门禁脚本。README 同步补充宿主版本与 peer 范围、校验命令及两包配套升级说明。
 
 ## [0.1.0] - 2026-12-22
 

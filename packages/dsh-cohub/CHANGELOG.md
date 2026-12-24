@@ -2,17 +2,17 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.18.1] - 2026-12-24
 
 ### 变更
 
-- **DSH 0.4.0-alpha.1 兼容适配。** `engines.dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2` 基础上额外仅接受精确版本 `0.4.0-alpha.1`；`@deepseek-ai/cordis` 额外接受 `4.2.2-alpha.3`，`@deepseek-ai/schemastery` 额外接受 `3.20.2-alpha.3`。本地 dev 依赖仍为 `0.2.2-rc.1`。`0.18.0` 不包含这些改动。
+- **DSH 0.4.0-alpha.1 兼容适配。** `engines.dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2` 基础上额外仅接受精确版本 `0.4.0-alpha.1`；`@deepseek-ai/cordis` 额外接受 `4.2.2-alpha.3`，`@deepseek-ai/schemastery` 额外接受 `3.20.2-alpha.3`。本地 dev 依赖仍为 `0.2.2-rc.1`。此前已发布的 `0.18.0` 不包含这些改动。
 - **新增 `npm run test:dsh-compat` 真实 SDK 兼容门禁。** 通过 `--sdk` 传入独立安装的 `@deepseek-ai/dsh` 的 `node_modules` 绝对路径、通过 `--version` 传入精确版本，校验 CLI 及 CoHub 依赖的 `@deepseek-ai/dsh-*` 包显式存在、版本一致、模块解析不回退到祖先 `node_modules` 且运行时导出完整；同时校验 `dsh-cohub` 与 `dsh-cohub-office` 的 `engines.dsh` 及全部直接 peer 依赖。缺包、版本错误、不兼容或参数缺失一律失败，不 SKIP；通过只代表当前源码与传入 SDK 兼容。
 - 保留旧 `npm run test:rc5`（`test/route-receipt-rc5.ts`）作为 `0.2.2-rc.5` 的路由回执生命周期验收：默认要求 `0.2.2-rc.5`，找不到对应 SDK 时 SKIP，不替代 `test:dsh-compat`。README 同步补充兼容范围、真实 SDK 校验命令与旧 `test:rc5` 的用途。
 
 ### 修复
 
-- **后台子代理启动失败时，办公室视图会显示失败原因。** 固定后台委派路径下，启动失败后办公室视图此前只显示失败状态而没有原因，用户无法判断是启动失败还是运行中失败，也无法据此排查；失败原文仍保留在后台 job 的 `detail` 中。现在内核会把启动异常的单行、脱敏、截短（不超过 200 字符）失败原因发送到办公室终态；取消、超时仍沿用原有文案，优先级与协议未改。该问题属于 CoHub 自身后台委派的报错展示缺陷，不是宿主升级导致；`0.18.0` 不包含此修复。
+- **后台子代理启动失败时，办公室视图会显示失败原因。** 固定后台委派路径下，启动失败后办公室视图此前只显示失败状态而没有原因，用户无法判断是启动失败还是运行中失败，也无法据此排查；失败原文仍保留在后台 job 的 `detail` 中。现在内核会把启动异常的单行、脱敏、截短（不超过 200 字符）失败原因发送到办公室终态；取消、超时仍沿用原有文案，优先级与协议未改。该问题属于 CoHub 自身后台委派的报错展示缺陷，不是宿主升级导致；此前已发布的 `0.18.0` 不包含此修复。
 
 ## [0.18.0] - 2026-12-24
 
