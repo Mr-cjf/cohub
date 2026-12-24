@@ -544,14 +544,18 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && orchestratorMd.includes("**禁止**反复 `job_output` / `job_list`")
     && orchestratorMd.includes("公开参数只传 `tasks`，不传 `background`")
     && readme.includes("`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job")
-    && readme.includes("都不再要求传 `background`")
+    && readme.includes("移除 `background` 前台选项，只公开 `tasks`")
+    && readme.includes("旧 `background` 参数（含 `false`）被忽略，不再有前台内联模式")
     && readme.includes("不建议 `wait: true`")
     && !readme.includes("显式 `background: false` 才前台内联"));
-  check("B1/S1：CHANGELOG 记录未发布的只后台 / 完成通知口径；仅台账说明同步到 README/CHANGELOG",
-    /^## \[Unreleased\]/m.test(changelog)
-    && changelog.includes("`delegate_batch` 对外只支持 `tasks`")
-    && changelog.includes("不再要求传 `background`")
-    && changelog.includes("不轮询") && changelog.includes("不建议 `wait: true`")
+  const release018At = changelog.indexOf("## [0.18.0]");
+  const release017At = release018At >= 0 ? changelog.indexOf("## [0.17.0]", release018At + 1) : -1;
+  const changelog018 = release018At >= 0 && release017At > release018At ? changelog.slice(release018At, release017At) : "";
+  check("B1/S1：CHANGELOG [0.18.0] 记录只后台 / 完成通知口径；仅台账说明同步到 README/CHANGELOG，历史台账保留",
+    changelog018.length > 0
+    && changelog018.includes("`delegate_batch` 对外仅公开 `tasks`")
+    && changelog018.includes("不再要求传 `background`")
+    && changelog018.includes("不轮询") && changelog018.includes("不建议 `wait: true`")
     && readme.includes("后台通知仅台账") && changelog.includes("通知中继本版只做台账"));
 }
 

@@ -2,7 +2,7 @@
 // 覆盖：orchestrator / co-team-lead 两个纯调度技能的 result 读取契约（旧 locator 再委派读法替换）、
 //       受托角色 explorer / fixer / planner 的完整输出与旧 locator 再委派指引清除、
 //       orchestrator 白名单文案与运行时角色快照/团队名单的一致性、
-//       README / CHANGELOG[Unreleased] 同步说明；并校验生成物 src/skills.ts 与 src/client/role-catalog.data.js。
+//       README / CHANGELOG [0.18.0] 同步说明；并校验生成物 src/skills.ts 与 src/client/role-catalog.data.js。
 // 定位：只读 skills/*.md、包根文档与两份生成物；不触宿主、不联网、与 cwd 无关。
 // 用法：node test/skills-background-guidance.ts（node >= 24 类型剥离）
 import { readFileSync } from "node:fs";
@@ -49,7 +49,7 @@ const RESULT_CALL = 'delegate_control({ action: "result", jobId, offset: 0, limi
 const orchResultSection = between(orchestrator, "**受管任务结果读取", "### 规则 3");
 const leadResultSection = between(teamLead, "### 结果读取", "## 禁止事项");
 const readmeResultSection = between(readme, "**被裁剪的受管任务结果**", "\n\n");
-const changelogUnreleased = between(changelog, "## [Unreleased]", "## [0.17.0]");
+const changelog018 = between(changelog, "## [0.18.0]", "## [0.17.0]");
 
 /** 纯调度角色与用户文档共同的受管结果读取契约。 */
 function checkResultContract(prefix: string, section: string): void {
@@ -106,16 +106,23 @@ check("README·delegate_control 动作列表含 result", readme.includes("`list`
 check("README·result 仅按 taskId/jobId 读已完成受管任务最终文本", readme.includes("`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本"));
 check("README·保留等待与按需查询说明", readme.includes("通知已带结果或完整正文时直接使用，不重复读") && readme.includes('delegate_control({ action: "status" })'));
 
-// ---- 用例 6：CHANGELOG [Unreleased] 同步 ----
-group("用例 6：CHANGELOG [Unreleased] 同步");
-check("Unreleased 段存在", changelogUnreleased.length > 200);
-check("保留既有委派提示词更正条目", changelogUnreleased.includes("委派提示词与文档更正（未发布）"));
-check("记录受管任务结果读取口径", changelogUnreleased.includes("受管任务结果读取口径（未发布）"));
-check("记录不再按 locator 再委派读受管结果", changelogUnreleased.includes("不再为读取被预算裁剪的受管后台任务结果而按 locator 再委派子代理"));
-check("记录 result 调用形状与 UTF-8 字节 / limit 范围", changelogUnreleased.includes(RESULT_CALL) && changelogUnreleased.includes("UTF-8 字节") && changelogUnreleased.includes("4..8192"));
-check("记录 nextOffset / hasMore 续读", changelogUnreleased.includes("nextOffset") && changelogUnreleased.includes("hasMore") && changelogUnreleased.includes("按需续读"));
-check("记录仅 completed 可读、过期或不可用如实说明", changelogUnreleased.includes("state=completed") && changelogUnreleased.includes("原文过期或不可用") && changelogUnreleased.includes("如实说明"));
-check("记录不得凭 locator/路径读取任务、非任务来源纪律不变", changelogUnreleased.includes("不得凭 locator/路径读取任务") && changelogUnreleased.includes("非任务来源的 locator 纪律不变"));
+// ---- 用例 6：CHANGELOG [0.18.0] 同步 ----
+group("用例 6：CHANGELOG [0.18.0] 同步");
+check("0.18.0 段存在", changelog018.length > 200);
+check("保留委派提示词与文档口径更正条目", changelog018.includes("简化回执与提示词口径") && changelog018.includes("委派技能源文档、brief、README、配置注释"));
+check("记录受管任务结果读取口径", changelog018.includes("完成通知与受管结果分页") && changelog018.includes("结果优先采用 DSH 完成通知"));
+check("记录不再按 locator 读取受管结果，改按 taskId/jobId 直接读取",
+  /不得凭 locator\s*\/\s*路径读取任务/.test(changelog018)
+  && changelog018.includes('可按 `taskId` / `jobId` 调用 `delegate_control({ action: "result", offset, limit })` 读取原文'));
+check("记录 result 调用形状与 UTF-8 字节 / limit 范围（默认 4096）",
+  changelog018.includes('delegate_control({ action: "result", offset, limit })')
+  && changelog018.includes("`taskId` / `jobId`") && changelog018.includes("UTF-8 字节")
+  && changelog018.includes("4..8192") && changelog018.includes("默认 4096"));
+check("记录 nextOffset / hasMore 续读", changelog018.includes("nextOffset") && changelog018.includes("hasMore") && changelog018.includes("续读"));
+check("记录仅 completed 可读、过期或不可用如实说明", changelog018.includes("state=completed") && changelog018.includes("原文过期或不可用") && changelog018.includes("如实说明"));
+check("记录不得凭 locator/路径读取任务、非任务来源纪律不变",
+  /不得凭 locator\s*\/\s*路径读取任务/.test(changelog018)
+  && changelog018.includes("非任务来源的 locator 纪律不变"));
 
 // ---- 用例 7：受托角色（explorer / fixer / planner）源与生成物 ----
 group("用例 7：受托角色完整输出保留、旧 locator 再委派指引清除（源 + 生成物）");
