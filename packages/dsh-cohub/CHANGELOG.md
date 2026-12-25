@@ -2,6 +2,14 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.19.1] - 2026-12-25
+
+本版修复裁决接手重派后关闭通知的文案矛盾。冻结契约保持不变：未新增 action / state / 终态 / 拒绝码。
+
+### 修复
+
+- **主代理裁决 `continue` / `redirect` / `guide` 并接手重派后，旧交接的关闭通知不再误报「已最终停止」。** 此前主代理裁决 `continue` / `redirect` / `guide` 并经 `fromHandoffId` 接手重派后，旧交接的关闭通知仍误写为「已最终停止」/「主代理明确裁决最终停止（force）」，与实际裁决矛盾。现在标题与摘要终态标签改为「已交接给新任务（旧轮收口）」，证据行与尾注写明裁决类型（主代理裁决 `<verdict>` 并已接手重派，新任务 id 可见）；`stage` 仍为 `closed`、`closedBy` 枚举不变。裁决 `stop`、无响应强停、子代理自己交代完整三种收口的文案不变。仅展示层新增 `handedOff` 标记，未新增 action / state / 终态 / 拒绝码。
+
 ## [0.19.0] - 2026-12-25
 
 本版把超时从「直接终止」改为「先交接现场、再挂起等主代理裁决」，并新增自动现场摘要与裁决通道。冻结契约保持不变：未新增 action / state / 终态 / 拒绝码。
