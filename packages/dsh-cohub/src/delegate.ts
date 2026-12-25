@@ -18,7 +18,20 @@ import { evaluateInheritanceGate, shouldRetryWithoutPreset } from "./delegate-pr
 // 优先级：delegateEnvContract.text（P1 手工覆盖）> manual 的 Config contract > 命中缓存
 // > DEFAULT_ENV_CONTRACT（探针式）；use="off" 不读不写；读写失败静默降级，行为不劣化。
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { formatBackgroundSubmittedNotice } from "./background-notice.ts";
+import { clipUtf8Bytes, formatBackgroundSubmittedNotice, utf8ByteLength } from "./background-notice.ts";
+// 任务 #4：把交接接入单发 delegate（复用任务 #1 的交接框架：同源指令文本、摘要生成器、协调器服务名）。
+import {
+  COHUB_BACKGROUND_HANDOFF_SERVICE,
+  DEFAULT_VERDICT_BUDGET_MS,
+  TERMINAL_HANDOFF_SUMMARY_BYTES,
+  buildHandoffSummary,
+  formatHandoffInstruction,
+  registerSuspendedRunRelease,
+  releaseSuspendedRun,
+  sanitizeHandoffText,
+  type BackgroundHandoffHub,
+  type HandoffRecord,
+} from "./background-handoff.ts";
 import {
   buildRouteReceipt,
   captureRouteEpoch,
@@ -410,6 +423,24 @@ export function resolveRoleTables(config?: DelegateConfig, settingsNow?: any): {
 export const DELEGATE_PERSONA = "你是被委派的专职代理：严格遵循任务消息中的角色定义、关键约束、输出格式与工具指令，并完成末尾的具体任务。"
   + "你的首条用户消息（下方任务书）已含 `--- 你的具体任务 ---` 分隔符，即身份判据成立：不要调用 skill 工具加载 co-orchestrator 技能——技能指令已由 brief 注入。"
   + PARALLEL_TOOL_DISCIPLINE;
+
+/**
+ * 启动提示里的「交接约定」段（任务 #4）：让子代理**一开始就知道**被要求交接时要按五项交代。
+ * 措辞与 formatHandoffInstruction 同源——直接取同一份五项清单行（同一函数输出按序号过滤），
+ * 不另造一套模板；显式声明「只是格式预告，不是停机指令」，避免子代理误以为此刻就要停下。
+ */
+const HANDOFF_FORMAT_ITEMS: string = (() => {
+  const sample = formatHandoffInstruction({ handoffId: "（交接号以请求为准）", reason: "（原因以请求为准）" });
+  return sample.split("\n").filter((line) => /^[1-5]\. /.test(line)).join("\n");
+})();
+
+export const DELEGATE_HANDOFF_GUIDE = "\n\n--- 交接约定（收到【cohub 交接请求】时按此回报） ---\n\n"
+  + "运行中若收到以【cohub 交接请求】开头、带交接号的消息，表示主代理要你立即交代现场："
+  + "先停下新操作，不要重跑或继续原工作，也不要再修改文件；只依据已经发生的事实，"
+  + "按下面五项简短回报当前情况，回复首行原样带上该交接号，写完五项后停下等待主代理裁决：\n"
+  + HANDOFF_FORMAT_ITEMS
+  + "\n要求：只要事实，简短直接；不要贴完整参数、文件内容、凭据或内部推理。"
+  + "\n（本段只是格式预告，不是停机指令；没有收到交接请求时无需动作。）";
 
 /** 子代理 spawn transport 名（非 LLM provider；别跟 agentOptions.provider 搞混） */
 export const DEFAULT_SPAWN_TRANSPORT = "spawn";
@@ -2369,6 +2400,461 @@ export function resolveOwnerSessionId(exec: any): string | undefined {
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
+// ── 任务 #4：交接接入单发 delegate（协调器解析 + 终态摘要/详情） ─────────────────────────────
+
+/** 一次 attempt 的交接停止结果（由致命档看门狗的「先交接再停」序列产出；失败出口与后台终态共用）。 */
+export interface DelegateHandoffTerminal {
+  readonly handoffId?: string;
+  readonly requested: boolean;
+  readonly delivered: boolean;
+  /** 是否确认无响应（只有 delivered + 有观察通道 + 窗口到期 + 未完整回复 才为 true）。 */
+  readonly unresponsive: boolean;
+  readonly basis?: "unresponsive" | "forced" | "completed";
+  readonly closed: boolean;
+  /** M1：是否已进入挂起（hub phase=suspended + interrupt keepInbox:true，保留 Activation 等待主代理裁决）。 */
+  readonly suspended?: boolean;
+  readonly closeError?: string;
+  /** 发起 / 序列异常的脱敏描述（不算无响应证据）。 */
+  readonly error?: string;
+  readonly summary?: string;
+  readonly record?: HandoffRecord;
+}
+
+/**
+ * 解析交接协调器（index.ts provide 的 cohubBackgroundHandoff 服务）：owner 的 ctx 优先、插件 ctx 兜底。
+ * 找不到（旧宿主 / 嵌入测试未接线）返回 undefined → 调用方保持既有 stall 语义（立即中止，不等待窗口）。
+ */
+export function resolveBackgroundHandoffHub(ctx: any, owner?: any): BackgroundHandoffHub | undefined {
+  const pick = (c: any): BackgroundHandoffHub | undefined => {
+    if (!c) return undefined;
+    try {
+      const viaGet = typeof c.get === "function" ? c.get(COHUB_BACKGROUND_HANDOFF_SERVICE) : undefined;
+      if (viaGet !== undefined && viaGet !== null) return viaGet as BackgroundHandoffHub;
+    } catch { /* 落到 reflect 通道 */ }
+    try {
+      const viaReflect = c.reflect?.get?.(COHUB_BACKGROUND_HANDOFF_SERVICE, false);
+      if (viaReflect !== undefined && viaReflect !== null) return viaReflect as BackgroundHandoffHub;
+    } catch { /* 下一顺位 */ }
+    try {
+      const direct = c[COHUB_BACKGROUND_HANDOFF_SERVICE];
+      if (direct !== undefined && direct !== null) return direct as BackgroundHandoffHub;
+    } catch { /* 不可读属性：放弃 */ }
+    return undefined;
+  };
+  const hub = pick(owner?.ctx) ?? pick(ctx);
+  if (hub === undefined || hub === null) return undefined;
+  if (typeof hub.requestHandoff !== "function" || typeof hub.closeHandoff !== "function") return undefined;
+  return hub;
+}
+
+/** 最后工具结果摘要（只取名称/状态/退出码；来源 = 交接现场的最近工具观察，非落盘核验）。 */
+export function formatSceneToolDigest(record?: HandoffRecord): string {
+  const scene = record?.scene;
+  // 无交接 record 时不再给恒定占位：调用方（buildDelegateTimeoutDetail / buildDelegateTerminalSummary）
+  // 用 normalizeToolDigest(input.toolDigest) 给出真实摘录或明写「无」。
+  if (scene === undefined) return "无";
+  const parts: string[] = [];
+  for (const tool of scene.recentTools) {
+    parts.push(tool.name + "[" + tool.status + (tool.exitCode === undefined ? "" : ", exit=" + tool.exitCode) + "]");
+  }
+  if (parts.length === 0) {
+    for (const command of scene.commands) {
+      parts.push(command.name + "[" + command.status + (command.exitCode === undefined ? "" : ", exit=" + command.exitCode) + "]");
+    }
+  }
+  if (parts.length === 0) {
+    return scene.readStatus === "ok" ? "（现场无工具调用记录）" : "（现场未读到：" + scene.readStatus + "）";
+  }
+  return parts.join(" · ");
+}
+
+/** 无交接 record 时，最后工具结果摘要的兜底文本：取不到就明写「无」，绝不留恒空占位。 */
+function normalizeToolDigest(raw: string | undefined): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  return clean.length > 0 ? clean : "无";
+}
+
+// ── 无交接 record 时的安全摘录（与交接现场摘要同一套脱敏口径） ────────────────────────────────
+// 只输出「工具名[状态(, exit=退出码)]」：不输出参数、不输出工具输出正文、不输出文件内容或凭据。
+
+/** 命令类工具（小写短名）：只有它们才解析退出码，口径与 background-handoff.ts 的 classifyTool 一致。 */
+const DIGEST_COMMAND_TOOLS: ReadonlySet<string> = new Set([
+  "bash", "bash_command", "shell", "shell_command", "sh", "zsh", "exec", "execute", "execute_command",
+  "run_command", "run_shell_command", "run", "command", "terminal", "pwsh", "powershell", "cmd",
+  "process", "spawn", "start_process", "terminal_execute",
+]);
+/** 只扫最后多少条事件（有限窗口，绝不读全历史） */
+const DIGEST_EVENT_WINDOW = 200;
+/** 摘要最多展示最近几个工具 */
+const DIGEST_TOOL_LIMIT = 3;
+/** 摘录读取的墙钟上限（异常路径不能因为一次读取把终态摘要挂死） */
+const DIGEST_READ_TIMEOUT_MS = 1_000;
+
+function digestToolName(raw: unknown): string {
+  const clean = String(raw ?? "").replace(/[^A-Za-z0-9._:/-]/g, "").slice(0, 48);
+  return clean.length > 0 ? clean : "unknown";
+}
+
+function digestIsCommandTool(rawName: unknown): boolean {
+  const lower = String(rawName ?? "").toLowerCase().trim();
+  const short = lower.split(/[.:/]/).pop() ?? lower;
+  return DIGEST_COMMAND_TOOLS.has(short);
+}
+
+function digestExitCode(text: string): number | undefined {
+  const match = /(?:exit\s*code|exitcode|exit\s*status|退出码|退出状态)\s*[:：=]?\s*(-?\d{1,3})/i.exec(text);
+  if (match === null) return undefined;
+  const code = Number.parseInt(match[1], 10);
+  return Number.isFinite(code) ? code : undefined;
+}
+
+/** 只取 type==='text' 的块（协议白名单），用于解析退出码；不取 reasoning / tool_call 等其它块 */
+function digestTextBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block === null || typeof block !== "object") continue;
+    const b = block as { type?: unknown; text?: unknown };
+    if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+  }
+  return parts.join("\n");
+}
+
+function digestEventsOf(read: unknown): unknown[] {
+  if (Array.isArray(read)) return read;
+  if (read === null || typeof read !== "object") return [];
+  const rec = read as Record<string, unknown>;
+  if (Array.isArray(rec.events)) return rec.events;
+  const session = rec.session;
+  if (session !== null && typeof session === "object") {
+    const events = (session as Record<string, unknown>).events;
+    if (Array.isArray(events)) return events;
+  }
+  return [];
+}
+
+/**
+ * 从已有的子会话事件（sessionQuery.readSession 的返回值 / 事件数组）里安全摘录「最后工具结果摘要」。
+ * 形状与交接现场摘要一致：`name[status(, exit=N)]`，最近 ≤3 个，以 " · " 连接。
+ * 关联口径：tool/call 的 data.callId ↔ tool/result 的 data.message.toolCallId（回退 data.toolCallId / data.callId），
+ * 只按 id 关联、不按顺序猜。取不到任何工具调用记录返回 undefined（调用方写明「无」）。
+ */
+export function formatSessionToolDigest(read: unknown, windowEvents: number = DIGEST_EVENT_WINDOW): string | undefined {
+  const all = digestEventsOf(read);
+  if (all.length === 0) return undefined;
+  const events = windowEvents > 0 && all.length > windowEvents ? all.slice(all.length - windowEvents) : all;
+  interface DigestTool { name: string; status: "running" | "ok" | "failed"; exitCode?: number; command: boolean }
+  const tools: DigestTool[] = [];
+  const byCallId = new Map<string, DigestTool>();
+  for (const event of events) {
+    if (event === null || typeof event !== "object") continue;
+    const e = event as { type?: unknown; data?: unknown };
+    const type = typeof e.type === "string" ? e.type : "";
+    if (type !== "tool/call" && type !== "tool/result") continue;
+    const data = e.data !== null && typeof e.data === "object" && !Array.isArray(e.data) ? e.data as Record<string, unknown> : {};
+    if (type === "tool/call") {
+      const rawName = typeof data.name === "string" ? data.name : undefined;
+      const entry: DigestTool = { name: digestToolName(rawName), status: "running", command: digestIsCommandTool(rawName) };
+      tools.push(entry);
+      const callId = typeof data.callId === "string" && data.callId.length > 0 ? data.callId : undefined;
+      if (callId !== undefined) byCallId.set(callId, entry);
+      continue;
+    }
+    const message = data.message !== null && typeof data.message === "object" && !Array.isArray(data.message)
+      ? data.message as Record<string, unknown>
+      : {};
+    const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0 ? message.toolCallId
+      : typeof data.toolCallId === "string" && data.toolCallId.length > 0 ? data.toolCallId
+        : typeof data.callId === "string" && data.callId.length > 0 ? data.callId : undefined;
+    if (toolCallId === undefined) continue;
+    const entry = byCallId.get(toolCallId);
+    if (entry === undefined) continue;
+    const error = data.error;
+    const isError = message.isError === true
+      || (error !== null && typeof error === "object" && Object.keys(error as object).length > 0);
+    entry.status = isError ? "failed" : "ok";
+    if (entry.command) {
+      const exitCode = digestExitCode(digestTextBlocks(message.content).slice(0, 4000));
+      if (exitCode !== undefined) entry.exitCode = exitCode;
+    }
+  }
+  if (tools.length === 0) return undefined;
+  const recent = tools.slice(Math.max(0, tools.length - DIGEST_TOOL_LIMIT));
+  return recent.map((tool) => tool.name + "[" + tool.status + (tool.exitCode === undefined ? "" : ", exit=" + tool.exitCode) + "]").join(" · ");
+}
+
+/** 超时终态 detail 的输入事实。 */
+export interface DelegateTimeoutDetailInput {
+  readonly base: string;
+  readonly attempts: number;
+  readonly stopReason: string;
+  readonly stall: StallInfo | null;
+  readonly handoff?: DelegateHandoffTerminal;
+  readonly skill?: string;
+  /** 无交接 record 时的最后工具结果摘要（来自已有的安全摘录来源）；缺省 / 空 → 明写「无」。有 record 时以 record 现场为准。 */
+  readonly toolDigest?: string;
+}
+
+/** 超时终态 detail：基础原文 + 最后阶段 + 最后工具结果摘要 + 明示「部分产出，非最终结论」。 */
+export function buildDelegateTimeoutDetail(input: DelegateTimeoutDetailInput): string {
+  const h = input.handoff;
+  const stage: string[] = ["尝试 " + Math.max(1, input.attempts) + " 次"];
+  if (input.stall !== null) {
+    stage.push("停滞致命档" + (input.stall.escalated === true ? "（告警超上限升级）" : "") + " [" + input.stall.signals.join(", ") + "]");
+  } else {
+    stage.push("stopReason=" + (input.stopReason || "unknown"));
+  }
+  const turnEnd = h?.record?.scene?.turnEnd;
+  if (turnEnd !== undefined) {
+    stage.push("轮次结束=" + turnEnd.kind + (turnEnd.errorCode === undefined ? "" : "(" + turnEnd.errorCode + ")"));
+  }
+  if (h !== undefined) {
+    // P1：延后收口（挂起未确认、有在途工具 → 保留子会话与现场到二次上限）与真正「已挂起待裁决」措辞必须区分：
+    // 真挂起的 record.phase 已是 suspended/resuming；延后收口时 hub 仍停在 reporting（无法 claimVerdict）。
+    const deferredHold = h.suspended === true && h.record !== undefined
+      && h.record.phase !== "suspended" && h.record.phase !== "resuming";
+    stage.push("交接 " + (h.handoffId ?? "-") + "：投递" + (h.delivered ? "已送达" : "未送达/送达不明")
+      + "，无响应" + (h.unresponsive ? "是" : "否")
+      + (h.suspended === true
+        ? (deferredHold
+          ? "，有在途工具：未强停（挂起未确认，保留子会话与现场，按二次上限到期收口）"
+          : "，已挂起待主代理裁决（保留现场，不直接强停）")
+        : "，关闭" + (h.closed ? "（" + (h.basis === "unresponsive" ? "确认无响应" : h.basis === "completed" ? "已完成交接" : "强制停止") + "）" : "未确认")));
+  } else {
+    stage.push("交接未发起");
+  }
+  return [
+    input.base ?? "",
+    "【最后阶段】" + stage.join(" · "),
+    "【最后工具结果摘要】" + (h?.record !== undefined ? formatSceneToolDigest(h.record) : normalizeToolDigest(input.toolDigest)),
+    "【说明】以上为部分产出，非最终结论（不得当作任务成功产出）。",
+  ].join("\n");
+}
+
+/** 后台终态摘要的输入事实。 */
+export interface DelegateTerminalSummaryInput {
+  readonly skill?: string;
+  readonly stopReason: string;
+  readonly attempts: number;
+  readonly stall: StallInfo | null;
+  readonly partial: string;
+  readonly handoff?: DelegateHandoffTerminal;
+  /** 无交接 record 时的最后工具结果摘要（来自已有的安全摘录来源）；缺省 / 空 → 明写「无」。有 record 时以 record 摘要为准。 */
+  readonly toolDigest?: string;
+}
+
+/**
+ * 后台终态摘要（借宿主 job result 通道回传；≤ TERMINAL_HANDOFF_SUMMARY_BYTES=1800 字节 UTF-8）。
+ * 有交接记录 → buildHandoffSummary（显式传 TERMINAL_HANDOFF_SUMMARY_BYTES，stage="closed"）；
+ * 无交接记录（非停滞的普通超时）→ 现场事实的紧凑文本（最后阶段 / 最后工具结果 / 脱敏部分产出 / 明示非最终结论）。
+ */
+export function buildDelegateTerminalSummary(input: DelegateTerminalSummaryInput): string {
+  const record = input.handoff?.record;
+  if (record !== undefined) {
+    // M1：挂起态用 stage="suspended"（标题「已挂起待裁决」且保留较完整的现场）；强停/完成仍用 closed。
+    return buildHandoffSummary(record, {
+      maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES,
+      stage: input.handoff?.suspended === true ? "suspended" : "closed",
+    });
+  }
+  const stallText = input.stall === null ? "无" : "停滞致命档[" + input.stall.signals.join(", ") + "]";
+  // 最后阶段（无交接记录时也要写清楚停在哪：尝试次数 + stopReason 或停滞致命档）
+  const stageText = "尝试 " + Math.max(1, input.attempts) + " 次 · "
+    + (input.stall === null
+      ? "stopReason=" + (input.stopReason || "timeout")
+      : "停滞致命档" + (input.stall.escalated === true ? "（告警超上限升级）" : "") + " [" + input.stall.signals.join(", ") + "]");
+  const cleanPartial = sanitizeHandoffText(maskSecrets(input.partial ?? "")).replace(/\s+\n/g, "\n").trim();
+  const partialText = cleanPartial.length === 0
+    ? "（无可见部分产出）"
+    : cleanPartial.length > 900 ? cleanPartial.slice(0, 899) + "…" : cleanPartial;
+  const body = [
+    "【cohub 终态摘要 · 超时】skill=" + (input.skill ?? "-") + " · 尝试 " + Math.max(1, input.attempts)
+      + " 次 · stopReason=" + (input.stopReason || "timeout") + " · " + stallText,
+    "最后阶段: " + stageText,
+    "最后工具结果摘要: " + normalizeToolDigest(input.toolDigest),
+    "部分产出（已脱敏，仅供参考）:",
+    partialText,
+    "注意: 部分产出，非最终结论。",
+  ].join("\n");
+  return clipUtf8Bytes(body, TERMINAL_HANDOFF_SUMMARY_BYTES, "…（已截断）");
+}
+
+/** 精简成可进 err.cause 的交接终态（不带 record / 大段摘要）。 */
+export function compactHandoffTerminal(t: DelegateHandoffTerminal): {
+  requested: boolean;
+  delivered: boolean;
+  unresponsive: boolean;
+  closed: boolean;
+  suspended?: boolean;
+  handoffId?: string;
+  basis?: "unresponsive" | "forced" | "completed";
+  closeError?: string;
+} {
+  return {
+    requested: t.requested,
+    delivered: t.delivered,
+    unresponsive: t.unresponsive,
+    closed: t.closed,
+    ...(t.suspended === true ? { suspended: true } : {}),
+    ...(t.handoffId === undefined ? {} : { handoffId: t.handoffId }),
+    ...(t.basis === undefined ? {} : { basis: t.basis }),
+    ...(t.closeError === undefined ? {} : { closeError: t.closeError }),
+  };
+}
+
+/**
+ * M1：挂起后的二次上限守卫（DEFAULT_VERDICT_BUDGET_MS 等，由 hub 的 expiresAt 决定）。
+ * 到期仍未裁决（hub 仍 suspended 且 verdict 未写入）→ 按原 timeout 收口：closeHandoff(force) 释放挂起占用
+ * （确认停住、keepInbox:false）；hub 记录保留有界 partialSummary / 现场（供终态读取）。
+ * 收口成功（closed.ok）后同时：① 调用 onExpired()（任务侧清理 handoffWait / handoffStage / 现场引用）；
+ * ② releaseSuspendedRun()（释放挂起期间保留的 run：Activation / inbox，不泄漏）。
+ * 已认领 continue/redirect/guide 但二次上限内始终未完成接手绑定（resuming 且无有效预占）→ 同样到期收口并释放。
+ * timer.unref()：不阻止进程退出。已 stop / 已绑定 / 已关闭时无副作用。
+ */
+export interface HandoffExpiryGuardOptions {
+  /** 首次重试间隔（ms），之后指数退避到 maxRetryMs。 */
+  retryMs?: number;
+  /** 退避上限（ms）。 */
+  maxRetryMs?: number;
+  /** 到期后最多再重试多久（ms）；耗尽后放弃（unref 定时器不留常驻句柄）。 */
+  retryWindowMs?: number;
+  /** reserved/bound 预占至少这么久仍未收口才视为孤儿（避免抢在正常 bind 之前收口）。 */
+  takeoverGraceMs?: number;
+}
+
+const clampGuardMs = (value: number | undefined, fallback: number, min: number, max: number): number => {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+};
+
+/**
+ * M1：挂起后的二次上限守卫 + P3/P4：可重试的到期/孤儿回收。
+ *
+ * P3（旧缺陷）：旧实现是一次性 setTimeout——到点判断一次，不满足两种形态就直接 return，此后没有任何重试点。
+ * 后果：`reserved`（新任务预占了接手却永远没 bind：run() 已执行但 jobs.start 抛错 / 无 jobId 时预占永久停在
+ * reserved，delegate_batch 只在 !runBodyStarted 时 releaseTakeover）/ `bound`（已绑定但旧轮收口没完成）/
+ * `closing`（close 端口失败停在 closing）的记录永不 closed → prune 只淘汰 closed → 容量满后拒绝新建交接 →
+ * 挂起 run 的 Activation/inbox 永久泄漏（releaseSuspendedRun 只在收口成功时调用）。
+ *
+ * 现在：到点后按 retryMs 指数退避（上限 maxRetryMs）反复尝试，直到记录 closed / 消失，或 retryWindowMs 耗尽。
+ * 可回收形态：
+ *   · suspended 且未裁决（到期未裁决，按原 timeout 收口）；
+ *   · suspended / resuming 且已裁决 continue/redirect/guide，但没有活跃预占（无预占 / 预占已 released）→ 孤儿；
+ *   · suspended / resuming / closing 且 takeover 停留在 reserved 或 bound，且预占老化超过 takeoverGraceMs → 预占孤儿；
+ *   · closing 且 stopConfirmed!==true（close 端口失败停在 closing）→ 重试收口（hub 对 closing 会重试 closePort）；
+ *   · reporting（P1 延后收口：挂起未确认但有在途工具/未知 → 保留到二次上限）→ 到期按原 timeout 收口。
+ * closeHandoff 失败（close-failed：仍停 closing）时同样退避重试。
+ * 收口成功（closed.ok）后：① onExpired()（任务侧清理）；② releaseSuspendedRun()（一次性幂等释放保留的 run）。
+ * timer.unref()：不阻止进程退出。已 stop / 已绑定并收口 / 已关闭时无副作用。
+ */
+export function scheduleVerdictExpiryGuard(
+  hub: BackgroundHandoffHub,
+  handoffId: string,
+  expiresAt?: number,
+  onExpired?: () => void,
+  options: HandoffExpiryGuardOptions = {},
+): void {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return;
+  const retryMs = clampGuardMs(options.retryMs, 250, 1, 60_000);
+  const maxRetryMs = clampGuardMs(options.maxRetryMs, 5_000, retryMs, 600_000);
+  const retryWindowMs = clampGuardMs(options.retryWindowMs, 60_000, 0, 86_400_000);
+  const takeoverGraceMs = clampGuardMs(options.takeoverGraceMs, 10_000, 0, 86_400_000);
+  const waitToExpiry = Math.max(0, expiresAt - Date.now());
+  // 到期后的重试窗口起点按「到期时刻」算：到点后仍有 retryWindowMs 的退避重试。
+  const giveUpAt = Date.now() + waitToExpiry + retryWindowMs;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let attempts = 0;
+  const stop = (): void => {
+    stopped = true;
+    if (timer !== null) { try { clearTimeout(timer); } catch { /* 忽略 */ } timer = null; }
+  };
+  const arm = (delay: number): void => {
+    if (stopped) return;
+    try {
+      timer = setTimeout(() => { timer = null; void attempt(); }, Math.max(1, Math.min(delay, 2_147_000_000)));
+      try { (timer as any).unref?.(); } catch { /* 无 unref 的宿主 */ }
+    } catch { stopped = true; }
+  };
+  const attempt = async (): Promise<void> => {
+    if (stopped) return;
+    let reclaimable = false;
+    try {
+      const rec = hub.getRecord(handoffId);
+      if (rec === undefined) { stop(); return; } // 记录已不在（dispose / 清理）：无对象可回收
+      if (rec.phase === "closed") { stop(); return; } // 已收口：无需再释放
+      const now = Date.now();
+      const takeover = rec.takeover;
+      const takeoverLive = takeover !== undefined && (takeover.state === "reserved" || takeover.state === "bound");
+      // reserved/bound 预占：未老化前视为「接手正在进行中」，不抢跑收口。
+      const takeoverOrphan = takeoverLive && now - takeover.reservedAt >= takeoverGraceMs;
+      const openVerdict = rec.verdict !== undefined && rec.verdict !== "stop";
+      if (rec.phase === "suspended") {
+        // 已认领裁决（continue/steer）的挂起记录由接管流程负责，不在此处回收；
+        // 仅回收「无人裁决」的挂起记录，或裁决后预占已老化的孤儿（reserved/bound 永不 bind）。
+        reclaimable = rec.verdict === undefined || (openVerdict && takeoverOrphan);
+      } else if (rec.phase === "resuming") {
+        reclaimable = openVerdict && (takeoverOrphan || !takeoverLive);
+      } else if (rec.phase === "reporting") {
+        // P1 延后收口（挂起未确认、保留 run 到二次上限）：到期按原 timeout 收口。
+        reclaimable = true;
+      } else if (rec.phase === "closing") {
+        // close 失败停在 closing（stopConfirmed=false）：重试收口（hub 对 closing 会重试 closePort）。
+        reclaimable = rec.stopConfirmed !== true;
+      }
+      if (reclaimable && takeoverLive && !takeoverOrphan && rec.phase !== "closing") reclaimable = false;
+    } catch { reclaimable = false; }
+    if (reclaimable) {
+      let closed: Awaited<ReturnType<BackgroundHandoffHub["closeHandoff"]>> | undefined;
+      try {
+        closed = await hub.closeHandoff(handoffId, {
+          force: true,
+          reason: "等待裁决到期（二次上限），按原 timeout 收口；保留有界现场",
+        });
+      } catch { closed = undefined; }
+      if (closed?.ok === true) {
+        try { onExpired?.(); } catch { /* 任务侧清理失败不影响到期收口 */ }
+        try { releaseSuspendedRun(handoffId, "verdict-expired"); } catch { /* 释放失败不影响已完成的收口 */ }
+        stop();
+        return;
+      }
+      // close-failed（记录停在 closing，未确认停住）等：先退避重试；到 giveUpAt 仍失败则走下面「放弃重试」出清。
+    }
+    const nowAfter = Date.now();
+    if (nowAfter >= giveUpAt) {
+      // 放弃重试（二次上限窗口已尽）：不再只 stop 了事（旧缺陷：只进不出 —— 任务侧 wait 不清、run 泄漏、记录卡 closing）。
+      // 与 background-tasks 的到期策略对齐：任务侧清理与保留的 run 无论 close 成败都必须出清；
+      // hub 记录保持原样（仍是 closing / reporting 等，不写 closed、不写 stopConfirmed，保留 partialSummary），
+      // 不冒充已停。releaseSuspendedRun 按 handoffId 一次性消费，重复调用幂等。
+      try { onExpired?.(); } catch { /* 任务侧清理失败不影响释放 */ }
+      try { releaseSuspendedRun(handoffId, "verdict-expired"); } catch { /* 释放失败不影响到期放弃 */ }
+      stop();
+      return;
+    }
+    attempts += 1;
+    const backoff = Math.min(maxRetryMs, retryMs * Math.pow(2, Math.min(attempts - 1, 12)));
+    arm(attempts === 1 ? Math.max(retryMs, Math.min(backoff, 2_147_000_000)) : backoff);
+  };
+  arm(Math.max(1, waitToExpiry) + 5);
+}
+
+/**
+ * 窄的「未登记拒建」到期路径：容量满拒建（handoffId 以 "hof:capacity-full" 为前缀、每份回执唯一）这类回执不登记进 hub（S5 不变量：
+ * 满则拒建、不占序号、不发事件），但挂起期间的 run 仍需在二次上限到期时收口。通用守卫
+ * （scheduleVerdictExpiryGuard）的 getRecord 对未登记 id 恒为 undefined，会直接放弃 → 这里补一条到期定时器：
+ * 到点按原 timeout 收口 —— 先 onExpire()（调用方负责中止整个 run 与任务侧清理），再 releaseSuspendedRun()
+ * 释放保留的 run（按 handoffId 一次性消费、重复释放幂等）。不写 hub、不登记合成回执。timer.unref()。
+ */
+export function scheduleUnregisteredHoldExpiry(handoffId: string, expiresAt: number, onExpire?: () => void): void {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return;
+  const delay = Math.max(0, expiresAt - Date.now());
+  const timer = setTimeout(() => {
+    try { onExpire?.(); } catch { /* 任务侧清理 / 中止失败不影响释放 */ }
+    try { releaseSuspendedRun(handoffId, "verdict-expired-unregistered"); } catch { /* 释放失败不影响收口 */ }
+  }, Math.max(1, Math.min(delay, 2_147_000_000)));
+  try { (timer as any).unref?.(); } catch { /* 无 unref 的宿主 */ }
+}
+
 /**
  * 取后台任务注册表服务（`ctx.jobs`，由 @deepseek-ai/dsh-jobs-local 提供；`dsh-tool-jobs`
  * 提供「控制器」使 `start()` 对该 owner 可用）。
@@ -2739,6 +3225,11 @@ export function buildDelegatePrompt(params: {
    * （批发路径与未接线调用方保持旧行为）。
    */
   tier?: Tier | null;
+  /**
+   * 任务 #4：是否追加启动交接格式预告（DELEGATE_HANDOFF_GUIDE）。
+   * 单发 delegate 显式传 true；缺省 false → 与旧版逐字节一致（既有调用方 / 测试 / 批量路径不受影响）。
+   */
+  handoffGuide?: boolean;
 }): string {
   const custom = (params.customPrompt ?? "").trim();
   const roleText = custom.length > 0 ? params.customPrompt! : (params.skill.brief || params.skill.content);
@@ -2751,7 +3242,8 @@ export function buildDelegatePrompt(params: {
     params.skill.name,
     params.tier === undefined ? {} : { tier: params.tier },
   );
-  return roleText + params.contractText + graphifyHint + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "");
+  return roleText + params.contractText + graphifyHint + (params.handoffGuide === true ? DELEGATE_HANDOFF_GUIDE : "")
+    + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "");
 }
 
 /**
@@ -3094,6 +3586,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         // 停滞信息经可变状态对象承载：直接 let 声明会在闭包/循环内被 TS 流分析收窄为 never
         // （循环头声明值为 null 时，三元判断的真分支类型为 never），对象属性则保持 StallInfo | null。
         const stallState: { last: StallInfo | null } = { last: null };
+        // 任务 #4：最近一次 attempt 的交接停止结果（致命档「先交接再停」序列产出；无交接时为 undefined）。
+        // 经可变对象带出循环，供失败出口（err.cause / 终态 detail / 终态摘要）与后台 done 使用。
+        const handoffState: { terminal?: DelegateHandoffTerminal; suspended?: boolean } = {};
         let retries = 0;
         // 整合接线 a：最近一次 attempt 的派发标识。循环内的出口（成功 / 宿主 reject）直接用
         // attemptNo / dispatchId；循环外的失败出口（⑧ 重试耗尽）只能靠这里带出最后一次 attempt。
@@ -3110,6 +3605,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           const attemptStartedAt = Date.now();
           const attemptNo = attempt + 1;
           const dispatchId = nextDispatchId("delegate");
+          // 每次 attempt 重置交接终态：不要把上一次 attempt 的现场当成这一次的。
+          handoffState.terminal = undefined;
+          handoffState.suspended = false;
           lastDispatch.attemptNo = attemptNo;
           lastDispatch.dispatchId = dispatchId;
           const officeRootId = resolveOfficeRootSessionId(parent);
@@ -3191,6 +3689,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             : "";
           const promptText = buildDelegatePrompt({
             skill,
+            // 任务 #4：启动提示写交接格式（单发 delegate 才追加；批量路径与既有调用方缺省逐字节不变）。
+            handoffGuide: true,
             // Graphify 短提示按**实际最终档位**定权限：读本次唯一那份有效判定（rolePolicy，
             // 含 customRoles / roleOverrides / tools-only 派生档），故把 co-fixer 覆盖成 ro
             // 或给一个 tools-only 角色后不会仍提示 refresh。
@@ -3217,14 +3717,329 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             else { onExecAbort = forwardAbort; outerSignal.addEventListener("abort", onExecAbort, { once: true }); }
           }
           const signal = ac ? ac.signal : outerSignal;
+          // 任务 #4：致命档「先交接、再停」——requestHandoff → 无响应窗口 → 固化现场 → closeHandoff → forwardAbort。
+          // 无交接协调器（旧宿主 / 嵌入测试）时维持原语义：立即 forwardAbort()。
+          let attemptRunId = "";
+          let handoffStop: Promise<DelegateHandoffTerminal> | null = null;
+          // M1：挂起成功后用本信号让 run.result 竞速以「已挂起」收口（不 abort ac、不 dispose：保留 Activation 与 inbox）。
+          const SUSPENDED_RACE = { delegateRaceSuspended: true } as const;
+          let suspendRaceReject: ((reason: unknown) => void) | null = null;
+          const suspendedSignal = new Promise<never>((_resolve, reject) => { suspendRaceReject = reject; });
+          const beginHandoffStop = (info: StallInfo): Promise<DelegateHandoffTerminal> => {
+            const hub = resolveBackgroundHandoffHub(ctx, parent);
+            if (hub === undefined) {
+              const noHub: DelegateHandoffTerminal = { requested: false, delivered: false, unresponsive: false, closed: false };
+              forwardAbort();
+              return Promise.resolve(noHub);
+            }
+            const runId = attemptRunId;
+            const work = (async (): Promise<DelegateHandoffTerminal> => {
+              let terminal: DelegateHandoffTerminal = { requested: false, delivered: false, unresponsive: false, closed: false };
+              let handoffId: string | undefined;
+              // P1：有在途工具（或「未知是否有在途」）时，回落路径也不得强停 —— 置 true 后走延后收口（见 deferClosure）。
+              let inFlightRisk = false;
+              // 未登记的拒建回执（容量满 → handoffId 以 "hof:capacity-full" 为前缀、每份回执唯一，hub.getRecord 恒为 undefined）：
+              // 合成快照与 record.partialSummary（现场 + 占用概览）只存在于 request.record 上，必须带进终态，否则主代理无现场可裁决。
+              // 注意：不把它登记进 hub（不占序号、不发事件）—— S5 不变量（prune 只删 closed、满则拒建）保持不变。
+              let refusalRecord: HandoffRecord | undefined;
+              /**
+               * P1：回落路径的「延后收口」——挂起未确认（suspendHandoff 非 ok / 抛错，或交接序列异常）但仍有在途工具
+               * （或无法判定）时，不强停、不丢现场：
+               *   · 不 forwardAbort、不 dispose（finally 看到 handoffState.suspended 跳过 safeDispose）→ 保留子会话、Activation/inbox；
+               *   · 仍固化现场摘要（buildHandoffSummary ≤1800 字节）供主代理判断；
+               *   · 登记挂起 run 的释放（同一 handoffId 一次性消费、重复释放幂等）；
+               *   · 按二次上限（verdictBudgetMs，自此刻起算）挂到期守卫：到点仍无法确认停住 → closeHandoff(force) 按原 timeout 收口并释放 run。
+               * P6 语义边界：挂起/收口端口走宿主 subagents.interrupt 或 child.cancel(keepInbox:true)，会打断子会话当前轮
+               * （宿主 cancel 可能中止正在跑的工具）——墙钟已超预算，打断当前轮是合理的；本路径保证的是
+               * 「不杀整个 run、不丢现场、保留可续接的子会话」。
+               */
+              const deferClosure = (unresponsive: boolean): void => {
+                let hubRecord: HandoffRecord | undefined;
+                try { hubRecord = handoffId === undefined ? undefined : hub.getRecord(handoffId); } catch { hubRecord = undefined; }
+                // 已登记 → 用 hub 的实时记录；未登记（容量满拒建 / 记录已回收）→ 退回拒建回执的合成快照（仅作现场来源，不登记回执）。
+                const deferredRecord: HandoffRecord | undefined = hubRecord ?? refusalRecord;
+                terminal = {
+                  ...terminal,
+                  unresponsive,
+                  closed: false,
+                  suspended: true,
+                  ...(deferredRecord === undefined ? {} : { record: deferredRecord }),
+                };
+                try {
+                  if (deferredRecord !== undefined) {
+                    terminal = { ...terminal, summary: buildHandoffSummary(deferredRecord, { maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES, stage: "suspended" }) };
+                  }
+                } catch { /* 摘要生成失败不阻断保留 */ }
+                if (handoffId === undefined) return;
+                const hid = handoffId;
+                try {
+                  registerSuspendedRunRelease(hid, () => {
+                    handoffState.suspended = false;
+                    return safeDispose();
+                  });
+                } catch { /* 登记失败不影响保留 */ }
+                const budgetMs = typeof hub.verdictBudgetMs === "number" && Number.isFinite(hub.verdictBudgetMs) && hub.verdictBudgetMs > 0
+                  ? hub.verdictBudgetMs : DEFAULT_VERDICT_BUDGET_MS;
+                const expireTaskId = bgTaskRef?.taskId;
+                const expiresAt = Date.now() + budgetMs;
+                const onExpired = (): void => {
+                  try { if (expireTaskId !== undefined) (backgroundTasks as any).expireHandoffWait?.(expireTaskId, hid); } catch { /* 忽略 */ }
+                };
+                if (hubRecord !== undefined) {
+                  try {
+                    scheduleVerdictExpiryGuard(hub, hid, expiresAt, onExpired);
+                  } catch { /* 守卫失败不影响保留 */ }
+                } else {
+                  // 窄的到期路径（仅未登记的拒建/记录已不在）：hub 里没有可 close 的记录，通用守卫的 getRecord 恒为 undefined 会直接放弃；
+                  // 这里等到二次上限后按原 timeout 收口：中止并释放保留的 run（不登记合成回执、不破坏 S5）。
+                  try {
+                    scheduleUnregisteredHoldExpiry(hid, expiresAt, () => {
+                      onExpired();
+                      // 到期确认收口：此刻才强停（中止整个 run），再经登记的释放回调 dispose 保留的句柄。
+                      forwardAbort();
+                    });
+                  } catch { /* 守卫失败不影响保留 */ }
+                }
+              };
+              try {
+              try {
+                const ownerSessionId = resolveOwnerSessionId(exec);
+                const request = await hub.requestHandoff({
+                  ...(bgTaskRef === undefined ? {} : { taskId: bgTaskRef.taskId }),
+                  attempt: attemptNo,
+                  dispatchId,
+                  round: attemptNo,
+                  ...(ownerSessionId === undefined ? {} : { ownerSessionId }),
+                  childSessionId: runId,
+                  runId,
+                  skill: skill.name,
+                  title: "delegate:" + skillTag,
+                  reason: "stall",
+                  readScene: true,
+                });
+                handoffId = request.handoffId;
+                // 容量满等拒建：回执带合成快照与 record.partialSummary（拒绝说明 + 观察缓存现场 + 占用概览），
+                // 记录本身不落盘；保留到终态以便主代理仍能拿到有界现场，并能走「未登记拒建」的窄到期路径。
+                // 只认「hub 里查不到」的回执：投递失败等已登记记录同样带 record（且 ok=false），它们走正常挂起/收口路径。
+                let registeredInHub = true;
+                try { registeredInHub = hub.getRecord(request.handoffId) !== undefined; } catch { registeredInHub = true; }
+                if (request.ok !== true && request.record !== undefined && !registeredInHub) refusalRecord = request.record;
+                terminal = {
+                  ...terminal,
+                  requested: true,
+                  handoffId,
+                  delivered: request.ok === true,
+                  ...(request.error === undefined || request.ok === true ? {} : { error: maskSecrets(request.error).slice(0, 200) }),
+                };
+              } catch (error) {
+                // 发起失败 / 无权限 / 无 childId 等：都不是「无响应」证据，也不等待窗口。
+                const message = error instanceof Error ? error.message : String(error);
+                terminal = { ...terminal, error: maskSecrets(message).slice(0, 200) };
+              }
+              if (handoffId !== undefined) {
+                const delivered = terminal.delivered === true;
+                if (delivered) {
+                  // 无响应窗口：自 sendMessage 成功返回（deliveredAt）或最后一次有效交接进展起算，由 hub 的 deadlineAt 维护
+                  // （有效进展会顺延 deadlineAt；重复事件不会）。投递失败 / 送达不明 / 无 childId / 无观察通道一律不判无响应。
+                  const windowMs = typeof hub.unresponsiveWindowMs === "number" && Number.isFinite(hub.unresponsiveWindowMs) && hub.unresponsiveWindowMs > 0
+                    ? hub.unresponsiveWindowMs
+                    : 10_000;
+                  const hardCapMs = windowMs + 5_000;
+                  const waitStartedAt = Date.now();
+                  while (true) {
+                    const before = hub.getRecord(handoffId);
+                    if (before === undefined) break;
+                    if (before.report?.complete === true) break; // 子代理已完整交代：不是无响应
+                    // 判定与到期比较必须共用同一个时钟样本：isUnresponsive 只在「采样时已到期」才顺延在途窗口，
+                    // 若判定用较早的时钟、到期比较另取 Date.now()，跨过 deadline 毫秒边界时会把「尚未重新判定」误当成
+                    // 「到期仍不满足无响应判定」而提前退出轮询（循环外那次判定才顺延 deadline，却已错过继续等待）。
+                    const now = Date.now();
+                    if (hub.isUnresponsive(handoffId, now)) break; // 确认无响应（送达 + 有观察通道 + 窗口到期 + 未完整回复）
+                    // isUnresponsive 可能因在途工具（running）把窗口顺延到 now+windowMs：必须重新读最新 deadlineAt
+                    const rec = hub.getRecord(handoffId);
+                    if (rec === undefined) break;
+                    if (rec.report?.complete === true) break;
+                    const deadline = rec.deadlineAt;
+                    if (deadline === undefined) break;
+                    if (now >= deadline) break; // 同一时钟样本：窗口到期但仍不满足无响应判定 → 不按无响应计，也不无限等
+                    if (now - waitStartedAt >= hardCapMs) break; // 进展无限顺延时的硬上限
+                    await new Promise<void>((resolve) => {
+                      // 交接等待期间**不 unref**：这段窗口（由 deadline / hardCapMs 封顶）本身就是要走完的等待，
+                      // 提前 unref 会让进程在窗口走完前退出、丢掉交接记录与终态摘要；轮询结束即无残留 timer。
+                      setTimeout(resolve, Math.min(50, Math.max(1, deadline - now)));
+                    });
+                  }
+                }
+                // 强停前固化已有现场（观察缓存优先、零 IO；否则 readSession 兜底 + 2s race）。
+                try { await hub.collectScene(handoffId); } catch { /* 现场读取失败不阻断强停 */ }
+                let confirmedUnresponsive = false;
+                try {
+                  if (delivered) {
+                    try { hub.tick(); } catch { /* 标记失败不影响判定 */ }
+                    confirmedUnresponsive = hub.isUnresponsive(handoffId) === true;
+                  }
+                } catch { confirmedUnresponsive = false; }
+                // 只有确认无响应才按「无响应」关闭；已收到完整五项交接按「已完成交接」（completed）关闭，不冒充无响应也不标成强制停止；
+                // 仍有在途工具（status==="running"）时绝不 force 强停——close 会被拒（not-unresponsive），如实记 closed=false；
+                // 其余（窗口到期仍无证据 / 投递失败 / 查询失败）按最终停止关闭（basis="forced"）。
+                const latestForClose = hub.getRecord(handoffId);
+                const completedHandoff = latestForClose?.report?.complete === true;
+                // P1：「是否有在途工具」未知（查询不可用 / 抛错 / 返回值非布尔）同样保守处理 —— 视为有在途风险。
+                let inFlightTool = false;
+                let inFlightUnknown = false;
+                try {
+                  if (typeof hub.hasInFlightWork === "function") {
+                    const value = hub.hasInFlightWork(handoffId);
+                    if (value === true) inFlightTool = true;
+                    else if (value !== false) inFlightUnknown = true;
+                  } else inFlightUnknown = true;
+                } catch { inFlightUnknown = true; }
+                inFlightRisk = inFlightTool || inFlightUnknown;
+                // 未登记的拒建回执（容量满）不可能确认停住（record.phase 恒为 active、无 stopConfirmed）→ 一律按有风险保守处理，
+                // 不落入 closeHandoff+forwardAbort 的强停出口；走延后收口并带出回执现场。
+                if (refusalRecord !== undefined) inFlightRisk = true;
+                // M1：超时/致命档先交接、再挂起（不直接强停）：
+                //   · 子代理已完成交接（report.complete）或确认持续无响应 → suspendHandoff（interrupt keepInbox:true 保留 Activation/inbox）
+                //   · hub 阶段进入 suspended；后台模式同时在任务表登记 handoffWait（私有，不进 snapshot/事件）
+                //   · 未确认停住（suspend 失败 / 端口报错）绝不标为已挂起：有在途工具/未知 → 延后收口（保留 run，不 forwardAbort）；
+                //     无在途工作且窗口到期无证据 → 才回落到旧的强停出口（closeHandoff → forwardAbort）
+                let suspended = false;
+                let suspendError: string | undefined;
+                // 第 1 项：有在途工具（in-flight：如工具 status==="running"）时即使到 hardCap 也绝不强停——
+                // 与「已完成交接 / 确认无响应」一样走挂起路径，把控制权交给主代理裁决。
+                // 只有无在途工作且窗口到期（有证据→isUnresponsive 已在上列；投递失败/无观察通道等无证据情形）
+                // 才落回 closeHandoff(force)+forwardAbort 的旧强停出口（强停前仍固化现场摘要）。
+                if (confirmedUnresponsive || completedHandoff || inFlightRisk) {
+                  try {
+                    const suspendRes = await hub.suspendHandoff(handoffId, {
+                      reason: "stall：" + (info.signals.join(",") || "unknown"),
+                      interrupt: true,
+                    });
+                    if (suspendRes.ok === true) suspended = true;
+                    else suspendError = maskSecrets(String(suspendRes.error ?? suspendRes.reason)).slice(0, 200);
+                  } catch (error) {
+                    suspendError = maskSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200);
+                  }
+                }
+                if (suspended) {
+                  const liveRecord = hub.getRecord(handoffId);
+                  terminal = {
+                    ...terminal,
+                    unresponsive: confirmedUnresponsive,
+                    closed: false,
+                    suspended: true,
+                    ...(liveRecord === undefined ? {} : { record: liveRecord }),
+                  };
+                  if (bgTaskRef !== undefined) {
+                    try {
+                      const ownerForWait = resolveOwnerSessionId(exec);
+                      if (ownerForWait !== undefined) {
+                        const taskSuspend = await backgroundTasks.suspendForHandoff({
+                          taskId: bgTaskRef.taskId,
+                          actorSessionId: ownerForWait,
+                          handoffId,
+                          runId,
+                          ...(liveRecord?.expiresAt === undefined ? {} : { expiresAt: liveRecord.expiresAt }),
+                          ...(liveRecord?.partialSummary === undefined ? {} : { partialSummary: liveRecord.partialSummary }),
+                        });
+                        if (taskSuspend.ok !== true) {
+                          ctx.logger?.warn?.("[cohub handoff] 任务表挂起登记未生效（" + taskSuspend.reason + "）");
+                        }
+                      }
+                    } catch (error) {
+                      ctx.logger?.warn?.("[cohub handoff] 任务表挂起登记失败（已忽略）：" + (error instanceof Error ? error.message : String(error)));
+                    }
+                  }
+                  try {
+                    const frozenRecord = hub.getRecord(handoffId) ?? liveRecord;
+                    if (frozenRecord !== undefined) {
+                      terminal = {
+                        ...terminal,
+                        record: frozenRecord,
+                        summary: buildHandoffSummary(frozenRecord, { maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES, stage: "suspended" }),
+                      };
+                    }
+                  } catch { /* 摘要生成失败不阻断挂起 */ }
+                  // 第 4 项：挂起期间保留 run（Activation / inbox）；到期 / stop 裁决 / 重派绑定成功时释放。
+                  registerSuspendedRunRelease(handoffId, () => {
+                    handoffState.suspended = false;
+                    return safeDispose();
+                  });
+                  const expireTaskId = bgTaskRef?.taskId;
+                  scheduleVerdictExpiryGuard(hub, handoffId, terminal.record?.expiresAt, expireTaskId === undefined ? undefined : () => {
+                    try { (backgroundTasks as any).expireHandoffWait?.(expireTaskId, handoffId); } catch { /* 忽略 */ }
+                  });
+                } else if (inFlightRisk) {
+                  // P1：挂起未确认（suspendHandoff 非 ok / 抛错）但存在在途工具（或未知）→ 绝不走强停回落：
+                  // 旧实现 force=false 的 closeHandoff 被 hub 以 not-unresponsive 拒绝后，仍无条件 forwardAbort()，
+                  // 并在 finally 处 safeDispose() —— 等于强停有在途工具的 run。改为延后收口（保留 run 与现场）。
+                  if (suspendError !== undefined) terminal = { ...terminal, error: suspendError };
+                  try { await hub.collectScene(handoffId); } catch { /* 现场固化失败不阻断保留 */ }
+                  deferClosure(confirmedUnresponsive);
+                } else {
+                if (suspendError !== undefined) terminal = { ...terminal, error: suspendError };
+                try {
+                  const closed = await hub.closeHandoff(handoffId, {
+                    force: !confirmedUnresponsive && !completedHandoff && !inFlightRisk,
+                    reason: "stall：" + (info.signals.join(",") || "unknown"),
+                  });
+                  terminal = {
+                    ...terminal,
+                    unresponsive: confirmedUnresponsive,
+                    ...(closed.basis === undefined ? {} : { basis: closed.basis }),
+                    closed: closed.ok === true,
+                    ...(closed.error === undefined ? {} : { closeError: closed.error }),
+                  };
+                } catch (error) {
+                  const message = error instanceof Error ? error.message : String(error);
+                  terminal = {
+                    ...terminal,
+                    unresponsive: confirmedUnresponsive,
+                    ...(confirmedUnresponsive ? { basis: "unresponsive" as const } : {}),
+                    closed: false,
+                    closeError: maskSecrets(message).slice(0, 200),
+                  };
+                }
+                // 固化后的终态摘要（≤1800 字节 UTF-8）：显式传 TERMINAL_HANDOFF_SUMMARY_BYTES。
+                const finalRecord = hub.getRecord(handoffId);
+                if (finalRecord !== undefined) {
+                  terminal = { ...terminal, record: finalRecord };
+                  try {
+                    terminal = {
+                      ...terminal,
+                      summary: buildHandoffSummary(finalRecord, { maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES, stage: "closed" }),
+                    };
+                  } catch { /* 摘要生成失败不阻断强停 */ }
+                }
+                }
+              }
+              } catch (error) {
+                // 交接序列自身异常：有在途工具风险 → 同样延后收口（不强停、保留 run 与现场）；否则记录后照常 forwardAbort。
+                const message = error instanceof Error ? error.message : String(error);
+                terminal = { ...terminal, error: maskSecrets(message).slice(0, 200) };
+                if (inFlightRisk) deferClosure(terminal.unresponsive === true);
+              }
+              handoffState.terminal = terminal;
+              if (terminal.suspended === true) {
+                // 已挂起：保留 Activation（不 abort ac、不 dispose；finally 据此跳过 safeDispose），只解除 run.result 竞速。
+                handoffState.suspended = true;
+                try { suspendRaceReject?.(SUSPENDED_RACE); } catch { /* 竞速已结束 */ }
+                return terminal;
+              }
+              forwardAbort();
+              return terminal;
+            })();
+            return work;
+          };
           let watchdog: StallWatchdog | null = null;
           let stallInfo: StallInfo | null = null;
           if (ac) {
             watchdog = new StallWatchdog(stall, (info) => {
-              // 致命档（或告警超上限升级）：中止子代理，走原路径
+              // 致命档（或告警超上限升级）：任务 #4 起先交接再停——发起交接并给无响应窗口，确认后才 forwardAbort()。
+              // 交接序列本身自行兜底：requestHandoff 抛错 / 无 hub 都不会让它悬空。
               stallInfo = info;
               ctx.logger?.info?.("[cohub stall] " + JSON.stringify(info));
-              forwardAbort();
+              if (handoffStop === null) handoffStop = beginHandoffStop(info);
             }, (info) => {
               // 告警档（S2/S3）：只发 warning、不中止。复用既有 logger 出口（不新造事件体系）；
               // 内容是结构化 StallInfo（含档位 signals / 静默时长 / 升级上限说明），外面能直接看到。
@@ -3315,6 +4130,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             reportAttempt("", "failed", String((error as any)?.message ?? error));
             throw error;
           }
+          // 任务 #4：交接序列按 childSessionId 下发指令，必须在 bind/看门狗触发前拿到真实 run.id。
+          attemptRunId = String(run?.id ?? "");
           if (watchdog) watchdog.bind(run.id);
           if (learner) learner.bind(run.id);
           run.result.catch(() => {}); // dispose 后的拒绝不产生 unhandledRejection
@@ -3331,6 +4148,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           let abortHandler: (() => void) | null = null;
           let outcome: any;
           try {
+            // 内层 try/catch 只负责竞速与错误归一；外层 finally 的清理在交接停止序列落定（见下方 gate）之后才执行。
+            try {
             if (signal && !signal.aborted) {
               // 只有「开始等待时未中止」才参与竞速：竞速语义是「等待期间才中止」。
               const abortPromise = new Promise<never>((_, reject) => {
@@ -3338,7 +4157,7 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 abortHandler = onAbort;
                 signal.addEventListener("abort", onAbort, { once: true });
               });
-              outcome = await Promise.race([run.result, abortPromise]);
+              outcome = await Promise.race([run.result, abortPromise, suspendedSignal]);
             } else {
               // 无 signal（不可中止）或进入前已中止：保持既有契约 —— 照常 spawn 并 await 结果，
               // 已中止的 signal 已原样转发给子代理，由子代理侧决定立即结算。
@@ -3346,14 +4165,27 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               // 已知风险（oracle 指出，测试契约反证不可改）：子代理完全不响应 signal 时此 await
               // 可能长期不结算；改成「不等待 + aborted 结算」会落到重试/抛错路径，
               // runtime-0.2 ④（pre-aborted 必须正常返回）直接红，故保留契约并记录风险。
-              outcome = await run.result;
+              outcome = await Promise.race([run.result, suspendedSignal]);
             }
           } catch (error) {
-            if (error === RACED_ABORT) {
+            if (error === SUSPENDED_RACE) {
+              // M1：交接完成 / 确认无响应后已挂起 —— 不进 dispose，按 aborted 归一到超时失败出口（cause 带 stall/handoff）。
+              outcome = { stopReason: "aborted", output: [], diagnostic: "raced abort（已交接挂起，保留 Activation 等待主代理裁决）" };
+            } else if (error === RACED_ABORT) {
               // race 输给 abort：先释放子运行，再归一到既有 aborted 出口（重试/结构化 cause 与本函数一致）
               await safeDispose();
               // 诊断信息：race 输掉时 run.result 未结算，output 拿不到 —— 显式标记，保住 partial 归因可辨性
               outcome = { stopReason: "aborted", output: [], diagnostic: "raced abort（result 未结算）" };
+            } else if (stallInfo !== null) {
+              // 任务 #4：致命档已发起交接后 run.result 迟到 reject —— 隔离为非成功结算（不原样上抛），
+              // 保住 stall 归因（attemptOutcome=timeout / cause.stall），交接停止序列落定后统一走失败出口。
+              reportAttempt(String(run?.id ?? ""), "failed", "error");
+              const rejectText = error instanceof Error ? error.message : String(error);
+              outcome = {
+                stopReason: "aborted",
+                output: [],
+                diagnostic: "raced abort（交接后迟到拒绝，result 被隔离）：" + maskSecrets(rejectText).slice(0, 200),
+              };
             } else {
               // P4：运行期拒绝也是失败出口（finally 已负责清理资源）。
               // 宿主 reject 常常只是一句概括（如 `… stopped with reason "error" …`），真正的终止原因
@@ -3410,6 +4242,23 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               };
               throw err;
             }
+            }
+            // 任务 #4：致命档已交给交接停止序列 —— 等它落定（请求 → 无响应窗口 → 固化现场 → closeHandoff → forwardAbort），
+            // 并把交接期间迟到的 completed 结算隔离为非成功 outcome（交接回复不是任务成功产出）。
+            if (stallInfo !== null) {
+              if (handoffStop !== null) {
+                try { await handoffStop; } catch { /* 交接序列失败不阻断强停 */ }
+              }
+              if (outcome?.stopReason === "completed" || outcome?.stopReason === undefined) {
+                outcome = {
+                  stopReason: "aborted",
+                  output: Array.isArray(outcome?.output) ? outcome.output : [],
+                  diagnostic: outcome?.stopReason === "completed"
+                    ? "raced abort（交接后迟到结算，result 不作为成功正文）"
+                    : "raced abort（交接后空输出，result 未结算）",
+                };
+              }
+            }
           } finally {
             if (learner) {
               if (learner.flush()) {
@@ -3427,7 +4276,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             // 零 IO：只带 provider/model/effort/maxTokens + adapterDefaults 标记，不读盘、不枚举会话。
             lastRouteCapture = captureRouteEpoch(ctx, parent, String(run?.id ?? ""), run?.routeObserver);
             // safeDispose → run.dispose() → 观察器退订清表（见 startSubagentRunOnce 的句柄包装）。
-            await safeDispose();
+            // M1：已挂起等待裁决 → 绝不 dispose（保留 Activation 与 inbox）；释放由裁决/到期后的 hub 端口收回。
+            if ((handoffState as { suspended?: boolean }).suspended !== true) await safeDispose();
           }
 
           if (outcome?.stopReason === "completed") {
@@ -3513,7 +4363,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           const residualDetail = describeFailureDetail(outcome);
           lastDiagnostic = outcomeDiag
             ?? (residualDetail === undefined ? undefined : "subagent error: " + residualDetail);
-          const partialRaw = contentText(outcome?.output ?? []);
+          const partialRawRaw = contentText(outcome?.output ?? []);
+          // 任务 #4：致命档交接路径的 partial 来自交接回复 / 迟到结算，先脱敏（凭据、密钥、宿主机路径不外泄）
+          // 再走既有的 slice(0,500) 与 partialBudget；非 stall 路径逐字不变。
+          const partialRaw = stallInfo !== null ? sanitizeHandoffText(maskSecrets(partialRawRaw)) : partialRawRaw;
           // 失败出口要用结算对象的原始 output / diagnostic / 残留 error（见下方 ⑧）：循环外仍可读
           lastOutcome = outcome;
           lastRunId = String(run?.id ?? "");
@@ -3535,6 +4388,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             ? "timeout"
             : (lastReason === "aborted" ? "aborted" : "failed");
           reportAttempt(String(run?.id ?? ""), attemptOutcome, lastReason);
+          // 第 2 项：交接已成功挂起是终态出口 —— 旧子会话仍挂起等待主代理裁决，绝不进入重试重派新子代理。
+          if ((handoffState as { suspended?: boolean }).suspended === true) break;
           // N2：停滞触发的中止仅在 recoverable=true 时按可重试中止处理；否则直接失败
           if (stallInfo && !stall.recoverable) break;
           if (!RETRYABLE.has(lastReason) || attempt >= retry.maxRetries) break;
@@ -3582,6 +4437,63 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           ...(bgTaskRef === undefined ? {} : { taskId: bgTaskRef.taskId }),
         });
         recordRouteReceipt(config.routeReceipts, failureReceipt);
+        // 任务 #4：超时（停滞致命档 / 宿主 stopReason=timeout）终态：detail 带最后阶段与最后工具结果摘要，
+        // 并明示「部分产出，非最终结论」；终态摘要 ≤1800 字节（显式传 TERMINAL_HANDOFF_SUMMARY_BYTES），
+        // 借宿主 job result 通道回传（后台 done 把它放进返回对象的 result 字段）。
+        const timeoutStall = stallState.last;
+        const isTimeoutTerminal = timeoutStall !== null || lastReason === "timeout";
+        const handoffTerminal = handoffState.terminal;
+        // 缺陷修复：无交接 record（普通超时 / 无 hub / 未建起交接）时，从已有的安全摘录来源取「最后工具结果摘要」：
+        // 有 record → 交接现场摘要；否则从子会话事件（sessionQuery.readSession，与失败原文回传同一读取通道）
+        // 按名称/状态/退出码安全摘录（口径同交接现场：只认 tool/call ↔ tool/result 的 id 关联、只取 type==='text' 块、
+        // 不输出参数/输出正文/文件内容/凭据）；读不到就明写「无」，绝不留恒定占位。
+        let timeoutToolDigest: string | undefined;
+        if (isTimeoutTerminal) {
+          const digestRecord = handoffTerminal?.record;
+          if (digestRecord !== undefined) {
+            timeoutToolDigest = formatSceneToolDigest(digestRecord);
+          } else if (lastRunId.length > 0 && outerSignal?.aborted !== true) {
+            const digestReader = resolveSessionReader(ctx, exec?.agent);
+            if (digestReader !== undefined) {
+              let digestTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const digestRead = await Promise.race([
+                  digestReader.readSession(lastRunId, outerSignal),
+                  new Promise<undefined>((resolve) => {
+                    digestTimer = setTimeout(() => resolve(undefined), DIGEST_READ_TIMEOUT_MS);
+                  }),
+                ]);
+                timeoutToolDigest = formatSessionToolDigest(digestRead);
+              } catch {
+                timeoutToolDigest = undefined;
+              } finally {
+                if (digestTimer !== undefined) clearTimeout(digestTimer);
+              }
+            }
+          }
+        }
+        const timeoutDetail = isTimeoutTerminal
+          ? buildDelegateTimeoutDetail({
+            base: errText,
+            attempts: retries + 1,
+            stopReason: lastReason,
+            stall: timeoutStall,
+            ...(handoffTerminal === undefined ? {} : { handoff: handoffTerminal }),
+            ...(timeoutToolDigest === undefined ? {} : { toolDigest: timeoutToolDigest }),
+            skill: skill.name,
+          })
+          : undefined;
+        const terminalSummary = isTimeoutTerminal
+          ? buildDelegateTerminalSummary({
+            skill: skill.name,
+            stopReason: lastReason,
+            attempts: retries + 1,
+            stall: timeoutStall,
+            partial: lastPartial,
+            ...(handoffTerminal === undefined ? {} : { handoff: handoffTerminal }),
+            ...(timeoutToolDigest === undefined ? {} : { toolDigest: timeoutToolDigest }),
+          })
+          : undefined;
         const err: any = new Error(errText + formatRouteReceipt(failureReceipt));
         err.cause = {
           stopReason: lastReason,
@@ -3592,6 +4504,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           skill: skill.name,
           retries,
           ...(stallState.last ? { stall: stallState.last } : {}),
+          // 任务 #4（可选字段）：超时终态 detail / 终态摘要 / 交接终态（无交接时为 undefined，不新增字段）
+          ...(timeoutDetail === undefined ? {} : { timeoutDetail }),
+          ...(terminalSummary === undefined ? {} : { terminalSummary }),
+          ...(handoffTerminal === undefined ? {} : { handoff: compactHandoffTerminal(handoffTerminal) }),
           ...(degradeText.length > 0 ? { degrade: degradeText } : {}),
           // 原文回传来源与子会话 id（调试用；不替代人话错误，也不改变失败状态）
           failureSource: failure.source,
@@ -3742,6 +4658,31 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                     const detailText = error instanceof Error
                       ? (error.message.length > 0 ? error.message : String(error))
                       : String(error);
+                    // 任务 #4：超时统一记 timeout（state/outcome/stopReason 同语义，对齐 delegate_batch）；
+                    // detail 带最后阶段与最后工具结果摘要并明示「部分产出，非最终结论」；
+                    // 终态摘要（≤1.8KB UTF-8）放 result —— 宿主 jobs 对任何 status 都记 result。
+                    const cause = (error as any)?.cause;
+                    const timedOut = cause !== null && typeof cause === "object"
+                      && (cause.stopReason === "timeout" || cause.stall !== undefined);
+                    if (timedOut) {
+                      const attempts = (typeof cause.retries === "number" && Number.isFinite(cause.retries) ? cause.retries : 0) + 1;
+                      const detail = typeof cause.timeoutDetail === "string" && cause.timeoutDetail.length > 0
+                        ? cause.timeoutDetail
+                        : detailText + "\n【说明】部分产出，非最终结论（超时）。";
+                      let result = typeof cause.terminalSummary === "string" && cause.terminalSummary.length > 0
+                        ? cause.terminalSummary
+                        : buildDelegateTerminalSummary({
+                          skill: skill.name,
+                          stopReason: String(cause.stopReason ?? "timeout"),
+                          attempts,
+                          stall: cause.stall ?? null,
+                          partial: typeof cause.partial === "string" ? cause.partial : "",
+                        });
+                      if (utf8ByteLength(result) > TERMINAL_HANDOFF_SUMMARY_BYTES) {
+                        result = clipUtf8Bytes(result, TERMINAL_HANDOFF_SUMMARY_BYTES, "…（已截断）");
+                      }
+                      return { status: "timeout", detail, result };
+                    }
                     return { status: "failed", detail: detailText };
                   } finally {
                     // job 结束/失败/被 kill 都走到这里：移除父轮 abort 监听器，防监听器泄漏
@@ -3758,6 +4699,12 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                       await backgroundTasks.settleTask(bgTask.taskId, parentAborted
                         ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
                         : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                    } else if (settled?.status === "timeout") {
+                      // 任务 #4：超时统一记 timeout（与 delegate_batch 同一语义）；result 由宿主 jobs 记下（不在这里改）。
+                      const detail = typeof settled?.detail === "string" && settled.detail.length > 0
+                        ? settled.detail
+                        : "delegate 超时（部分产出，非最终结论）";
+                      await backgroundTasks.settleTask(bgTask.taskId, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: detail });
                     } else {
                       const detail = typeof settled?.detail === "string" ? settled.detail : "子代理未完成";
                       await backgroundTasks.settleTask(bgTask.taskId, { state: "failed", outcome: "failed", stopReason: "failed", reason: detail });

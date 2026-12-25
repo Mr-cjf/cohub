@@ -46,6 +46,11 @@ import { isSubagentSession } from "./agent-scope.ts";
 import { resolveJobOwnerId, resolveOwnerSessionId } from "./delegate.ts";
 import type { BackgroundTaskSnapshot, BackgroundTasksService } from "./background-tasks.ts";
 import type { BackgroundControlRejectCode } from "./native-capabilities.ts";
+import {
+  HANDOFF_VERDICT_TEXT_MAX_CHARS,
+  normalizeHandoffVerdict,
+  type HandoffVerdict,
+} from "./background-handoff.ts";
 
 /** 工具名（下划线；lead-tool-names.ts / roles.ts / native-capabilities.ts 注释同名）。 */
 export const DELEGATE_CONTROL_TOOL = "delegate_control";
@@ -259,6 +264,7 @@ function finalizeControl(
   caller: CallerIdentity,
   access: { as: "owner" | "ancestor"; ownerSessionId: string },
   after: BackgroundTaskSnapshot | undefined,
+  verdictPath = false,
 ): Record<string, any> {
   const snapshot = after ?? before;
   const out: Record<string, any> = {
@@ -269,7 +275,9 @@ function finalizeControl(
     authorizedAs: access.as,
   };
   const code = out.code;
-  if (action === "steer") {
+  // 带裁决的 steer 不走普通 steer 的「消息可能已送达、仅结果作废」提示：裁决被拒（如 TERMINAL）时任务并未
+  // 收到任何消息，补这类 notice 会误导；裁决自己的语义只看服务回执（verdictStatus / handoffStage / reason）。
+  if (action === "steer" && !verdictPath) {
     if (code === "STALE_DIRECTION") {
       out.notice = "已有更新的 steer 方向被受理：本次消息可能已送达子代理（进入其 inbox），仅结果作废（本方向的结果已作废），请以最新方向为准。";
     } else if (code === "TERMINAL") {
@@ -289,6 +297,88 @@ function finalizeControl(
         out.notice = "任务已恢复运行。";
       }
     }
+  }
+  return out;
+}
+
+// ── 带裁决的 steer：可选参数解析 + status 只读投影 ─────────────────────────────
+
+/** 带裁决 steer 的三个可选参数名（出现任一即走裁决通道；普通 steer 必须三者全缺省）。 */
+const VERDICT_STEER_ARGS = ["handoffId", "verdict", "verdictText"] as const;
+
+/** 三字段中出现了哪些（出现 = 自有属性且 !== undefined，与 hasArg 同口径）。 */
+function verdictArgPresence(args: any): string[] {
+  return VERDICT_STEER_ARGS.filter((key) => hasArg(args, key));
+}
+
+interface VerdictSteerArgs {
+  readonly handoffId: string;
+  readonly verdict: HandoffVerdict;
+  readonly verdictText?: string;
+  readonly truncated: boolean;
+}
+
+type VerdictSteerParse =
+  | { readonly ok: true; readonly value: VerdictSteerArgs }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * 解析带裁决的 steer 参数（纯校验，无副作用：不调用服务、不认领、不消费裁决机会）。
+ *   · handoffId 与 verdict 必须同时提供；verdictText 只能随它们出现（只传其一 → 拒绝）。
+ *   · verdict 只接受 continue / redirect / guide / stop。
+ *   · guide / redirect 必须带非空 verdictText；continue / stop 可省略 verdictText。
+ *   · verdictText 超过 HANDOFF_VERDICT_TEXT_MAX_CHARS（2000 字符）按上限截断（末尾 …，与交接台账的
+ *     normalizeHandoffVerdict / sanitizeHandoffField 口径一致）并在回执标注 verdictTextTruncated: true。
+ */
+function parseVerdictSteer(args: any): VerdictSteerParse {
+  const present = verdictArgPresence(args);
+  const missing: string[] = [];
+  if (!hasArg(args, "handoffId")) missing.push("handoffId");
+  if (!hasArg(args, "verdict")) missing.push("verdict");
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      reason: "带裁决的 steer 需要 handoffId 与 verdict 同时提供（verdictText 仅作附带说明），当前只传了 " + present.join(" / ") + "，缺少 " + missing.join(" / ") + "；普通 steer 请省略这三个参数。",
+    };
+  }
+  const handoffId = typeof args.handoffId === "string" ? args.handoffId.trim() : "";
+  if (handoffId.length === 0) {
+    return { ok: false, reason: "带裁决的 steer 需要非空 handoffId（字符串），请使用挂起通知或 status 返回的 handoff.handoffId。" };
+  }
+  const normalized = normalizeHandoffVerdict(args.verdict, args.verdictText);
+  if (!normalized.ok) return { ok: false, reason: normalized.reason };
+  const rawText = typeof args.verdictText === "string" ? args.verdictText.trim() : "";
+  const truncated = rawText.length > HANDOFF_VERDICT_TEXT_MAX_CHARS;
+  return {
+    ok: true,
+    value: {
+      handoffId,
+      verdict: normalized.verdict,
+      ...(normalized.verdictText === undefined ? {} : { verdictText: normalized.verdictText }),
+      truncated,
+    },
+  };
+}
+
+/**
+ * status 的只读裁决投影：只取挂起等待视图的元信息（handoffId / 阶段 stage / 裁决截止 expiresAt /
+ * 已接受裁决 verdict / 回执号 controlId / 摘要字节数 partialSummaryBytes / 接手状态），绝不带
+ * partialSummary 或 verdictText 正文（status 不附正文），也不写任何状态、不发任何事件。
+ */
+function handoffProjectionOf(service: BackgroundTasksService, taskId: string): Record<string, any> | undefined {
+  const reader = (service as any)?.getHandoffWait;
+  if (typeof reader !== "function") return undefined;
+  let wait: any;
+  try {
+    wait = reader.call(service, taskId);
+  } catch {
+    return undefined;
+  }
+  if (wait === null || wait === undefined || typeof wait !== "object") return undefined;
+  if (typeof wait.handoffId !== "string" || typeof wait.stage !== "string") return undefined;
+  const out: Record<string, any> = { handoffId: wait.handoffId, stage: wait.stage };
+  for (const key of ["expiresAt", "verdict", "controlId", "partialSummaryBytes", "takeoverState", "takeoverNewTaskId"] as const) {
+    if (wait[key] !== undefined) out[key] = wait[key];
   }
   return out;
 }
@@ -468,6 +558,11 @@ export async function executeDelegateControl(
   const caller = callerIdentity(exec);
   if (caller.id === undefined) return unseenCaller(action, "UNAUTHORIZED");
 
+  // 裁决参数只属于 action=steer（three-field 可选参数）；其它动作出现即明确拒绝，不静默忽略。
+  if (action !== "steer" && verdictArgPresence(args).length > 0) {
+    return reject(action, "CONFLICT", "handoffId / verdict / verdictText 只用于带裁决的 steer（action:\"steer\"）；" + action + " 不接受这些参数。", undefined, { callerSessionId: caller.id });
+  }
+
   // ── list：发现本会话仍活跃的后台任务（owner 或存活祖先可见） ──────────────
   if (action === "list") {
     const filter: Record<string, any> = {};
@@ -507,12 +602,14 @@ export async function executeDelegateControl(
     const snapshot = target.snapshot!;
     const access = authorize(ctx, caller, snapshot, false);
     if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
+    const handoff = handoffProjectionOf(service, snapshot.taskId);
     return {
       ok: true,
       action,
       ...idsOf(snapshot),
       callerSessionId: caller.id,
       authorizedAs: access.as,
+      ...(handoff === undefined ? {} : { handoff }),
     };
   }
 
@@ -581,15 +678,32 @@ export async function executeDelegateControl(
     const access = authorize(ctx, caller, snapshot, false);
     if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
     const reason = optionalText(args?.reason);
+    // 带裁决的 steer：handoffId / verdict / verdictText 任一出现即走裁决通道（校验不通过时不调用服务）。
+    // 三字段全缺省的普通 steer 走旧路：下游入参字段与顺序逐字节不变。
+    let verdictSteer: VerdictSteerArgs | undefined;
+    if (action === "steer" && verdictArgPresence(args).length > 0) {
+      const parsed = parseVerdictSteer(args);
+      if (!parsed.ok) {
+        return reject(action, "CONFLICT", parsed.reason, snapshot, { callerSessionId: caller.id, authorizedAs: access.as });
+      }
+      verdictSteer = parsed.value;
+    }
     let result: any;
     try {
       if (action === "steer") {
-        result = await service.steer({
+        const input: any = {
           taskId: snapshot.taskId,
           actorSessionId: access.ownerSessionId,
           message: typeof args?.message === "string" ? args.message : "",
           ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
-        });
+        };
+        if (verdictSteer !== undefined) {
+          // 裁决三字段显式透传给任务表（actorSessionId 仍取 exec 授权后的任务 owner，绝不取模型自报参数）。
+          input.handoffId = verdictSteer.handoffId;
+          input.verdict = verdictSteer.verdict;
+          if (verdictSteer.verdictText !== undefined) input.verdictText = verdictSteer.verdictText;
+        }
+        result = await service.steer(input);
       } else {
         const input = {
           taskId: snapshot.taskId,
@@ -602,7 +716,9 @@ export async function executeDelegateControl(
       return reject(action, "INVALID_STATE", "控制指令执行异常：" + textOf(error), snapshot, { callerSessionId: caller.id, authorizedAs: access.as });
     }
     const after = latestSnapshot(service, snapshot.taskId);
-    return finalizeControl(action, snapshot, result, caller, access, after);
+    const finalized = finalizeControl(action, snapshot, result, caller, access, after, verdictSteer !== undefined);
+    if (verdictSteer !== undefined && verdictSteer.truncated) finalized.verdictTextTruncated = true;
+    return finalized;
   }
 
   // ── cancel：单任务（taskId | jobId）或 整批 / 成员（batchId [+ itemId]） ────
@@ -730,9 +846,10 @@ const DESCRIPTION = [
   "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制 / 读取该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
   "【动作】",
   "· list：按需列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}]}，不附 gate。",
-  "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。",
+  "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。任务有挂起交接时另附只读 handoff 投影：{handoffId, stage（suspended=等待裁决 | resuming=已接受续作裁决 | closing=收口中、停止待核实 | closed=已收口）, expiresAt（裁决绝对截止时间）, verdict, controlId, partialSummaryBytes, takeoverState, takeoverNewTaskId}；只读元信息，不附摘要正文、不附 verdictText 正文。",
   "· result：读取已完成任务（state=completed）的最终文本，需 taskId（或 jobId）；仅 owner 或真实存活祖先会话可读（跨会话 UNAUTHORIZED）。按 UTF-8 字节分页：offset 默认 0（非负安全整数），limit 默认 4096（安全整数，范围 4..8192）。返回 {ok:true, action:\"result\", taskId, jobId, childSessionId, attempt, dispatchId, state, terminal, directionVersion, callerSessionId, authorizedAs, offset, nextOffset, total, hasMore, text}：total 为 UTF-8 总字节数，text 为从 offset 起的至多 limit 字节的完整 UTF-8 片段（不会切断多字节字符），下一段从 nextOffset 读取，hasMore=false 表示已读完。暂无可读结果 / 已过期 / 未完成时返回简明 ok:false（NOT_FOUND / INVALID_STATE，不附底层错误与文件路径）；不接受的路径类参数或分页参数非法返回 CONFLICT。",
-  "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。",
+  "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。等待主代理裁决的挂起任务改用【裁决】段的 handoffId + verdict（不需要 message）；等待裁决期间无三字段的普通 steer 会被拒绝。",
+  "【裁决】超时挂起、等待主代理裁决的后台任务，沿用 action:\"steer\" 的可选参数 handoffId + verdict（+ verdictText）提交（不是新动作，不需要 message）。四种裁决：continue=保留原目标与未完成项、按原验收条件继续（由主代理按回执以新任务接手，不保留进程）；redirect=改向，必须带非空 verdictText 写明新目标及验收条件；guide=引导，必须带非空 verdictText 写指导语（不改变原目标；要改目标用 redirect）；stop=停止（可省略 verdictText；不派新任务）。handoffId 与 verdict 必须成对同时提供，verdictText 只能随二者出现；三者只传其一或只传 verdictText 返回 CONFLICT。verdict 只接受 continue / redirect / guide / stop；guide / redirect 缺非空 verdictText 返回 CONFLICT；continue / stop 可省略 verdictText（带非空 verdictText 会被拒绝）。verdictText 超过 2000 字符按上限截断（末尾 …）并在回执标注 verdictTextTruncated:true。返回 {ok:true, action:\"steer\", handoffId, verdict, verdictStatus:claimed|replayed, handoffStage:resuming|closing|closed, verdictText?}；stop 未确认时 ok:false（CONFLICT，handoffStage:closing，不冒充已停）。等待裁决期间普通 steer 被拒绝。例：action:\"steer\", taskId:\"<原任务>\", handoffId:\"<本轮>\", verdict:\"guide\", verdictText:\"先复现失败用例，保留原验收条件\"。",
   "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：宿主不支持时返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"} 与简短原因，任务状态不变，绝不表示已暂停 / 已恢复。pause 返回 state:\"interrupting\" 时仅表示暂停申请已登记、尚未确认暂停（不要当作已暂停），只有 state:\"paused\" 才确认已暂停；resume 成功且 state:\"running\" 才表示已恢复运行。",
   "· cancel：单任务用 taskId（或 jobId）+ 可选 reason；整批用 batchId；只取消批次中的某个成员用 batchId + itemId。成员隔离：只取消命中成员，不影响同批其他成员。若返回 ok:false 或 cancelled:false，表示取消未能确认生效（任务可能仍在运行；stillActive:true 时尤其如此），请用 status 核实，不要当作已取消；若任务在取消请求生效前已结束，notice 会说明已按实际终态结算、未取消且不回滚。整批结果含 total / targeted / cancelled / rejected / skippedTerminal 与逐成员 results（每个成员独立成形，互不牵连）。",
   "【阶段语义】后台事件流里的 accepted 只表示控制请求已进入控制表处理（被拒绝的请求也会先 accepted 再 rejected），不代表最终生效；最终结果只看 applied / rejected。本工具的返回不含 accepted 字段：是否生效看 ok / cancelled / state（拒绝为 ok:false + code + reason）。",
@@ -756,6 +873,9 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
       batchId: { type: "string", description: "批次 id：cancel 整批或成员取消时必填；list 时可按批次过滤；不能与 taskId 同时用于 cancel" },
       itemId: { type: "string", description: "批次成员 id：与 batchId 同用，cancel 只取消该成员；list 时可按成员过滤" },
       message: { type: "string", description: "steer 的新方向消息（非空；只对 running 且已绑定子代理的后台任务生效）" },
+      handoffId: { type: "string", description: "可选（仅带裁决的 steer）：等待主代理裁决的交接号 handoffId（来自超时挂起通知，或 status 返回的 handoff.handoffId）；必须与 verdict 同时提供，否则 CONFLICT" },
+      verdict: { type: "string", enum: ["continue", "redirect", "guide", "stop"], description: "可选（仅带裁决的 steer）：continue（保留原目标继续）| redirect（改向，必须带非空 verdictText）| guide（引导，必须带非空 verdictText）| stop（停止）；必须与 handoffId 同时提供" },
+      verdictText: { type: "string", description: "可选（仅带裁决的 steer）：guide / redirect 必填非空（指导语 / 新目标及验收条件）；continue / stop 省略（带非空文本被拒绝）；超过 2000 字符截断并在回执标注 verdictTextTruncated" },
       reason: { type: "string", description: "cancel / pause / resume 的可选原因（写入控制结果与任务记录）" },
       includeTerminal: { type: "boolean", description: "list 时是否包含已终态任务（默认 false，只列仍活跃的任务）" },
       offset: { type: "number", description: "result 分页起始位置：UTF-8 字节偏移，非负安全整数，默认 0；续读时传上一段的 nextOffset" },
@@ -765,6 +885,7 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
       schema: { type: "json" as const },
       render: (_args: any, value: any) => [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
     },
+    // 只读动作 list / status / result 可并发；steer（含带裁决的 steer）与 pause / resume / cancel 都是写操作 → false。
     isConcurrencySafe: (args: any) => args?.action === "list" || args?.action === "status" || args?.action === "result",
     async execute(args: any, exec: any): Promise<any> {
       // 运行期兜底授权：0.3 的 tools.include 为满足白名单校验会在 scope 为空时列出工具，

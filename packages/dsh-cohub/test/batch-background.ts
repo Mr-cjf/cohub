@@ -18,6 +18,15 @@
 // 用法：node test/batch-background.ts（node >= 24 类型剥离）
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { createDelegateControlTool } from "../src/delegate-control.ts";
+import {
+  createBackgroundHandoffHub,
+  createHostHandoffPorts,
+  registerSuspendedRunRelease,
+  COHUB_BACKGROUND_HANDOFF_SERVICE,
+  TERMINAL_HANDOFF_SUMMARY_BYTES,
+} from "../src/background-handoff.ts";
+import { scheduleVerdictExpiryGuard } from "../src/delegate.ts";
+import { createBackgroundTaskRegistry } from "../src/background-tasks.ts";
 
 /** 收集无主拒绝：取消 / 超时 / 孤儿清理都必须有主 */
 const unhandled: unknown[] = [];
@@ -90,6 +99,8 @@ function makeHarness(options: {
   config?: any;
   settings?: any;
   delayMs?: number;
+  /** 按 spawn 序号决定启动回执延迟（覆盖 delayMs；返回 undefined = 不延迟）——M1 迟到 receipt 用例 */
+  delayMsFor?: (spawnNo: number) => number | undefined;
   settleOnAbort?: boolean;
   agent?: any;
   routes?: () => any;
@@ -103,11 +114,15 @@ function makeHarness(options: {
   rejectOnAbort?: boolean;
   /** dispose 时**同步** reject 自己的 result——「迟到句柄先挂消费再释放」回归用 */
   rejectResultOnDispose?: boolean;
+  /** 只对指定 spawn 序号启用 rejectResultOnDispose（其余句柄按正常 respond 结算） */
+  rejectResultOnDisposeFor?: (spawnNo: number) => boolean;
   /**
    * 观测 / 装饰每个子代理句柄。
    * 用例 14 用它把 job cancel 精确排进「receipt 回调已执行、raceInterrupt 续体尚未恢复」的微任务间隙。
    */
   onHandle?: (handle: any, spawnNo: number) => void;
+  /** M1：交接协调器桩（真 hub）——同时经 ctx.get 与 agent.ctx.get 的 COHUB_BACKGROUND_HANDOFF_SERVICE 通道暴露 */
+  hub?: any;
 } = {}) {
   const spawns: number[] = [];
   const disposals: number[] = [];
@@ -118,7 +133,11 @@ function makeHarness(options: {
     logger: { info: () => {}, warn: () => {} },
     llm: options.llm ?? { listProviders: () => [], models: () => [], listModels: async () => [] },
     // 插件 ctx 的 get 通道：result-budget 用它取 spillStore（未注入桩时返回 undefined）
-    get(name: string) { return name === "spillStore" ? options.spillStore : undefined; },
+    get(name: string) {
+      if (name === "spillStore") return options.spillStore;
+      if (name === COHUB_BACKGROUND_HANDOFF_SERVICE) return options.hub;
+      return undefined;
+    },
     subagents: {
       async startActivation(spec: any) {
         if (!spec?.parent || !spec?.prompt) {
@@ -132,7 +151,8 @@ function makeHarness(options: {
           return await new Promise<any>(() => { /* 永不结算 */ });
         }
         const no = spawns.length;
-        if (options.delayMs !== undefined) await new Promise(r => setTimeout(r, options.delayMs));
+        const waitMs = options.delayMsFor !== undefined ? options.delayMsFor(no) : options.delayMs;
+        if (waitMs !== undefined) await new Promise(r => setTimeout(r, waitMs));
         const signal: AbortSignal | undefined = spec?.signal;
         let result: Promise<any>;
         let rejectSelf: ((error: unknown) => void) | undefined;
@@ -153,7 +173,7 @@ function makeHarness(options: {
             signal.addEventListener("abort", onAbort, { once: true });
             void Promise.resolve(produced).then(resolve, reject);
           });
-        } else if (options.rejectResultOnDispose === true) {
+        } else if (options.rejectResultOnDisposeFor !== undefined ? options.rejectResultOnDisposeFor(no) === true : options.rejectResultOnDispose === true) {
           result = new Promise((_, reject) => { rejectSelf = reject; });
         } else {
           result = Promise.resolve(produced);
@@ -176,7 +196,9 @@ function makeHarness(options: {
   const jobs = options.jobs === undefined ? makeJobsService() : options.jobs;
   const agentCtx: any = {
     get(name: string) {
-      return name === "jobs" && jobs !== null ? jobs.service : undefined;
+      if (name === "jobs" && jobs !== null) return jobs.service;
+      if (name === COHUB_BACKGROUND_HANDOFF_SERVICE) return options.hub;
+      return undefined;
     },
   };
   const agent = options.agent ?? {
@@ -235,8 +257,9 @@ async function main() {
     const h = makeHarness();
     check("工具名 delegate_batch", h.tool.name === "delegate_batch");
     const props = h.tool.parameters?.properties ?? {};
-    check("parameters 仅含 tasks（无 background）",
-      JSON.stringify(Object.keys(props)) === JSON.stringify(["tasks"]));
+    // M1：顶层新增可选 fromHandoffId（裁决后接手重派）；仍无 background、tasks 仍是唯一必填。
+    check("parameters 仅含 tasks 与可选 fromHandoffId（无 background）",
+      JSON.stringify(Object.keys(props)) === JSON.stringify(["tasks", "fromHandoffId"]));
     check("background 不在 parameters.properties", !Object.prototype.hasOwnProperty.call(props, "background"));
     check("tasks 为必填数组（根级 required 数组含 tasks）",
       props.tasks?.type === "array" && Array.isArray(h.tool.parameters?.required)
@@ -1038,6 +1061,740 @@ async function main() {
     check("取消办公室终态只发一次 aborted / stopReason=已取消（job_kill / owner 释放）",
       cancelAttempts.length === 1 && cancelAttempts[0].outcome === "aborted"
       && cancelAttempts[0].stopReason === "已取消（job_kill / owner 释放）");
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  group("16. M1：批量超时链路——先交接再挂起 / 未确认停住回落强停 / 正常完成先赢 / fromHandoffId 接手");
+  const m1Utf8 = (text: string): number => new TextEncoder().encode(text).length;
+  const makeM1Registry = () => {
+    const bgEvents: any[] = [];
+    const reg: any = createBackgroundTaskRegistry({ publish: (event: any) => { bgEvents.push(event); } });
+    return { reg, bgEvents };
+  };
+  const makeM1Hub = (portOptions: any = {}, hubOptions: any = {}) => {
+    const suspendCalls: any[] = [];
+    const closeCalls: any[] = [];
+    const sendCalls: any[] = [];
+    const hub: any = createBackgroundHandoffHub({
+      unresponsiveWindowMs: 80,
+      verdictBudgetMs: 60_000,
+      sendInstruction: (input: any) => { sendCalls.push(input); return "msg-m1-" + sendCalls.length; },
+      readSession: () => ({ events: [] }),
+      suspend: (input: any) => { suspendCalls.push(input); },
+      close: (input: any) => { closeCalls.push(input); },
+      ...portOptions,
+      ...hubOptions,
+    });
+    return { hub, suspendCalls, closeCalls, sendCalls };
+  };
+
+  // 16a：超时后先交接再挂起；完整五项交代 → 确认停住 → suspend 成功 → 不 abort / 不 dispose；任务表记 handoffWait
+  {
+    const { reg, bgEvents } = makeM1Registry();
+    const { hub, suspendCalls, closeCalls } = makeM1Hub();
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：只由挂起/中断收口 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "bg1", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const reporting = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 800);
+    check("16a 墙钟超时后先发起交接（record 进入 reporting）", reporting);
+    hub.observeSessionEvent("bg1", {
+      type: "assistant/message",
+      data: {
+        message: {
+          content: [{
+            type: "text",
+            text: "1. 已完成工作：超时前完成了现场核对并保留中间产物\n2. 当前步骤：正在整理交接说明\n3. 剩余事项：没有必须继续的事项\n4. 文件与命令现场：无\n5. 后续建议：由新轮接手继续收尾",
+          }],
+        },
+      },
+    });
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    check("16a 挂起成功时 done.status=timeout（按原 timeout 收口）", done !== "TIMEOUT" && done.status === "timeout");
+    const detail = String(done?.detail ?? "");
+    check("16a detail 写明投递已送达 + 无响应否（已完成交接）", detail.includes("投递已送达") && detail.includes("无响应否（已完成交接）"));
+    check("16a detail 写明已挂起待主代理裁决（保留现场，不直接强停）", detail.includes("已挂起待主代理裁决（保留现场，不直接强停）"));
+    const summary = String(done?.result ?? "");
+    check("16a result 是「已挂起待裁决」摘要且 ≤1800 字节", summary.startsWith("【cohub 交接摘要 · 已挂起待裁决】") && m1Utf8(summary) <= TERMINAL_HANDOFF_SUMMARY_BYTES);
+    check("16a 摘要含子代理交代的已完成工作", summary.includes("交接·已完成工作"));
+    const recAfter = hub.listRecords()[0];
+    check("16a hub 记录 phase=suspended 且 partialSummary 非空", recAfter?.phase === "suspended" && typeof recAfter?.partialSummary === "string" && recAfter.partialSummary.length > 0);
+    check("16a 挂起端口恰调用一次、close 端口 0 次（走挂起而非强停）", suspendCalls.length === 1 && closeCalls.length === 0);
+    check("16a 挂起成功不 dispose 子会话句柄", h.disposals.length === 0);
+    check("16a 挂起成功不 abort：exec.signal 未被中止", h.controller.signal.aborted === false);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const waitView: any = reg.getHandoffWait(taskId);
+    check("16a 任务表记下 handoffWait（handoffId/stage/ownerSessionId/runId 对齐）",
+      waitView !== undefined && waitView.handoffId === recAfter?.handoffId && waitView.stage === "suspended"
+      && waitView.ownerSessionId === "p-bg" && waitView.runId === "bg1");
+    const snapText = JSON.stringify(reg.get(taskId));
+    const evText = JSON.stringify(bgEvents);
+    check("16a handoffWait 私有字段不进 snapshot", !snapText.includes("handoffWait") && !snapText.includes("handoffStage") && !snapText.includes("handoffPartialRef"));
+    check("16a handoffWait 私有字段不进 background 事件", !evText.includes("handoffWait") && !evText.includes("handoffStage") && !evText.includes("handoffPartialRef"));
+    const settledTimeout = await waitFor(() => reg.get(taskId)?.state === "timeout", 300);
+    check("16a 任务表终态仍按 timeout 收口（state=timeout）", settledTimeout);
+    check("16a 收口后 handoffWait 仍保留（待裁决现场不丢）", reg.getHandoffWait(taskId) !== undefined);
+  }
+
+  // 16b：窗口内无完整回复但确认无响应 → 同样挂起（成功路径）；不 abort / 不 dispose
+  {
+    const { reg } = makeM1Registry();
+    // 观察通道可用（回读能看到子会话有活动），但子代理始终没有交出完整五项：只能靠无响应窗口确认停住
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({
+      readSession: () => ({
+        events: [{
+          seq: 1,
+          type: "assistant/message",
+          data: { message: { content: [{ type: "text", text: "仍在处理中，尚未交出交接说明" }] } },
+        }],
+      }),
+    }, { unresponsiveWindowMs: 60 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 20 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不结算、也从不交回完整交代：只能靠无响应窗口确认 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-unresp", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const detail = String(done?.detail ?? "");
+    check("16b 确认无响应 → 挂起成功（done.status=timeout，无响应是 + 已挂起待主代理裁决）",
+      done !== "TIMEOUT" && done.status === "timeout" && detail.includes("无响应是") && detail.includes("已挂起待主代理裁决（保留现场，不直接强停）"));
+    check("16b 挂起端口一次、close 端口 0 次", suspendCalls.length === 1 && closeCalls.length === 0);
+    check("16b 子会话句柄未 dispose、signal 未 abort", h.disposals.length === 0 && h.controller.signal.aborted === false);
+    const rec = hub.listRecords()[0];
+    check("16b hub 记录 phase=suspended", rec?.phase === "suspended");
+    const waitView: any = reg.getHandoffWait(String((reg.list()[0] as any)?.taskId ?? ""));
+    check("16b 任务表 handoffWait.stage=suspended 且无 verdict", waitView?.stage === "suspended" && waitView?.verdict === undefined);
+  }
+
+  // 16c（P0 端到端实测竞态）：超时已触发且交接已发起后，子代理回完交接、结束本轮（turn/end completed）——
+  // 旧缺陷：claimNormalCompletion 抢先归 normal → closeHandoff(force) 取消交接 → onWallClockTimeout 见非 none 直接返回 →
+  // 挂起根本没发生，任务标 completed，主代理只收到「已最终停止」。
+  // 新语义：「正常完成先赢」的前提是超时未触发或交接尚未发起；此刻必须走挂起（保留现场，待主代理裁决）。
+  {
+    const { reg } = makeM1Registry();
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({}, { unresponsiveWindowMs: 300 });
+    const resolves: Array<(value: StubOutcome) => void> = [];
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 25 } },
+      respond: () => new Promise<StubOutcome>((resolve) => { resolves.push(resolve); }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-normal", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const reporting = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 800);
+    check("16c 超时已发起交接（reporting）后再由子代理正常完成", reporting && resolves.length === 1);
+    resolves[0](COMPLETED("正常完成正文"));
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 3000);
+    const detailC = String(done?.detail ?? "");
+    check("16c 正常完成不得抢先吞掉挂起：done.status=timeout 且写明已挂起待主代理裁决",
+      done !== "TIMEOUT" && done.status === "timeout" && detailC.includes("已挂起待主代理裁决（保留现场，不直接强停）"));
+    check("16c 迟到完成正文不得冒充成功产出（result 不回填「正常完成正文」）", !String(done?.result ?? "").includes("正常完成正文"));
+    const hid = String(hub.listRecords()[0]?.handoffId ?? "");
+    check("16c 走挂起而非取消：record phase=suspended、suspend 端口恰 1 次、close 端口 0 次",
+      hub.getRecord(hid)?.phase === "suspended" && suspendCalls.length === 1 && closeCalls.length === 0);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const waitView: any = reg.getHandoffWait(taskId);
+    check("16c 任务表登记 handoffWait(stage=suspended) 且终态按 timeout 收口（不是 completed）",
+      waitView?.stage === "suspended" && waitView?.handoffId === hid && (await waitFor(() => reg.get(taskId)?.state === "timeout", 300)));
+    check("16c 挂起保留子会话：不 dispose、不 abort", h.disposals.length === 0 && h.controller.signal.aborted === false);
+  }
+
+  // 16c2：超时**未触发**（交接尚未发起）时，正常完成先赢照旧：归 completed，不发起交接、不挂起。
+  {
+    const { reg } = makeM1Registry();
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({}, { unresponsiveWindowMs: 300 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 3000 } },
+      respond: () => new Promise<StubOutcome>((resolve) => { setTimeout(() => resolve(COMPLETED("正常完成正文")), 10); }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-normal2", skill: "co-fixer", prompt: "任务" }] }, h.exec);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    check("16c2 超时未触发：正常完成先赢 → done.status=completed 且 result 含正文", done !== "TIMEOUT" && done.status === "completed" && String(done?.result ?? "").includes("正常完成正文"));
+    check("16c2 不发起交接、不挂起（hub 无记录、suspend/close 端口 0 次）", hub.listRecords().length === 0 && suspendCalls.length === 0 && closeCalls.length === 0);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    check("16c2 任务表终态为 completed", await waitFor(() => reg.get(taskId)?.state === "completed", 300));
+  }
+
+  // 16d：fromHandoffId 接手 —— 预占 → 校验 → 绑定；重放不重复创建不释放；校验失败/jobs.start 失败释放预占；并行冲突拒绝
+  {
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({}, { unresponsiveWindowMs: 120_000, verdictBudgetMs: 120_000 });
+    const seed: any = async (taskId: string, runId: string, childId: string, verdict: string | null) => {
+      const req: any = await hub.requestHandoff({
+        taskId, ownerSessionId: "p-bg", childSessionId: childId, runId, round: 1, skill: "co-fixer", reason: "timeout", readScene: false,
+      });
+      const hId = String(req.handoffId);
+      const sus: any = await hub.suspendHandoff(hId, { reason: "timeout", interrupt: true });
+      let claim: any = undefined;
+      if (verdict !== null) {
+        claim = hub.claimVerdict({ handoffId: hId, ownerSessionId: "p-bg", taskId, runId, verdict, controlId: "bgc-" + taskId });
+      }
+      return { hId, req, sus, claim };
+    };
+    const s1: any = await seed("T-OLD", "r-old", "c-old", "continue");
+    const hidBind = s1.hId;
+    const s2: any = await seed("T-OLD2", "r-old2", "c-old2", "continue");
+    const hidBad = s2.hId;
+    const s3: any = await seed("T-OLD3", "r-old3", "c-old3", "continue");
+    const hidStartFail = s3.hId;
+    const s4: any = await seed("T-OLD4", "r-old4", "c-old4", "continue");
+    const hidConflict = s4.hId;
+    check("16d 预置：旧轮挂起成功且 claimVerdict 认领裁决（continue）",
+      s1.sus?.ok === true && s1.claim?.ok === true && s1.claim?.status === "claimed"
+      && s2.claim?.status === "claimed" && s3.claim?.status === "claimed" && s4.claim?.status === "claimed");
+    const views: Record<string, any> = {
+      "T-OLD": { taskId: "T-OLD", handoffId: hidBind, ownerSessionId: "p-bg", runId: "r-old", stage: "resuming", verdict: "continue" },
+      "T-OLD2": { taskId: "T-OLD2", handoffId: hidBad, ownerSessionId: "p-bg", runId: "r-old2", stage: "suspended", verdict: "continue" },
+      "T-OLD3": { taskId: "T-OLD3", handoffId: hidStartFail, ownerSessionId: "p-bg", runId: "r-old3", stage: "resuming", verdict: "continue" },
+      "T-OLD4": { taskId: "T-OLD4", handoffId: hidConflict, ownerSessionId: "p-bg", runId: "r-old4", stage: "resuming", verdict: "continue" },
+    };
+    const makeM1BgFake = (taskIds: string[]) => {
+      const calls: any = { prepared: [], jobBound: [], attemptBound: [], settled: [], discarded: [], suspended: [], waitQueries: [], waitClosed: [], waitExpired: [] };
+      let auto = 0;
+      const service: any = {
+        prepareTask(input: any) {
+          const taskId = taskIds.length > 0 ? taskIds.shift() : "new-" + (++auto);
+          const draft = { taskId, ...input };
+          calls.prepared.push(draft);
+          return draft;
+        },
+        bindJob(taskId: string, jobId: string) { calls.jobBound.push({ taskId, jobId }); return true; },
+        bindAttempt(taskId: string, binding: any) { calls.attemptBound.push({ taskId, binding }); return true; },
+        settleTask(taskId: string, settlement: any) { calls.settled.push({ taskId, settlement }); return true; },
+        discardTask(taskId: string, reason: string) { calls.discarded.push({ taskId, reason }); return true; },
+        async suspendForHandoff(input: any) { calls.suspended.push(input); return { ok: true }; },
+        getHandoffWait(taskId: string) { calls.waitQueries.push(taskId); return views[taskId]; },
+        closeHandoffWait(taskId: string, handoffId: string) { calls.waitClosed.push({ taskId, handoffId }); return true; },
+        expireHandoffWait(taskId: string, handoffId: string) { calls.waitExpired.push({ taskId, handoffId }); return true; },
+      };
+      return { service, calls };
+    };
+    const bgFake = makeM1BgFake(["new-1", "new-1", "new-2", "new-3", "new-4"]);
+    const jobs = makeJobsService();
+    const h = makeHarness({ hub, jobs, config: { backgroundTasks: bgFake.service }, settings: { schedule: { wallClockBudgetMs: 60_000 } } });
+    const suspendBeforeTakeover = suspendCalls.length;
+
+    // ① 预占 → 校验（任务表 stage=resuming）→ jobs.start 成功 → 绑定
+    await h.tool.execute({ tasks: [{ id: "take-1", skill: "co-fixer", prompt: "接手任务" }], fromHandoffId: hidBind }, h.exec);
+    const recBound = hub.getRecord(hidBind);
+    check("16d 接手成功：takeover state=bound、newTaskId=new-1（绑定后不释放）",
+      recBound?.takeover?.state === "bound" && recBound?.takeover?.newTaskId === "new-1" && recBound?.takeover?.releasedAt === undefined && recBound?.takeover?.releaseReason === undefined);
+    check("16d 接手成功：按任务表 stage=resuming 校验后 bindJob 且恰启动 1 个新 job",
+      bgFake.calls.waitQueries.includes("T-OLD") && bgFake.calls.jobBound.some((b: any) => b.taskId === "new-1" && b.jobId === "job-1") && jobs.started.length === 1);
+    const env1 = h.envelopes[h.envelopes.length - 1];
+    check("16d 接手成功：结果项为 submitted 并带 jobId=job-1",
+      env1 !== undefined && env1.results?.[0]?.status === "submitted" && env1.results?.[0]?.jobId === "job-1");
+
+    // ② 重放：返回既有绑定（同一 newTaskId）——不重复创建、不释放
+    const text2: any = await h.tool.execute({ tasks: [{ id: "take-2", skill: "co-fixer", prompt: "接手任务重放" }], fromHandoffId: hidBind }, h.exec);
+    const recReplay = hub.getRecord(hidBind);
+    check("16d 重放文本：「接手绑定已存在（重放返回既有绑定」「不重复创建」", String(text2).includes("接手绑定已存在（重放返回既有绑定") && String(text2).includes("不重复创建"));
+    check("16d 重放不重复创建 job（jobs.started 仍为 1）", jobs.started.length === 1);
+    check("16d 重放不释放既有绑定：takeover 仍 bound/new-1 且无 releasedAt/releaseReason",
+      recReplay?.takeover?.state === "bound" && recReplay?.takeover?.newTaskId === "new-1" && recReplay?.takeover?.releasedAt === undefined && recReplay?.takeover?.releaseReason === undefined
+      && bgFake.calls.discarded.some((d: any) => d.taskId === "new-1" && d.reason === "takeover-replayed"));
+
+    // ③ 校验失败：裁决已认领，但任务表未进入 resuming（stage=suspended）→ 释放预占（明确未创建）
+    const text3: any = await h.tool.execute({ tasks: [{ id: "take-3", skill: "co-fixer", prompt: "接手任务3" }], fromHandoffId: hidBad }, h.exec);
+    const recBad = hub.getRecord(hidBad);
+    check("16d 校验失败 → releaseTakeover(explicitNotCreated)：takeover released/new-2 且 releaseReason 非空",
+      recBad?.takeover?.state === "released" && recBad?.takeover?.newTaskId === "new-2" && typeof recBad?.takeover?.releaseReason === "string" && recBad.takeover.releaseReason.length > 0);
+    check("16d 校验失败文本含「不能接手」与「任务表未进入 resuming」且未新建 job（仍 1 个）",
+      String(text3).includes("不能接手") && String(text3).includes("任务表未进入 resuming") && jobs.started.length === 1);
+    check("16d 校验失败走 discardTask(new-2, takeover-wait-invalid)", bgFake.calls.discarded.some((d: any) => d.taskId === "new-2" && d.reason === "takeover-wait-invalid"));
+
+    // ④ jobs.start 失败且确认 runBodyStarted=false → 释放预占并丢弃新任务
+    const jobsFail = makeJobsService({ failWith: "容量已满，无法创建 job" });
+    const hFail = makeHarness({ hub, jobs: jobsFail, config: { backgroundTasks: bgFake.service }, settings: { schedule: { wallClockBudgetMs: 60_000 } } });
+    const text4: any = await hFail.tool.execute({ tasks: [{ id: "take-4", skill: "co-fixer", prompt: "接手任务4" }], fromHandoffId: hidStartFail }, hFail.exec);
+    const recStartFail = hub.getRecord(hidStartFail);
+    check("16d jobs.start 失败 → 释放预占：takeover released/new-3 且 releaseReason 指明 jobs.start 未创建",
+      recStartFail?.takeover?.state === "released" && recStartFail?.takeover?.newTaskId === "new-3" && String(recStartFail?.takeover?.releaseReason ?? "").includes("jobs.start"));
+    check("16d jobs.start 失败：无新 job 启动（started=0）且文本含「后台 job 启动失败」", jobsFail.started.length === 0 && String(text4).includes("后台 job 启动失败"));
+    check("16d jobs.start 失败走 discardTask(new-3, start-failed) 且任务表曾进入 resuming 校验（T-OLD3）",
+      bgFake.calls.discarded.some((d: any) => d.taskId === "new-3" && d.reason === "start-failed") && bgFake.calls.waitQueries.includes("T-OLD3"));
+
+    // ⑤ 并行冲突：该交接已被 other-task 预占 → 拒绝并行接手，既有预占保持不动
+    const pre: any = hub.reserveTakeover({ handoffId: hidConflict, ownerSessionId: "p-bg", newTaskId: "other-task" });
+    check("16d 预置：other-task 已预占 hid4（reserved）", pre?.ok === true && pre?.status === "reserved");
+    const text5: any = await h.tool.execute({ tasks: [{ id: "take-5", skill: "co-fixer", prompt: "接手任务5" }], fromHandoffId: hidConflict }, h.exec);
+    const recConflict = hub.getRecord(hidConflict);
+    check("16d 并行冲突被拒：文本含「不得并行接手」，既有预占仍 reserved/other-task",
+      String(text5).includes("不得并行接手") && recConflict?.takeover?.state === "reserved" && recConflict?.takeover?.newTaskId === "other-task" && recConflict?.takeover?.releasedAt === undefined);
+    check("16d 并行冲突不新建 job（仍 1 个）且走 discardTask(new-4, takeover-conflict)",
+      jobs.started.length === 1 && bgFake.calls.discarded.some((d: any) => d.taskId === "new-4" && d.reason === "takeover-conflict"));
+    check("16d 接手链路未额外触发挂起端口（suspend 仅预置 4 次）", suspendCalls.length === suspendBeforeTakeover && suspendCalls.length === 4);
+    check("16d 重派成功 bindTakeover 后收口：hub 记录 closed（close 端口恰 1 次、reason 指明重派接手已绑定）",
+      recBound?.phase === "closed" && closeCalls.length === 1 && String(closeCalls[0]?.reason ?? "").includes("重派接手已绑定")
+      && closeCalls[0]?.childSessionId === "c-old" && closeCalls[0]?.basis === "forced");
+    check("16d bindTakeover 成功后旧任务等待记录关闭：closeHandoffWait(T-OLD, hidBind) 恰一次",
+      bgFake.calls.waitClosed.length === 1 && bgFake.calls.waitClosed[0]?.taskId === "T-OLD" && bgFake.calls.waitClosed[0]?.handoffId === hidBind);
+  }
+
+  // 16e：旧句柄每 epoch 只消费一次——strict 重写后的第 2 个句柄 receipt 迟到（超时先到）：拿到即先消费 result 再 dispose
+  {
+    const GARBAGE_16E = "这就是一段普通说明文字，没有任何 JSON。";
+    const strictRoutes16e = () => ([{ name: "co-explorer", outputContract: "strict" }] as any);
+    const { hub } = makeM1Hub();
+    const unhandledBefore = unhandled.length;
+    let handlesSeen = 0;
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      routes: strictRoutes16e,
+      // 第 1 次派发立即完成但违约 → strict 重写；第 2 次派发的 receipt 晚到（> 墙钟预算），且 dispose 会同步 reject 自己的 result
+      respond: (no) => (no === 1 ? COMPLETED(GARBAGE_16E) : COMPLETED("不应到达的第二次正文")),
+      delayMsFor: (no) => (no === 2 ? 90 : undefined),
+      rejectResultOnDisposeFor: (no) => no === 2,
+      settings: { schedule: { wallClockBudgetMs: 40 } },
+      onHandle: () => { handlesSeen += 1; },
+    });
+    await h.tool.execute({ tasks: [{ id: "b-epoch", skill: "co-explorer", prompt: "旧句柄一次性" }] }, h.exec);
+    const done: any = await settleWithin(h.jobs!.started[0].done, 2000);
+    check("16e 第 2 次派发 receipt 迟到：done 仍按墙钟超时收口（failed 含「超时」）",
+      done !== "TIMEOUT" && done?.status === "failed" && String(done?.detail ?? "").includes("超时"));
+    const drained = await waitFor(() => h.disposals.includes(2), 600);
+    await new Promise(r => setTimeout(r, 15));
+    check("16e 第 1 个句柄（重写前）已释放恰一次", h.disposals.filter((n: number) => n === 1).length === 1);
+    check("16e 迟到的旧句柄：先消费 result 再 dispose（dispose 恰一次、同步 reject 不留无主拒绝）",
+      drained === true && h.disposals.filter((n: number) => n === 2).length === 1 && h.disposals.length === 2 && unhandled.length === unhandledBefore);
+    check("16e 每个 epoch 只消费一次旧句柄：不重复释放、不发起第 3 次派发",
+      h.spawned.length === 2 && handlesSeen === 2 && h.disposals.length === 2);
+    check("16e 无在途句柄时墙钟超时直接旧语义中断（不发起交接：hub 零记录）", hub.listRecords().length === 0);
+  }
+
+  // 16f：墙钟超时交接期间在途工具一直 running → hardCap（窗口+5s）到期绝不下发中断，改走挂起（假时钟拨快，不真等 5 秒）
+  {
+    const { reg } = makeM1Registry();
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({}, { verdictBudgetMs: 120_000 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：在途工具一直 running */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-inflight", skill: "co-fixer", prompt: "在途工具不结束" }] }, h.exec);
+    const reporting = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 1200);
+    const recBefore = hub.listRecords()[0];
+    const hid = String(recBefore?.handoffId ?? "");
+    const childKey = String(recBefore?.childSessionId ?? "b-inflight");
+    hub.observeSessionEvent(childKey, { type: "tool/call", data: { name: "bash", callId: "call-bg-inflight", arguments: JSON.stringify({ command: "sleep 100" }) } });
+    check("16f 前置：墙钟超时先发起交接（reporting）且确有在途工具", reporting && hid.length > 0 && hub.hasInFlightWork(hid) === true);
+    const realNow16f = Date.now;
+    const untilReal = async (cond: () => boolean, ms: number): Promise<boolean> => {
+      const end = realNow16f() + ms;
+      while (realNow16f() < end) { if (cond()) return true; await new Promise((r) => setTimeout(r, 10)); }
+      return cond();
+    };
+    let suspendedObserved = false;
+    try {
+      Date.now = () => realNow16f() + 6000;
+      suspendedObserved = await untilReal(() => hub.getRecord(hid)?.phase === "suspended", 1500);
+    } finally {
+      Date.now = realNow16f;
+    }
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const waitView: any = reg.getHandoffWait(taskId);
+    const detail16f = String(done?.detail ?? "");
+    check("16f hardCap 到点仍有在途工具 → 挂起而非强停：record phase=suspended、suspend 端口恰一次、close 端口 0 次", suspendedObserved && hub.getRecord(hid)?.phase === "suspended" && suspendCalls.length === 1 && closeCalls.length === 0);
+    check("16f 绝不落下强停：job 终态按 timeout 收口且 detail 写「已挂起待主代理裁决」+在途工具原因",
+      done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "timeout" && detail16f.includes("已挂起待主代理裁决（保留现场，不直接强停）") && detail16f.includes("仍有在途工具"));
+    check("16f 终态摘要保留有界现场（已挂起待裁决头、≤1800 字节）",
+      String(done?.result ?? "").startsWith("【cohub 交接摘要 · 已挂起待裁决】") && m1Utf8(String(done?.result ?? "")) <= TERMINAL_HANDOFF_SUMMARY_BYTES);
+    check("16f 挂起期间不 abort 不 dispose（子会话保留待裁决）", h.controller.signal.aborted === false && h.disposals.length === 0);
+    check("16f 任务表登记 handoffWait(stage=suspended)、终态按 timeout 收口且记录仍保留", waitView?.handoffId === hid && waitView?.stage === "suspended" && reg.get(taskId)?.state === "timeout" && reg.getHandoffWait(taskId) !== undefined);
+  }
+
+  // 16g（P4）：fromHandoffId 接手绑定成功后的旧轮收口——closeHandoff 失败（close 端口抛错）时
+  // 不得 closeHandoffWait、不得 releaseSuspendedRun；hub 记录停在 closing（stopConfirmed=false），
+  // 由可重试的到期守卫回收：close 成功后才 onExpired + releaseSuspendedRun（幂等恰一次）。
+  {
+    const closeCalls16g: any[] = [];
+    const { hub, suspendCalls } = makeM1Hub({
+      close: (input: any) => {
+        closeCalls16g.push(input);
+        if (closeCalls16g.length === 1) throw new Error("已发出 interrupt/cancel 但未在 50ms 内确认子会话已停：等待子会话 idle 超时");
+      },
+    }, { unresponsiveWindowMs: 120_000, verdictBudgetMs: 120_000 });
+    const req16g: any = await hub.requestHandoff({
+      taskId: "T-OLD-G", ownerSessionId: "p-bg", childSessionId: "c-old-g", runId: "r-old-g", round: 1, skill: "co-fixer", reason: "timeout", readScene: false,
+    });
+    const hid16g = String(req16g.handoffId);
+    const sus16g: any = await hub.suspendHandoff(hid16g, { reason: "timeout", interrupt: true });
+    const claim16g: any = hub.claimVerdict({ handoffId: hid16g, ownerSessionId: "p-bg", taskId: "T-OLD-G", runId: "r-old-g", verdict: "continue", controlId: "bgc-T-OLD-G" });
+    let released16g = 0;
+    registerSuspendedRunRelease(hid16g, () => { released16g += 1; });
+    check("16g 前置：旧轮挂起成功且裁决已认领（continue）",
+      sus16g?.ok === true && claim16g?.ok === true && claim16g?.status === "claimed" && suspendCalls.length === 1 && hub.getRecord(hid16g)?.phase === "suspended");
+    const waitClosed16g: any[] = [];
+    const bgService16g: any = {
+      prepareTask(input: any) { return { taskId: "new-g1", ...input }; },
+      bindJob() { return true; },
+      bindAttempt() { return true; },
+      settleTask() { return true; },
+      discardTask() { return true; },
+      async suspendForHandoff() { return { ok: true }; },
+      getHandoffWait(taskId: string) {
+        return taskId === "T-OLD-G"
+          ? { taskId: "T-OLD-G", handoffId: hid16g, ownerSessionId: "p-bg", runId: "r-old-g", stage: "resuming", verdict: "continue" }
+          : undefined;
+      },
+      closeHandoffWait(taskId: string, handoffId: string) { waitClosed16g.push({ taskId, handoffId }); return true; },
+      expireHandoffWait() { return true; },
+    };
+    const h = makeHarness({ hub, jobs: makeJobsService(), config: { backgroundTasks: bgService16g }, settings: { schedule: { wallClockBudgetMs: 60_000 } } });
+    await h.tool.execute({ tasks: [{ id: "g-take", skill: "co-fixer", prompt: "接手任务" }], fromHandoffId: hid16g }, h.exec);
+    const rec16g: any = hub.getRecord(hid16g);
+    const env16g = h.envelopes[h.envelopes.length - 1];
+    check("16g bindTakeover 成功（takeover bound/new-g1）且新任务仍提交成功（close 失败不影响已提交的新任务）",
+      rec16g?.takeover?.state === "bound" && rec16g?.takeover?.newTaskId === "new-g1"
+      && env16g?.results?.[0]?.status === "submitted" && env16g?.results?.[0]?.jobId === "job-1");
+    check("16g closeHandoff 失败（close 端口抛错）：hub 记录停在 closing、stopConfirmed=false、closeError 非空（close 端口恰 1 次）",
+      rec16g?.phase === "closing" && rec16g?.stopConfirmed === false
+      && typeof rec16g?.closeError === "string" && rec16g.closeError.length > 0 && closeCalls16g.length === 1);
+    check("16g 收口未确认：不 closeHandoffWait（任务侧等待登记保留，0 次）", waitClosed16g.length === 0);
+    check("16g 收口未确认：不 releaseSuspendedRun（旧 run 仍保留，未释放）", released16g === 0);
+    // 真实路径在挂起成功时就已按冻结的 expiresAt 布防；这里用短退避守卫在到期点驱动重试（closing && stopConfirmed!==true 可回收）
+    let expired16g = 0;
+    scheduleVerdictExpiryGuard(hub, hid16g, Date.now() - 1, () => { expired16g += 1; },
+      { retryMs: 5, maxRetryMs: 10, retryWindowMs: 3000, takeoverGraceMs: 40 });
+    const closed16g = await waitFor(() => hub.getRecord(hid16g)?.phase === "closed", 1500);
+    check("16g 到期守卫重试能回收：close 端口第二次成功 → 记录 closed、stopConfirmed=true（close 端口共 2 次）",
+      closed16g && closeCalls16g.length === 2 && hub.getRecord(hid16g)?.stopConfirmed === true);
+    check("16g 收口确认后才 onExpired + releaseSuspendedRun（各恰一次）", expired16g === 1 && released16g === 1);
+  }
+
+  // 16h（batch 侧 P1-hold 定向用例 + 到期清理）：挂起未确认（suspend 端口抛错）但确有在途工具 →
+  // holdWithInFlight：不 abort / 不 dispose / 不 close，保留子会话与现场；按原 timeout 交出有界摘要。
+  // 到期守卫（二次上限 verdictBudgetMs）到点按原 timeout 收口：closeHandoff(force) → onExpired(expireHandoffWait) → releaseSuspendedRun（dispose 恰一次）。
+  {
+    const { reg } = makeM1Registry();
+    const expireCalls16h: any[] = [];
+    const tasks16h: any = new Proxy({} as any, {
+      get(_target: any, prop: string | symbol) {
+        if (prop === "expireHandoffWait") {
+          return (taskId: string, handoffId: string) => { expireCalls16h.push({ taskId, handoffId }); return reg.expireHandoffWait(taskId, handoffId); };
+        }
+        const value = (reg as any)[prop];
+        return typeof value === "function" ? value.bind(reg) : value;
+      },
+    });
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({
+      suspend: (input: any) => { suspendCalls.push(input); throw new Error("已发出 interrupt/cancel 但未在 50ms 内确认子会话已停：等待子会话 idle 超时"); },
+    }, { unresponsiveWindowMs: 60, verdictBudgetMs: 400 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: tasks16h },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：在途工具一直 running */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-hold", skill: "co-fixer", prompt: "在途工具下挂起未确认" }] }, h.exec);
+    const reporting = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 1200);
+    const recBefore = hub.listRecords()[0];
+    const hid = String(recBefore?.handoffId ?? "");
+    const childKey = String(recBefore?.childSessionId ?? "b-hold");
+    hub.observeSessionEvent(childKey, { type: "tool/call", data: { name: "bash", callId: "call-bg-hold", arguments: JSON.stringify({ command: "sleep 100" }) } });
+    // 交出完整五项交代（不靠假时钟）：等待循环因 report.complete 退出，而 hasInFlightWork 仍为 true → inFlightRisk 真实成立
+    hub.observeSessionEvent(childKey, {
+      type: "assistant/message",
+      data: {
+        message: {
+          content: [{
+            type: "text",
+            text: "1. 已完成工作：保留了在途工具前的中间产物\n2. 当前步骤：正在做长时间构建\n3. 剩余事项：等待构建结束并核对产物\n4. 文件与命令现场：bash sleep 100 仍在运行\n5. 后续建议：保留现场，待主代理裁决",
+          }],
+        },
+      },
+    });
+    check("16h 前置：墙钟超时先发起交接（reporting）且确有在途工具", reporting && hid.length > 0 && hub.hasInFlightWork(hid) === true);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const detail16h = String(done?.detail ?? "");
+    const recHold: any = hub.getRecord(hid);
+    check("16h 在途工具 + 挂起端口抛错 → 仍尝试挂起（suspend 恰 1 次）且记录停在 reporting、suspendError 非空",
+      suspendCalls.length === 1 && recHold?.phase === "reporting" && typeof recHold?.suspendError === "string" && recHold.suspendError.length > 0);
+    check("16h holdWithInFlight：不强停（close 端口 0 次、不 abort、不 dispose），done.status=timeout",
+      closeCalls.length === 0 && h.controller.signal.aborted === false && h.disposals.length === 0
+      && done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "timeout");
+    check("16h holdWithInFlight detail：投递已送达，有在途工具 + 挂起未确认 + 未强停：保留子会话与现场",
+      detail16h.includes("投递已送达，有在途工具") && detail16h.includes("挂起未确认") && detail16h.includes("未强停：保留子会话与现场"));
+    check("16h holdWithInFlight 交出有界现场摘要（已挂起待裁决头、≤1800 字节）",
+      String(done?.result ?? "").startsWith("【cohub 交接摘要 · 已挂起待裁决】") && m1Utf8(String(done?.result ?? "")) <= TERMINAL_HANDOFF_SUMMARY_BYTES);
+    // 到期（二次上限，verdictBudgetMs=400ms，真实时钟）：守卫按原 timeout 收口 → onExpired（expireHandoffWait）→ releaseSuspendedRun（dispose 一次）
+    const closed16h = await waitFor(() => hub.getRecord(hid)?.phase === "closed", 2500);
+    await new Promise((r) => setTimeout(r, 30));
+    check("16h 到期守卫收口：reporting → closed、close 端口恰 1 次、stopConfirmed=true",
+      closed16h && closeCalls.length === 1 && hub.getRecord(hid)?.stopConfirmed === true);
+    check("16h 到期 onExpired → expireHandoffWait 被调用恰一次（handoffId/taskId 对齐）",
+      expireCalls16h.length === 1 && expireCalls16h[0]?.handoffId === hid && expireCalls16h[0]?.taskId === taskId);
+    check("16h 到期收口成功后才释放挂起的 run：dispose 恰一次（保留期结束）、任务表无残留 handoffWait",
+      h.disposals.length === 1 && h.disposals[0] === 1 && reg.getHandoffWait(taskId) === undefined);
+  }
+
+  // 16h2（到期清理 · 任务侧真实生效）：挂起成功路径登记 handoffWait(stage=suspended) → 二次上限到期（verdictBudgetMs 短窗口）→
+  // 守卫收口 → onExpired → expireHandoffWait 真正清掉任务侧 handoffWait/handoffStage/handoffPartialRef → releaseSuspendedRun（dispose 恰一次）。
+  {
+    const { reg } = makeM1Registry();
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({
+      readSession: () => ({
+        events: [{
+          seq: 1,
+          type: "assistant/message",
+          data: { message: { content: [{ type: "text", text: "仍在处理中，尚未交出交接说明" }] } },
+        }],
+      }),
+    }, { unresponsiveWindowMs: 40, verdictBudgetMs: 450 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 25 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不结算、也不交完整五项：靠无响应窗口确认停住 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-expire", skill: "co-fixer", prompt: "挂起到期清理" }] }, h.exec);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const waitBefore: any = reg.getHandoffWait(taskId);
+    const hid = String(hub.listRecords()[0]?.handoffId ?? "");
+    check("16h2 前置：无响应窗口确认停住 → 挂起成功（done.status=timeout），任务表登记 handoffWait(stage=suspended)",
+      done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "timeout" && suspendCalls.length === 1 && closeCalls.length === 0
+      && waitBefore?.handoffId === hid && waitBefore?.stage === "suspended" && hub.getRecord(hid)?.phase === "suspended");
+    check("16h2 到期前保留 run（不 dispose、不 close）", h.disposals.length === 0 && h.controller.signal.aborted === false && reg.get(taskId)?.state === "timeout");
+    const expired16h2 = await waitFor(() => hub.getRecord(hid)?.phase === "closed" && reg.getHandoffWait(taskId) === undefined, 3000);
+    await new Promise((r) => setTimeout(r, 30));
+    check("16h2 二次上限到期：守卫 closeHandoff(force) 收口成功（close 端口恰 1 次、stopConfirmed=true）",
+      expired16h2 && closeCalls.length === 1 && hub.getRecord(hid)?.stopConfirmed === true);
+    check("16h2 onExpired → expireHandoffWait 真正清理任务侧：handoffWait/handoffStage/handoffPartialRef 均清空（getHandoffWait 为 undefined）",
+      reg.getHandoffWait(taskId) === undefined && JSON.stringify(reg.get(taskId)).includes("handoffWait") === false);
+    check("16h2 收口成功后才 releaseSuspendedRun：挂起期间保留的 run 恰 dispose 一次", h.disposals.length === 1 && h.disposals[0] === 1);
+  }
+
+  // 16i（P6 真实宿主端口）：当 batch 墙钟超时挂起走 createHostHandoffPorts 的真实实现（不是 stub）——
+  // 在途工具仍在跑时：真实端口优先走 subagents.interrupt（ancestor=owner），不落 cancel；有界等待 whenIdle；
+  // 全程不 dispose、不 abort 父信号、不杀整个 run（保留 Activation / inbox / 可续接子会话），记录挂起成功且仍可裁决。
+  {
+    const { reg } = makeM1Registry();
+    const interruptCalls: any[] = [];
+    const cancelCalls: any[] = [];
+    const sendMessageCalls: any[] = [];
+    let childDisposed = 0;
+    // batch 发交接时 hub 记录的 ownerSessionId 取自 resolveOwnerSessionId(exec) = exec.agent.session.header.id
+    // （makeHarness 默认 "sess-bg"；真实宿主里 agent.id 与 session.header.id 是同一个 SessionId）
+    let ownerId16i = "";
+    const ownerHost: any = { id: "", status: "idle", followup: () => {}, steer: () => {}, inject: () => {} };
+    const childHost: any = {
+      id: "bg1",
+      cancel: (cause: any, opts: any) => { cancelCalls.push({ cause, opts }); },
+      whenIdle: () => Promise.resolve(),
+      dispose: () => { childDisposed += 1; },
+    };
+    const agentsHost: any = { get: (id: string) => (id === ownerId16i || id === "p-bg" ? ownerHost : id === "bg1" ? childHost : undefined) };
+    const subagentsHost: any = {
+      sendMessage: (sender: any, target: string, content: any, opts: any) => {
+        sendMessageCalls.push({ sender, target, content, opts });
+        return "inbox-msg-16i";
+      },
+      interrupt: (target: string, authority: any) => { interruptCalls.push({ target, authority }); },
+    };
+    const hostCtx: any = {
+      logger: { info: () => {}, warn: () => {} },
+      get(name: string) {
+        if (name === "agents") return agentsHost;
+        if (name === "subagents") return subagentsHost;
+        if (name === "sessionQuery") return { readSession: () => ({ events: [] }) };
+        return undefined;
+      },
+    };
+    const ports: any = createHostHandoffPorts(hostCtx, { stopConfirmTimeoutMs: 80 });
+    const hub: any = createBackgroundHandoffHub({ ...ports, unresponsiveWindowMs: 60, verdictBudgetMs: 120_000 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：在途工具一直 running */ }),
+    });
+    ownerId16i = String(h.exec.agent.session.header.id);
+    ownerHost.id = ownerId16i;
+    await h.tool.execute({ tasks: [{ id: "b-real", skill: "co-fixer", prompt: "真实端口挂起" }] }, h.exec);
+    const reporting16i = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 1200);
+    const rec16i = hub.listRecords()[0];
+    const hid16i = String(rec16i?.handoffId ?? "");
+    const child16i = String(rec16i?.childSessionId ?? "");
+    hub.observeSessionEvent(child16i, { type: "tool/call", data: { name: "bash", callId: "call-bg-real", arguments: JSON.stringify({ command: "sleep 100" }) } });
+    check("16i 前置：真实端口 hub 发起交接（reporting）、真实 sendMessage 已投递到 bg1、确有在途工具",
+      reporting16i && hid16i.length > 0 && child16i === "bg1" && hub.hasInFlightWork(hid16i) === true
+      && sendMessageCalls.length >= 1 && sendMessageCalls[0]?.target === "bg1" && sendMessageCalls[0]?.sender === ownerHost);
+    const realNow16i = Date.now;
+    const untilReal16i = async (cond: () => boolean, ms: number): Promise<boolean> => {
+      const end = realNow16i() + ms;
+      while (realNow16i() < end) { if (cond()) return true; await new Promise((r) => setTimeout(r, 10)); }
+      return cond();
+    };
+    let suspendedObserved = false;
+    try {
+      Date.now = () => realNow16i() + 6000;
+      suspendedObserved = await untilReal16i(() => hub.getRecord(hid16i)?.phase === "suspended", 1500);
+    } finally {
+      Date.now = realNow16i;
+    }
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const detail16i = String(done?.detail ?? "");
+    const recAfter16i: any = hub.getRecord(hid16i);
+    check("16i 真实端口挂起成功：record phase=suspended、done.status=timeout 且写明保留现场不直接强停 + 仍有在途工具",
+      suspendedObserved && recAfter16i?.phase === "suspended" && done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "timeout"
+      && detail16i.includes("已挂起待主代理裁决（保留现场，不直接强停）") && detail16i.includes("仍有在途工具"));
+    check("16i 真实端口打断当前轮：subagents.interrupt 恰 1 次（target=bg1、authority={kind:ancestor, agent:owner}），不落 cancel",
+      interruptCalls.length === 1 && interruptCalls[0]?.target === "bg1" && interruptCalls[0]?.authority?.kind === "ancestor"
+      && interruptCalls[0]?.authority?.agent === ownerHost && cancelCalls.length === 0);
+    check("16i 真实端口不 dispose 子会话、不 dispose run 句柄、不 abort 父信号（保留 Activation / 可续接子会话）",
+      childDisposed === 0 && h.disposals.length === 0 && h.controller.signal.aborted === false && h.spawned.length === 1);
+    const taskId16i = String(recAfter16i?.taskId ?? "");
+    const waitView16i: any = reg.getHandoffWait(taskId16i);
+    check("16i 挂起后任务表登记 handoffWait(stage=suspended) 且终态按 timeout 收口（不是 completed）",
+      waitView16i?.handoffId === hid16i && waitView16i?.stage === "suspended" && reg.get(taskId16i)?.state === "timeout");
+    const claim16i: any = hub.claimVerdict({ handoffId: hid16i, ownerSessionId: ownerId16i, taskId: taskId16i, runId: "bg1", verdict: "continue", controlId: "bgc-16i" });
+    check("16i 现场仍可裁决（claimVerdict(continue) 认领成功，保留的子会话可续接）", claim16i?.ok === true && claim16i?.status === "claimed");
+  }
+
+  // 16j（修 1 + 修 4 · batch 容量满拒建 hold）：hub 已满 → requestHandoff 返回带现场快照的合成回执（不登记 hub）→
+  // holdWithInFlight 必须用拒建回执补现场：终态摘要非空且含现场 + expiresAt + 「不可裁决」明示；
+  // 到期走 scheduleUnregisteredHoldExpiry：清任务侧 wait → fireInterrupt("timeout") 收口 run → releaseSuspendedRun（dispose 恰一次）。
+  {
+    const { reg } = makeM1Registry();
+    const expireCalls16j: any[] = [];
+    const tasks16j: any = new Proxy({} as any, {
+      get(_target: any, prop: string | symbol) {
+        if (prop === "expireHandoffWait") {
+          return (taskId: string, handoffId: string) => { expireCalls16j.push({ taskId, handoffId }); return reg.expireHandoffWait(taskId, handoffId); };
+        }
+        const value = (reg as any)[prop];
+        return typeof value === "function" ? value.bind(reg) : value;
+      },
+    });
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({}, { maxRecords: 4, unresponsiveWindowMs: 60, verdictBudgetMs: 350 });
+    const fills16j: any[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      fills16j.push(await hub.requestHandoff({ taskId: "T-FILL-" + i, ownerSessionId: "owner-fill-" + i, childSessionId: "c-fill-" + i, runId: "r-fill-" + i, round: 1, skill: "co-fixer", reason: "timeout", readScene: false }));
+    }
+    // 被拒子会话 bg1 的现场：只写入观察缓存（零 IO）；拒建回执据此固化有界现场与 partialSummary。
+    hub.observeSessionEvent("bg1", { type: "tool/call", data: { name: "bash", callId: "call-bg-refuse", arguments: JSON.stringify({ command: "sleep 100" }) } });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: tasks16j },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：在途工具一直 running */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-refuse", skill: "co-fixer", prompt: "容量满拒建 hold" }] }, h.exec);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const detail16j = String(done?.detail ?? "");
+    const result16j = String(done?.result ?? "");
+    check("16j 前置：hub 4 条活跃记录已满（全部真实登记），被拒的合成交接号不占位",
+      fills16j.length === 4 && fills16j.every((r: any) => r?.ok === true) && fills16j.every((r: any) => hub.getRecord(r.handoffId) !== undefined)
+      && hub.listRecords().length === 4 && hub.listRecords().every((r: any) => !String(r.handoffId).startsWith("hof:capacity-full")));
+    check("16j 容量满拒建 → 进 hold：不挂起、不强停、不早释（suspend/close 端口 0 次、未 abort、未 dispose、done.status=timeout）",
+      suspendCalls.length === 0 && closeCalls.length === 0 && h.controller.signal.aborted === false && h.disposals.length === 0
+      && done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "timeout");
+    check("16j 拒建 hold 后 hub 仍不登记合成交接号（listRecords 仍 4 条、无 hof:capacity-full 前缀）",
+      hub.listRecords().length === 4 && hub.listRecords().every((r: any) => !String(r.handoffId).startsWith("hof:capacity-full")));
+    check("16j 拒建 hold 的终态摘要非空且保留现场（已挂起待裁决头 / 现场·最近工具 bash / 缺回复标注 / ≤1800 字节）",
+      result16j.startsWith("【cohub 交接摘要 · 已挂起待裁决】") && result16j.includes("现场·最近工具") && result16j.includes("bash[command/running]")
+      && result16j.includes("尚未收到任何交接回复") && m1Utf8(result16j) <= TERMINAL_HANDOFF_SUMMARY_BYTES);
+    check("16j hold 摘要与 detail 明示「本次未挂起、不可裁决」+ expiresAt + 预算（主代理可据此重派）",
+      result16j.includes("【不可裁决】本次未挂起、不可裁决") && result16j.includes("如需继续请重派")
+      && detail16j.includes("【不可裁决】本次未挂起、不可裁决") && detail16j.includes("预算 350ms")
+      && /expiresAt=\d+/.test(detail16j) && result16j.length > 0 && detail16j.includes(result16j));
+    check("16j detail 如实写明交接拒建（不冒充投递已送达）且指出有在途工具、挂起未确认、未强停",
+      detail16j.includes("交接拒建") && detail16j.includes("有在途工具") && detail16j.includes("挂起未确认") && detail16j.includes("未强停：保留子会话与现场"));
+    // 主代理在 hold 期间发裁决：仍被拒（不新增拒绝码），拒绝原因可理解
+    await waitFor(() => reg.get(taskId)?.state === "timeout", 300);
+    const actor16j = String((reg.list()[0] as any)?.ownerSessionId ?? "p-bg");
+    const holdIdMatch = /【交接】(hof:capacity-full:[^\s：]+)/.exec(detail16j);
+    const syntheticId16j = holdIdMatch === null ? "" : holdIdMatch[1]!;
+    const steer16j: any = await reg.steer({ taskId, actorSessionId: actor16j, message: "", handoffId: syntheticId16j, verdict: "continue" });
+    check("16j hold 期间主代理裁决仍被拒（既有 TERMINAL 码，原因写明没有等待裁决的挂起交接）",
+      syntheticId16j.length > 0 && steer16j?.ok === false && steer16j?.code === "TERMINAL" && String(steer16j?.reason ?? "").includes("没有等待裁决的挂起交接"));
+    // 到期（二次上限 350ms，真实时钟）：scheduleUnregisteredHoldExpiry → onExpired 清任务侧 → fireInterrupt 收口 → releaseSuspendedRun 释放 run
+    const released16j = await waitFor(() => h.disposals.length === 1 && expireCalls16j.length === 1, 2500);
+    await new Promise((r) => setTimeout(r, 80));
+    check("16j 到期按 timeout 收口：run 恰 dispose 一次（disposals=[1]）、任务侧 expireHandoffWait 恰一次（合成 handoffId + taskId 对齐）",
+      released16j && h.disposals.length === 1 && h.disposals[0] === 1 && expireCalls16j.length === 1
+      && expireCalls16j[0]?.taskId === taskId && expireCalls16j[0]?.handoffId === syntheticId16j);
+    check("16j 幂等：再等 80ms 不双释放（dispose/expire 仍各 1 次）、hub 不登记合成号、任务侧无残留 handoffWait",
+      h.disposals.length === 1 && expireCalls16j.length === 1 && reg.getHandoffWait(taskId) === undefined
+      && hub.listRecords().length === 4 && hub.listRecords().every((r: any) => !String(r.handoffId).startsWith("hof:capacity-full")));
+  }
+
+  // 16k（修 5 · 回落分支 close 失败挂守卫）：已确认无响应、suspend 端口抛错、观察缓存 idle（无在途工作）→
+  // 非挂起回落：closeHandoff(force:false) 首次失败（记录停在 closing、stopConfirmed=false）→ fireInterrupt 收口 run（dispose 一次）→
+  // 必须挂到期守卫；到期后守卫 force close 成功（close 端口第 2 次）→ onExpired → 记录 closed、不重复 dispose。
+  {
+    const { reg } = makeM1Registry();
+    const expireCalls16k: any[] = [];
+    const tasks16k: any = new Proxy({} as any, {
+      get(_target: any, prop: string | symbol) {
+        if (prop === "expireHandoffWait") {
+          return (taskId: string, handoffId: string) => { expireCalls16k.push({ taskId, handoffId }); return reg.expireHandoffWait(taskId, handoffId); };
+        }
+        const value = (reg as any)[prop];
+        return typeof value === "function" ? value.bind(reg) : value;
+      },
+    });
+    const { hub, suspendCalls, closeCalls } = makeM1Hub({
+      suspend: (input: any) => { suspendCalls.push(input); throw new Error("已发出 interrupt/cancel 但未在 50ms 内确认子会话已停：等待子会话 idle 超时"); },
+      close: (input: any) => {
+        closeCalls.push(input);
+        if (closeCalls.length === 1) throw new Error("已发出 interrupt/cancel 但未在 1500ms 内确认子会话已停：等待子会话 idle 超时");
+      },
+    }, { unresponsiveWindowMs: 60, verdictBudgetMs: 350 });
+    const h = makeHarness({
+      hub,
+      jobs: makeJobsService(),
+      config: { backgroundTasks: tasks16k },
+      settings: { schedule: { wallClockBudgetMs: 30 } },
+      respond: () => new Promise<StubOutcome>(() => { /* 永不自行结算：靠无响应窗口 + idle 观察缓存走回落 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "b-fallback", skill: "co-fixer", prompt: "回落分支 close 失败" }] }, h.exec);
+    const reporting16k = await waitFor(() => hub.listRecords().some((r: any) => r.phase === "reporting"), 1200);
+    const rec16k = hub.listRecords()[0];
+    const hid = String(rec16k?.handoffId ?? "");
+    const childKey = String(rec16k?.childSessionId ?? "");
+    hub.observeSessionEvent(childKey, { type: "tool/call", data: { name: "bash", callId: "call-bg-fb", arguments: JSON.stringify({ command: "sleep 1" }) } });
+    hub.observeSessionEvent(childKey, { type: "tool/result", data: { message: { toolCallId: "call-bg-fb", content: [{ type: "text", text: "ok" }] } } });
+    check("16k 前置：墙钟超时先发起交接（reporting），工具已结束 → 观察缓存 idle（hasInFlightWork=false）",
+      reporting16k && hid.length > 0 && childKey === "bg1" && hub.hasInFlightWork(hid) === false);
+    const done: any = h.jobs!.started[0] === undefined ? "NO-JOB" : await settleWithin(h.jobs!.started[0].done, 2000);
+    const taskId = String((reg.list()[0] as any)?.taskId ?? "");
+    const recClosing: any = hub.getRecord(hid);
+    check("16k 前置：无在途工作 + suspend 端口抛错 → 回落强停收口（done.status=failed 且 detail 含超时、run dispose 恰一次、不 abort 父信号）",
+      done !== "TIMEOUT" && done !== "NO-JOB" && done?.status === "failed" && String(done?.detail ?? "").includes("超时") && suspendCalls.length === 1
+      && h.disposals.length === 1 && h.disposals[0] === 1 && h.controller.signal.aborted === false);
+    check("16k 首次 close 失败（非强制：basis=unresponsive）→ 记录停在 closing 且 stopConfirmed=false（不冒充已停）",
+      closeCalls.length === 1 && closeCalls[0]?.basis === "unresponsive" && recClosing?.phase === "closing"
+      && recClosing?.stopConfirmed === false && typeof recClosing?.closeError === "string" && recClosing.closeError.length > 0);
+    // 到期（verdictBudgetMs=350ms，真实时钟）：close 失败留下的 closing 记录不得只进不出 —— 守卫重试 force close 成功收口
+    const closed16k = await waitFor(() => hub.getRecord(hid)?.phase === "closed" && closeCalls.length === 2, 2500);
+    await new Promise((r) => setTimeout(r, 40));
+    check("16k 回落分支 close 失败已挂到期守卫：到期后 close 重试成功（close 端口恰 2 次）→ 记录 closed、stopConfirmed=true",
+      closed16k && closeCalls.length === 2 && hub.getRecord(hid)?.phase === "closed" && hub.getRecord(hid)?.stopConfirmed === true);
+    check("16k 到期守卫 onExpired → expireHandoffWait 恰一次且不重复 dispose（run 仅 dispose 一次）",
+      expireCalls16k.length === 1 && expireCalls16k[0]?.taskId === taskId && expireCalls16k[0]?.handoffId === hid
+      && h.disposals.length === 1);
   }
 
   check("全程无 unhandledRejection（取消/超时/孤儿清理都不留无主拒绝）", unhandled.length === 0);

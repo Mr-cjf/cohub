@@ -27,6 +27,21 @@ import { COHUB_LIFECYCLE_SERVICE, createLifecycleService } from "./lifecycle.ts"
 // 批2：后台任务控制表（独立于办公室/观察者）：统一 delegate_batch 的后台任务登记与控制面。
 import { COHUB_BACKGROUND_TASKS_SERVICE, createBackgroundTaskRegistry, type BackgroundTasksService } from "./background-tasks.ts";
 import { COHUB_BACKGROUND_NOTICES_SERVICE, createBackgroundNoticeRelay } from "./background-notice.ts";
+// 任务 #1「交接框架与私有投递」：私有交接通知去重器 + 交接协调器（包内私有阶段，不改冻结 v1 状态机）。
+import {
+  BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS,
+  BACKGROUND_HANDOFF_NOTICE_RETENTION_MS,
+  COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE,
+  createBackgroundHandoffNotifier,
+  DEFAULT_BACKGROUND_HANDOFF_NOTICE_BYTES,
+} from "./background-notice.ts";
+import {
+  COHUB_BACKGROUND_HANDOFF_SERVICE,
+  createCohubBackgroundHandoffHub,
+  deliverBackgroundHandoffNotice,
+  handoffEventToNoticeInput,
+  type BackgroundHandoffHub,
+} from "./background-handoff.ts";
 // 整合接线 a：路由回执台账（cohubRouteReceipts）——按 taskId+attempt / dispatchId 对回执做准入与新旧判定。
 import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receipt.ts";
 // delegate_control 工具面（后台任务发现 / 查询 / 控制）：0.17.0 起默认常驻可用，无配置开关。
@@ -883,6 +898,74 @@ export function apply(ctx: any, config: any) {
       backgroundNotices.dispose();
     };
   }, "cohub: background-notices");
+
+  // ③d2 交接框架与私有投递（任务 #1）：
+  //     · 交接协调器（background-handoff.ts）：按任务/轮次去重发起交接请求 → 观察器增量缓存收集回复与现场
+  //       → 挂起（interrupt keepInbox:true、不 dispose）→ 无响应窗口（默认 10s）到期判定 → 确认无响应才关闭；
+  //       阶段标记只在包内台账，不改冻结 v1 的 background/* 状态机/事件/终态/拒绝码。
+  //     · 私有交接通知（background-notice.ts 的 createBackgroundHandoffNotifier）：只对 reporting/delivery-failed/suspended/closed
+  //       产出通知，按 任务|轮次|交接号|阶段 去重、先存后发、失败保留待投；经 deliverBackgroundHandoffNotice 走
+  //       任务真实 owner 的私有 inbox（followup/steer/inject），不写公开 reason、不进广播台账。
+  //     · 订阅登记进同一个 effect：卸载时先退订（停止把新事件投进将释放的对象），再 dispose。
+  const backgroundHandoffNotifier = createBackgroundHandoffNotifier({
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+    deliver: (notice) => {
+      deliverBackgroundHandoffNotice(ctx, notice);
+    },
+    // M3：待投通知有界重试（owner 恢复可用 / agents.get 能取到后重投）。
+    //   · 触发：已知未投递（failed，例如 owner 离线或 agents.get 取不到）后按指数退避自动重试（定时器 unref，dispose 清理）；
+    //   · 上界：单条最多 BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS 次尝试（含首次），或自首次失败起超过 BACKGROUND_HANDOFF_NOTICE_RETENTION_MS；
+    //   · 超限：不再重试，摘要转入超限滞留区（listExhausted / getExhausted 可读），warn 日志 + stats.exhausted/retained 可见；
+    //   · 入账表容量满只淘汰已送达 / 已留底 / 已关闭记录，绝不淘汰未关闭的活跃记录。
+    autoRetry: true,
+    maxAttempts: BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS,
+    maxRetentionMs: BACKGROUND_HANDOFF_NOTICE_RETENTION_MS,
+  });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE, backgroundHandoffNotifier);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-handoff] 私有通知服务提供失败（已忽略，去重器仍随交接事件工作）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  let backgroundHandoffHub: BackgroundHandoffHub | undefined;
+  try {
+    backgroundHandoffHub = createCohubBackgroundHandoffHub(ctx, {
+      ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+      resolveOwner: (taskId) => {
+        try {
+          return lifecycle.getBackgroundTask(taskId);
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_HANDOFF_SERVICE, backgroundHandoffHub);
+  } catch (error) {
+    ctx.logger?.warn?.("[cohub background-handoff] 交接协调器创建失败（已忽略，后续入口接入时再重试）：" + (error instanceof Error ? error.message : String(error)));
+  }
+  ctx.effect(() => {
+    const hub = backgroundHandoffHub;
+    const offHandoff = hub === undefined
+      ? undefined
+      : hub.subscribe((event) => {
+        const input = handoffEventToNoticeInput(event, { summaryBytes: DEFAULT_BACKGROUND_HANDOFF_NOTICE_BYTES });
+        if (input !== undefined) backgroundHandoffNotifier.notify(input);
+      });
+    const offBackground = lifecycle.subscribeBackground((event) => {
+      try { hub?.observeBackgroundEvent(event); } catch { /* 绑定补齐失败不影响主流程 */ }
+    });
+    const offSession = typeof ctx.on === "function"
+      ? ctx.on("session/event", (session: any, event: any) => {
+        try { hub?.observeSessionEvent(session?.id, event); } catch { /* 观察失败不影响主流程 */ }
+      })
+      : undefined;
+    return () => {
+      try { offHandoff?.(); } catch { /* 已释放 */ }
+      try { offBackground(); } catch { /* 已释放 */ }
+      try { offSession?.(); } catch { /* 已释放 */ }
+      try { hub?.dispose(); } catch { /* 已释放 */ }
+      backgroundHandoffNotifier.dispose();
+    };
+  }, "cohub: background-handoff");
 
   // ③e 路由回执台账（整合接线 a）：delegate / delegate_batch 的每条路由回执经 recordRouteReceipt 入账。
   //     · 准入规则：带 taskId 必须带合法 attempt（≥1 整数）；同 attempt 不同 dispatchId → ASSOCIATION_CONFLICT；

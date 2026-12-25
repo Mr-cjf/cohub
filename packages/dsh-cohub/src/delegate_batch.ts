@@ -4,6 +4,8 @@
 // 跳过 N2 停滞检测和 P1-2 重试，保持简单可靠。
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { formatBackgroundBatchNotice } from "./background-notice.ts";
+// M1：超时挂起链路（裁决通道第 3 步）—— 交接台账的挂起摘要与二次上限到期守卫。
+import { buildHandoffSummary, DEFAULT_VERDICT_BUDGET_MS, registerSuspendedRunRelease, releaseSuspendedRun, TERMINAL_HANDOFF_SUMMARY_BYTES, type HandoffCloseResult, type HandoffRecord } from "./background-handoff.ts";
 // 批2：后台任务控制表（批量委派固定后台，不再有前台内联模式）。
 import {
   getFallbackBackgroundRegistry,
@@ -58,6 +60,11 @@ import {
   resolveJobOwner,
   resolveJobOwnerId,
   resolveRoleTables,
+  // M1：超时先交接再挂起、裁决后接手重派共用同一套协调器解析与到期守卫。
+  resolveBackgroundHandoffHub,
+  resolveOwnerSessionId,
+  scheduleUnregisteredHoldExpiry,
+  scheduleVerdictExpiryGuard,
   type SkillRouteSource,
   type DelegateConfig,
   type SkillRouteConfig,
@@ -511,6 +518,14 @@ export function createDelegateBatchTool(
     } catch { /* getter 抛错：已无主，忽略 */ }
   }
 
+  /** M1：一次「超时 → 交接 → 挂起」的产出（挂起时 job done 按 timeout 收口：detail=说明、result=有界现场摘要）。 */
+  interface BackgroundHandoffSuspension {
+    readonly handoffId: string;
+    readonly detail: string;
+    readonly summary: string;
+    readonly expiresAt?: number;
+  }
+
   /** runBackgroundTask 的入参（每项独立，绝无跨 job 共享的可变引用） */
   interface BackgroundTaskInput {
     cancelAc: AbortController;
@@ -551,6 +566,11 @@ export function createDelegateBatchTool(
     /** 整合接线 a：控制表 taskId（后台提交时由 submitBackgroundBatch 注入）。路由回执据此按
      *  taskId + attempt 入台账，与 pending 回执（selected）在同一任务下单调升级、拒收陈旧 attempt。 */
     backgroundTaskId?: string;
+    /** M1：超时交接成功 → 已挂起（hub phase=suspended + interrupt keepInbox:true）。回调把 handoffWait 登记进任务表；
+     *  返回 ok!==true 只在 detail 里提示「任务表挂起登记未生效」，不冒充已停、也不撤销挂起。 */
+    onHandoffSuspended?: (info: {
+      handoffId: string; runId: string; expiresAt?: number; partialSummary?: string;
+    }) => Promise<{ ok: boolean; reason?: string } | void> | { ok: boolean; reason?: string } | void;
   }
 
   /**
@@ -569,7 +589,10 @@ export function createDelegateBatchTool(
    */
   async function runBackgroundTask(
     input: BackgroundTaskInput,
-  ): Promise<{ status: "completed"; result: string; fullResult?: BackgroundFullResultClaim } | { status: "failed"; error: string }> {
+  ): Promise<
+    | { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim }
+    | { status: "failed"; error: string; handoffSuspended?: BackgroundHandoffSuspension }
+  > {
     const jobStartedAt = Date.now();
     const ac = new AbortController();
     const detachers: Array<() => void> = [];
@@ -590,6 +613,39 @@ export function createDelegateBatchTool(
       if (!ac.signal.aborted) { try { ac.abort(); } catch { /* 已中止 */ } }
       try { resolveInterrupt?.(reason); } catch { /* 观测失败不影响中断 */ }
     };
+    // ── M1：超时先交接、再挂起（等待主代理裁决）────────────────────────────────────────────
+    // epochDecision：本 epoch（一次 job 生命周期）终局归属，**原子只取一次**——
+    //   "normal"  = 正常完成先赢（取消可能已在途的交接，绝不挂起、绝不打断正常结果）；
+    //   "suspend" = 超时认领本轮交接、子代理已交代完毕/确认无响应 → 已挂起，等主代理裁决。
+    let epochDecision: "none" | "normal" | "suspend" = "none";
+    let suspension: BackgroundHandoffSuspension | null = null;
+    let resolveSuspended: ((info: BackgroundHandoffSuspension) => void) | null = null;
+    const suspendedChannel = new Promise<BackgroundHandoffSuspension>((resolve) => { resolveSuspended = resolve; });
+    /** 挂起信号（非 batchInterrupt：绝不被当成 killed/failed 的中断归因；只用于让 run() 体交还控制权、保留 Activation）。 */
+    const BATCH_HANDOFF_SUSPENDED: { readonly delegateBatchHandoffSuspended: true } = { delegateBatchHandoffSuspended: true };
+    /** 本轮已发出的交接 id（正常完成先赢时按 force 取消这条交接）。 */
+    let pendingHandoffId: string | null = null;
+    let timeoutClaimed = false;
+    /** 读当前终局归属 / 挂起产出：经函数读取，避免 TS 控制流把「写入发生在定时器回调里」的闭包变量窄化成常量。 */
+    const epochDecisionNow = (): "none" | "normal" | "suspend" => epochDecision;
+    const currentSuspension = (): BackgroundHandoffSuspension | null => suspension;
+    /**
+     * 正常完成先登记归属：「正常完成先赢」的前提是**超时未触发或交接尚未发起**。
+     *
+     * P0（端到端实测竞态）：墙钟超时一旦触发并认领本轮（timeoutClaimed）——更不用说已发起交接
+     * （pendingHandoffId 已登记 / 正在等窗口 / 已收到交接回复）——本轮结果就绝不能抢先归 normal
+     * 把挂起吞掉（旧实现会 closeHandoff(force) 取消交接，onWallClockTimeout 见到 normal 直接 return，
+     * 挂起根本没发生，主代理只收到「已最终停止」）。此时返回 false，由完成出口交还控制权，
+     * 等超时交接序列落定：挂起成功 → 按挂起收口；挂起失败 → 由 onWallClockTimeout 按 timeout 中断收口。
+     */
+    const claimNormalCompletion = (): boolean => {
+      if (epochDecisionNow() === "suspend") return false;
+      if (epochDecisionNow() === "normal") return true;
+      // 超时已触发且交接已发起（含正在请求 / 等窗口）：不得被正常完成抢先吞掉挂起。
+      if (timeoutClaimed || pendingHandoffId !== null) return false;
+      epochDecision = "normal";
+      return true;
+    };
     /** 命中中断就按合同抛对应错误：超时 → failed，取消 → killed */
     const throwIfInterrupted = (): void => {
       if (interruptReason === "timeout") {
@@ -609,17 +665,25 @@ export function createDelegateBatchTool(
      * `throwIfInterrupted()`：只要本 job 已记录中断，一律按 batchInterrupt 抛。
      */
     const raceInterrupt = async <T>(work: Promise<T>): Promise<T> => {
-      let settledOutcome: { kind: "value"; value: T } | { kind: "interrupt"; reason: "cancelled" | "timeout" };
+      if (epochDecisionNow() === "suspend") throw BATCH_HANDOFF_SUSPENDED;
+      let settledOutcome:
+        | { kind: "value"; value: T }
+        | { kind: "interrupt"; reason: "cancelled" | "timeout" }
+        | { kind: "suspended"; info: BackgroundHandoffSuspension };
       try {
         settledOutcome = await Promise.race([
           work.then((value) => ({ kind: "value" as const, value })),
           interrupt.then((reason) => ({ kind: "interrupt" as const, reason })),
+          suspendedChannel.then((info) => ({ kind: "suspended" as const, info })),
         ]);
       } catch (workError) {
         // 拒绝路径：中断已记录 → 抛 batchInterrupt（timeout/killed），绝不让 AbortError 冒充归因
         throwIfInterrupted();
+        if (epochDecisionNow() === "suspend" || workError === BATCH_HANDOFF_SUSPENDED) throw BATCH_HANDOFF_SUSPENDED;
         throw workError;
       }
+      // 挂起已认领：无论 work 是否同步胜出（原 AbortError / 旧句柄迟到结果），一律交还控制权，绝不续用旧结果。
+      if (settledOutcome.kind === "suspended" || epochDecisionNow() === "suspend") throw BATCH_HANDOFF_SUSPENDED;
       if (settledOutcome.kind === "interrupt" || interruptReason !== undefined) {
         throwIfInterrupted();
         // 仅为让 TS 的类型收窄可证明（throwIfInterrupted 必抛）
@@ -746,8 +810,8 @@ export function createDelegateBatchTool(
       // AbortError 拒绝，此时启动竞速早已结束，没有第二个消费者，晚挂就是 unhandledRejection。
       startPromise.then(
         (late) => {
-          if (interruptReason !== undefined) {
-            // 中断先到、receipt 后到：拿到即消费再释放（顺序是硬约束，见上）
+          if (interruptReason !== undefined || epochDecisionNow() === "suspend") {
+            // 中断 / 挂起先到、receipt 后到（旧句柄每个 epoch 只消费一次）：拿到即消费再释放（顺序是硬约束，见上）
             consumeRunResult(late);
             disposeRunHandle(late);
             return;
@@ -808,9 +872,269 @@ export function createDelegateBatchTool(
       );
       return await raceInterrupt(started.result);
     };
+    /**
+     * 墙钟截止（M1 核心）：不再直接强停。
+     * 有交接协调器且已有在途子代理句柄 → 原子认领本轮交接（timeoutClaimed）→ requestHandoff 请求交代 →
+     * 等「完整交代（report.complete）」或「确认持续无响应（hub.isUnresponsive）」→ suspendHandoff(interrupt:true,
+     * keepInbox:true → 保留 Activation) → 挂起（等主代理裁决）。只有交接成功挂起后，run() 体才交还控制权
+     * （不 abort signal、不 dispose 句柄）；正常完成先赢则取消交接（claimNormalCompletion）。
+     * 未确认无响应 / 挂起失败 / 窗口到期无证据 → 绝不标为已挂起：回落旧出口（force close 保留现场 + 超时中断）。
+     * 无协调器 / 尚未拿到句柄 → 保持旧语义（立即超时中断）。
+     */
+    const onWallClockTimeout = async (): Promise<void> => {
+      if (interruptReason !== undefined || epochDecision !== "none" || timeoutClaimed) return;
+      const hub = resolveBackgroundHandoffHub(ctx, input.parent);
+      const handle = activeRun;
+      const childId = typeof handle?.id === "string" ? handle.id : "";
+      const ownerSessionId = resolveOwnerSessionId(input.exec);
+      if (hub === undefined || handle === undefined || childId.length === 0 || activeRun !== handle) {
+        fireInterrupt("timeout");
+        return;
+      }
+      timeoutClaimed = true;
+      const runId = childId;
+      const baseDetail = "超时：实际耗时 " + (Date.now() - jobStartedAt) + "ms（预算 " + input.wallClockBudgetMs + "ms）";
+      let handoffId: string | undefined;
+      // 修 1：容量满拒建回执（合成 id、不登记 hub）自带的现场快照——hold 路径的摘要来源。
+      let refusalRecord: HandoffRecord | undefined;
+      // P1：有在途工具（或「未知是否有在途」）时回落路径也不得强停 —— 置 true 后走 holdWithInFlight（保留 run 与现场）。
+      let inFlightRisk = false;
+      /**
+       * P1：挂起未确认（suspendHandoff 非 ok / 抛错，或交接序列异常）但存在在途工具（或未知）→ 不得走强停回落
+       * （旧实现无条件 fireInterrupt("timeout") → ac.abort() + 释放句柄）。改为「保留 + 到期收口」：
+       *   · 不 fireInterrupt、不 abort ac、不 dispose 句柄 → 保留子会话与 Activation/inbox；仍交出有界现场摘要；
+       *   · 挂起 run 的释放登记到同一 handoffId（一次性消费、重复释放幂等）；
+       *   · 到期守卫（此刻 + verdictBudgetMs）到点按原 timeout 收口（hub 记录仍在 reporting → force close）并释放 run。
+       * P6 语义边界：suspendHandoff 端口走宿主 subagents.interrupt / child.cancel(keepInbox:true)，会打断子会话当前轮
+       * （宿主 cancel 可能中止正在跑的工具）——墙钟已超预算，打断当前轮是合理的；本路径保证的是
+       * 「不杀整个 run、不丢现场、保留可续接的子会话」。
+       */
+      const holdWithInFlight = (reason: string): void => {
+        const frozen = hub.getRecord(handoffId as string) ?? refusalRecord;
+        const budgetMs = typeof hub.verdictBudgetMs === "number" && Number.isFinite(hub.verdictBudgetMs) && hub.verdictBudgetMs > 0
+          ? hub.verdictBudgetMs : DEFAULT_VERDICT_BUDGET_MS;
+        const expiresAt = typeof frozen?.expiresAt === "number" ? frozen.expiresAt : Date.now() + budgetMs;
+        // 修 4：hold 路径接不进裁决通道（不登记 handoffWait、不伪造 suspended）——把「未挂起、不可裁决」明示给主代理。
+        const holdNote = "【不可裁决】本次未挂起、不可裁决（主代理裁决会被拒绝）；按二次上限到期（expiresAt=" + expiresAt
+          + "，预算 " + budgetMs + "ms）自动按 timeout 收口；如需继续请重派。";
+        let summary = "";
+        try {
+          if (frozen !== undefined) {
+            // 给尾注预留字节，保证终态摘要总长仍 ≤ TERMINAL_HANDOFF_SUMMARY_BYTES。
+            const noteBytes = new TextEncoder().encode("\n" + holdNote).length;
+            summary = buildHandoffSummary(frozen, { maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES - noteBytes, stage: "suspended" });
+          }
+        } catch { summary = ""; }
+        summary = summary.length > 0 ? summary + "\n" + holdNote : holdNote;
+        // 保留 run（Activation / inbox）：到期收口成功 / stop 裁决 / 重派绑定成功时释放。
+        registerSuspendedRunRelease(handoffId as string, () => { disposeRunHandle(handle); });
+        const expireTaskId = input.backgroundTaskId;
+        const onExpired = expireTaskId === undefined ? undefined : () => {
+          try { (backgroundTasks as any).expireHandoffWait?.(expireTaskId, handoffId as string); } catch { /* 忽略 */ }
+        };
+        try {
+          if (hub.getRecord(handoffId as string) !== undefined) {
+            scheduleVerdictExpiryGuard(hub, handoffId as string, expiresAt, onExpired);
+          } else {
+            // 修 1：未登记（如容量满拒建的合成回执）——通用到期守卫查不到记录只会 stop()（永不释放、任务侧死等待）。
+            // 走窄到期路径：到点先清任务侧 wait，再 fireInterrupt("timeout") 按原 timeout 收口；守卫随后释放已登记的 run。
+            scheduleUnregisteredHoldExpiry(handoffId as string, expiresAt, () => {
+              onExpired?.();
+              fireInterrupt("timeout");
+            });
+          }
+        } catch { /* 到期守卫失败不影响保留 */ }
+        const why = maskSecrets(reason).slice(0, 120);
+        // 修 1：容量满拒建的回执不是「已送达」——如实写明拒建，不冒充投递成功。
+        const refusedHold = refusalRecord !== undefined && hub.getRecord(handoffId as string) === undefined;
+        const info: BackgroundHandoffSuspension = {
+          handoffId: handoffId as string,
+          detail: baseDetail + "\n【交接】" + (handoffId as string) + "："
+            + (refusedHold ? "交接拒建（容量已满：未登记交接记录、未下发交接指令）" : "投递已送达")
+            + "，有在途工具；挂起未确认（" + why
+            + "），未强停：保留子会话与现场，按二次上限到期仍无法确认则按 timeout 收口"
+            + "\n" + holdNote
+            + (summary.length > 0 ? "\n" + summary : ""),
+          summary,
+          expiresAt,
+        };
+        suspension = info;
+        try { resolveSuspended?.(info); } catch { /* 已结束 */ }
+      };
+      try {
+        const request = await hub.requestHandoff({
+          ...(input.backgroundTaskId === undefined ? {} : { taskId: input.backgroundTaskId }),
+          ...(lastDispatch.attemptNo === undefined ? {} : { attempt: lastDispatch.attemptNo }),
+          ...(lastDispatch.dispatchId === undefined ? {} : { dispatchId: lastDispatch.dispatchId }),
+          round: lastDispatch.attemptNo ?? 1,
+          ...(ownerSessionId === undefined ? {} : { ownerSessionId }),
+          childSessionId: runId,
+          runId,
+          skill: input.skillName,
+          title: "delegate_batch:" + input.taskId + ":" + input.skillTag,
+          reason: "timeout",
+          readScene: true,
+        });
+        handoffId = request.handoffId;
+        pendingHandoffId = handoffId;
+        if (epochDecisionNow() === "normal") {
+          try { void Promise.resolve(hub.closeHandoff(handoffId, { force: true, reason: "正常完成先赢，取消交接" })).catch(() => { /* 忽略 */ }); } catch { /* 忽略 */ }
+          return;
+        }
+        if (request.ok !== true) {
+          // 修 1：容量满拒建回执自带 partialSummary/现场快照（合成 id 不登记 hub）→ 留作 hold 时的现场来源。
+          if (request.record !== undefined && hub.getRecord(request.handoffId) === undefined) refusalRecord = request.record;
+          // 投递失败：不是无响应证据、不能挂起 → 按旧 timeout 收口（有界现场仍留在 hub 台账）。
+          throw new Error(request.error ?? "交接请求未送达");
+        }
+        // 等待窗口：轮询直到完整交代 / 确认无响应 / 窗口到期（deadline）/ 硬上限。轮询定时器不 unref（与单发同口径）。
+        const windowMs = typeof hub.unresponsiveWindowMs === "number" && Number.isFinite(hub.unresponsiveWindowMs) && hub.unresponsiveWindowMs > 0
+          ? hub.unresponsiveWindowMs : 10_000;
+        const hardCapMs = windowMs + 5_000;
+        const waitStartedAt = Date.now();
+        while (true) {
+          if (epochDecisionNow() === "normal") return; // 正常完成先赢：交接由 claimNormalCompletion 取消
+          const before = hub.getRecord(handoffId);
+          if (before === undefined) break;
+          if (before.report?.complete === true) break;
+          // 判定与到期比较共用同一个时钟样本（与单发同口径）：isUnresponsive 只在「采样时已到期」才顺延在途窗口，
+          // 分开取时钟会在 deadline 毫秒边界误把「尚未重新判定」当成「到期仍不满足无响应判定」而提前退出轮询。
+          const now = Date.now();
+          if (hub.isUnresponsive(handoffId, now)) break;
+          const rec = hub.getRecord(handoffId);
+          if (rec === undefined) break;
+          if (rec.report?.complete === true) break;
+          const deadline = rec.deadlineAt;
+          if (deadline === undefined) break;
+          if (now >= deadline) break;
+          if (now - waitStartedAt >= hardCapMs) break;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, Math.min(50, Math.max(1, deadline - now)));
+          });
+        }
+        if (epochDecisionNow() === "normal") return;
+        try { await hub.collectScene(handoffId); } catch { /* 现场固化失败不阻断判定 */ }
+        let confirmedUnresponsive = false;
+        try {
+          hub.tick();
+          confirmedUnresponsive = hub.isUnresponsive(handoffId) === true;
+        } catch { confirmedUnresponsive = false; }
+        const latest = hub.getRecord(handoffId);
+        const completedHandoff = latest?.report?.complete === true;
+        // P1：「是否有在途工具」未知（查询不可用 / 抛错 / 返回值非布尔）同样保守处理 → 视为有在途风险。
+        let inFlightTool = false;
+        let inFlightUnknown = false;
+        try {
+          if (typeof hub.hasInFlightWork === "function") {
+            const value = hub.hasInFlightWork(handoffId);
+            if (value === true) inFlightTool = true;
+            else if (value !== false) inFlightUnknown = true;
+          } else inFlightUnknown = true;
+        } catch { inFlightUnknown = true; }
+        inFlightRisk = inFlightTool || inFlightUnknown;
+        // 原子归属：只有此刻仍无人认领才归「超时挂起」；此后迟到的正常完成不得改写。
+        if (epochDecisionNow() !== "none") return;
+        epochDecision = "suspend";
+        let suspended = false;
+        let suspendError: string | undefined;
+        // 第 1 项：有在途工具（in-flight：如工具 status==="running"）时即使到 hardCap 也绝不强停——
+        // 与「已完成交接 / 确认无响应」一样走挂起路径，把控制权交给主代理裁决（不 fireInterrupt）。
+        // 只有无在途工作且窗口到期（无证据情形）才落回旧超时强停出口（先 close 固化现场再中断）。
+        if (confirmedUnresponsive || completedHandoff || inFlightRisk) {
+          try {
+            const res = await hub.suspendHandoff(handoffId, { reason: "timeout：" + baseDetail, interrupt: true });
+            if (res.ok === true) suspended = true;
+            else suspendError = String(res.error ?? res.reason);
+          } catch (error) { suspendError = error instanceof Error ? error.message : String(error); }
+        } else {
+          suspendError = "尚未确认子代理已停或无响应（交接未完成、仍在等待窗口内）";
+        }
+        if (suspended) {
+          const frozen = hub.getRecord(handoffId) ?? latest;
+          let summary = "";
+          try {
+            if (frozen !== undefined) summary = buildHandoffSummary(frozen, { maxBytes: TERMINAL_HANDOFF_SUMMARY_BYTES, stage: "suspended" });
+          } catch { summary = ""; }
+          let taskSuspendNote = "";
+          try {
+            const hookResult = await input.onHandoffSuspended?.({
+              handoffId, runId,
+              ...(frozen?.expiresAt === undefined ? {} : { expiresAt: frozen.expiresAt }),
+              ...(frozen?.partialSummary === undefined ? {} : { partialSummary: frozen.partialSummary }),
+            });
+            if (hookResult && hookResult.ok !== true) taskSuspendNote = "；任务表挂起登记未生效（" + String(hookResult.reason ?? "unknown") + "）";
+          } catch { taskSuspendNote = "；任务表挂起登记异常"; }
+          // 第 4 项：挂起期间保留 run（Activation / inbox）；到期 / stop 裁决 / 重派绑定成功时释放。
+          registerSuspendedRunRelease(handoffId, () => { disposeRunHandle(handle); });
+          const expireTaskId = input.backgroundTaskId;
+          try {
+            scheduleVerdictExpiryGuard(hub, handoffId, frozen?.expiresAt, expireTaskId === undefined ? undefined : () => {
+              try { (backgroundTasks as any).expireHandoffWait?.(expireTaskId, handoffId); } catch { /* 忽略 */ }
+            });
+          } catch { /* 到期守卫失败不影响挂起 */ }
+          const info: BackgroundHandoffSuspension = {
+            handoffId,
+            detail: baseDetail + "\n【交接】" + handoffId + "：投递已送达，无响应"
+              + (confirmedUnresponsive ? "是" : completedHandoff ? "否（已完成交接）" : "否（仍有在途工具，先挂起待主代理裁决）")
+              + "，已挂起待主代理裁决（保留现场，不直接强停）；二次上限到期未裁决将按 timeout 收口" + taskSuspendNote
+              + (summary.length > 0 ? "\n" + summary : ""),
+            summary,
+            ...(frozen?.expiresAt === undefined ? {} : { expiresAt: frozen.expiresAt }),
+          };
+          suspension = info;
+          try { resolveSuspended?.(info); } catch { /* 已结束 */ }
+          return;
+        }
+        // P1：挂起未确认但仍有在途工具（或未知）→ 绝不强停：保留 run 与现场，到期 guard 按原 timeout 收口。
+        if (inFlightRisk) {
+          holdWithInFlight(suspendError ?? "挂起未确认");
+          return;
+        }
+        // 未确认停住 / 挂起失败 / 窗口到期无证据（且无在途工作）：绝不标为已挂起 → 回落旧强停出口（先 close 保留现场，再超时中断）。
+        if (suspendError !== undefined) ctx.logger?.warn?.("[cohub background-batch] 交接未进入挂起（按超时强停收口）：" + maskSecrets(suspendError).slice(0, 200));
+        const forcible = !confirmedUnresponsive && !completedHandoff && !inFlightRisk;
+        let closed: HandoffCloseResult | undefined;
+        try { closed = await hub.closeHandoff(handoffId, { force: forcible, reason: "timeout（未进入挂起）：" + baseDetail }); } catch { /* 关闭失败不阻断超时 */ }
+        fireInterrupt("timeout");
+        // 修 5：close 失败时记录可能停在未终态（prune 淘汰不了）→ 挂到期守卫兜底回收；
+        // run 由 fireInterrupt 正常收口，无需额外登记释放（guard 成功时 releaseSuspendedRun 对空表是 no-op）。
+        if (closed?.ok !== true && hub.getRecord(handoffId) !== undefined) {
+          const budgetMs = typeof hub.verdictBudgetMs === "number" && Number.isFinite(hub.verdictBudgetMs) && hub.verdictBudgetMs > 0
+            ? hub.verdictBudgetMs : DEFAULT_VERDICT_BUDGET_MS;
+          const expireTaskId = input.backgroundTaskId;
+          try {
+            scheduleVerdictExpiryGuard(hub, handoffId, Date.now() + budgetMs, expireTaskId === undefined ? undefined : () => {
+              try { (backgroundTasks as any).expireHandoffWait?.(expireTaskId, handoffId); } catch { /* 忽略 */ }
+            });
+          } catch { /* 守卫失败不阻断超时 */ }
+        }
+      } catch (error) {
+        // 交接序列自身异常（含投递失败）：不阻断超时（旧语义立即超时中断）。
+        // 但若已有交接记录且仍可能有在途工具（或无法判定）→ 不得强停：保留 run 与现场，到期 guard 按原 timeout 收口。
+        // 其余情况 finally 兜底：无论告警 / close 是否抛错，都必须 fireInterrupt("timeout")——
+        // 否则超时轮永无落定（正常完成出口在等 suspendedChannel / interrupt 任一个兑现）。
+        const why = maskSecrets(error instanceof Error ? error.message : String(error)).slice(0, 200);
+        let risk = inFlightRisk;
+        if (!risk && handoffId !== undefined) {
+          try { risk = hub.hasInFlightWork(handoffId) !== false; } catch { risk = true; }
+        }
+        if (risk && handoffId !== undefined) {
+          ctx.logger?.warn?.("[cohub background-batch] 交接序列异常（有在途工具，保留 run 到期收口）：" + why);
+          holdWithInFlight(why);
+          return;
+        }
+        try {
+          ctx.logger?.warn?.("[cohub background-batch] 交接序列异常（按超时收口）：" + why);
+          if (handoffId !== undefined) { try { await hub.closeHandoff(handoffId, { force: false, reason: "timeout（交接异常）" }); } catch { /* 忽略 */ } }
+        } finally {
+          fireInterrupt("timeout");
+        }
+      }
+    };
     try {
-      // ① 墙钟截止：run() 第一刻建立（不等 start 回来），预算覆盖 准备 + 启动 + 结果 + 重写
-      timer = setTimeout(() => fireInterrupt("timeout"), Math.max(0, input.wallClockBudgetMs));
+      // ① 墙钟截止：run() 第一刻建立（不等 start 回来），预算覆盖 准备 + 启动 + 结果 + 重写。
+      // M1：到期先走「交接 → 挂起」（onWallClockTimeout），无协调器/无句柄时才立即超时中断。
+      timer = setTimeout(() => { void onWallClockTimeout(); }, Math.max(0, input.wallClockBudgetMs));
       // ② 取消（job_kill / owner 释放）与父轮 abort 走同一通道：及时中断，不依赖子代理遵守 signal
       if (input.cancelAc.signal.aborted) fireInterrupt("cancelled");
       else {
@@ -886,7 +1210,7 @@ export function createDelegateBatchTool(
           // 接线 b：拿到底层已登记的可信引用后只暂存到本次运行闭包，不写正文 / 事件 / job 输出。
           onFullResult: (ref: BackgroundResultRef) => {
             // 迟到（已取消 / 超时 / 中断）一律丢弃，绝不为已中断任务留下可读引用。
-            if (interruptReason !== undefined) return;
+            if (interruptReason !== undefined || epochDecisionNow() === "suspend") return;
             const taskId = input.backgroundTaskId;
             const attemptNo = rawAssociation.attemptNo;
             const dispatchId = rawAssociation.dispatchId;
@@ -930,6 +1254,13 @@ export function createDelegateBatchTool(
         };
         // 私有引用凭据只走内部返回值 → 结算闭包 → settleTask；绝不拼进 result / 回执 / 事件 / 快照。
         if (fullResultClaim !== undefined) completedResult.fullResult = fullResultClaim;
+        // M1：正常完成先赢 —— 在此刻（结果真正可交付时）原子登记 normal；
+        // 前提是超时未触发或交接尚未发起（P0）。否则：已记录中断（超时/取消）→ 按中断归因抛出；
+        // 否则（超时交接已发起 / 已挂起）→ 绝不冒充成功，交还控制权，等超时交接序列落定。
+        if (!claimNormalCompletion()) {
+          throwIfInterrupted();
+          throw BATCH_HANDOFF_SUSPENDED;
+        }
         return completedResult;
       }
       // 非 completed：与前台同口径兜底真实错误（宿主归一成 stopReason="error" 时只有残值可取）。
@@ -957,6 +1288,30 @@ export function createDelegateBatchTool(
       recordRouteReceipt(config.routeReceipts, failureReceipt);
       return { status: "failed", error: failure.text + formatRouteReceipt(failureReceipt) };
     } catch (error) {
+      // M1：已挂起（超时交接成功）→ run() 体交还控制权，绝不按失败/强停结算；由 job done 按 timeout 收口。
+      let suspendedNow = currentSuspension();
+      if (error === BATCH_HANDOFF_SUSPENDED && suspendedNow === null && timeoutClaimed) {
+        // P0：超时交接已发起时正常完成被拒（claimNormalCompletion 返回 false → 走到这里）。
+        // 此刻 onWallClockTimeout 可能还在等窗口 / 正在 suspendHandoff：在这里等它落定，绝不按失败结算——
+        //   · 挂起成功（suspendedChannel 兑现）→ 按挂起收口（job done 结算为 timeout + 已挂起待主代理裁决）；
+        //   · 挂不起来 / 投递失败 / 窗口到期无证据 → onWallClockTimeout 会 fireInterrupt("timeout")，
+        //     由中断通道按 timeout 抛出（job done 结算为 timeout 三态）。
+        const settled = await Promise.race([
+          suspendedChannel.then((info) => ({ kind: "suspended" as const, info })),
+          interrupt.then((reason) => ({ kind: "interrupt" as const, reason })),
+        ]);
+        if (settled.kind === "suspended") {
+          suspendedNow = settled.info;
+        } else if (settled.reason === "timeout") {
+          throw interruptError("timeout", "超时：实际耗时 " + (Date.now() - jobStartedAt)
+            + "ms（预算 " + input.wallClockBudgetMs + "ms）");
+        } else {
+          throw interruptError("cancelled", "delegate_batch 已取消（job_kill / owner 释放）");
+        }
+      }
+      if (error === BATCH_HANDOFF_SUSPENDED && suspendedNow !== null) {
+        return { status: "failed", error: suspendedNow.detail, handoffSuspended: suspendedNow };
+      }
       // 中断（cancel / deadline）归因已由 batchInterrupt 明确给出 —— 原样抛，绝不被会话里的旧 partial 替换。
       if ((error as any)?.batchInterrupt !== undefined) throw error;
       // 办公室终态失败原因：与 started.result 拒绝共用同一摘要出口（阶段 + 首行、先脱敏再截断、
@@ -1005,18 +1360,24 @@ export function createDelegateBatchTool(
       // running，等于向办公室编造「一直在跑」的假状态。finish 幂等：completed 路径已上报过，
       // 此处绝不覆盖首次终态。
       finishOffice(
-        interruptReason === "timeout" ? "timeout"
-          : interruptReason === "cancelled" ? "aborted"
-            : "failed",
-        interruptReason === "timeout" ? "超时"
-          : interruptReason === "cancelled" ? "已取消（job_kill / owner 释放）"
-            : officeFailureReason,
+        currentSuspension() !== null ? "timeout"
+          : interruptReason === "timeout" ? "timeout"
+            : interruptReason === "cancelled" ? "aborted"
+              : "failed",
+        currentSuspension() !== null ? "超时（已挂起待主代理裁决；保留现场）"
+          : interruptReason === "timeout" ? "超时"
+            : interruptReason === "cancelled" ? "已取消（job_kill / owner 释放）"
+              : officeFailureReason,
       );
       // timer / 监听器 / 子代理句柄一律在这里收口：不留 timer、不留 abort 监听、不留句柄
       if (timer !== null) { clearTimeout(timer); timer = null; }
       for (const off of detachers) { try { off(); } catch { /* 已释放 */ } }
-      if (!ac.signal.aborted) { try { ac.abort(); } catch { /* 已中止 */ } }
-      disposeRunHandle(activeRun);
+      // M1 硬约束：挂起时**绝不** abort ac / dispose 句柄 —— 保留 Activation 与 inbox，等主代理裁决（continue/redirect/guide/stop）。
+      // 未挂起（正常/取消/超时强停/失败）时照旧收口：不留孤儿句柄。
+      if (currentSuspension() === null) {
+        if (!ac.signal.aborted) { try { ac.abort(); } catch { /* 已中止 */ } }
+        disposeRunHandle(activeRun);
+      }
       activeRun = undefined;
     }
   }
@@ -1069,12 +1430,14 @@ export function createDelegateBatchTool(
     officeRootSessionId?: string;
     /** 真实解析到的团队 id。 */
     officeTeamId?: string | undefined;
+    /** M1：主代理裁决（continue/redirect/guide）后接手重派时传原交接 id（reserveTakeover → 校验 → bindTakeover）。 */
+    fromHandoffId?: string | undefined;
   }): Promise<string> {
     const {
       tasks, normalized, batchEvents, parent, exec, batchStartedAt, contractText,
       skillSnapshot, roleTables, teamFilter, presetId, teamScope, wallClockBudgetMs,
       budget, toolFilterEnabled, presetEnabled, parentComposition,
-      observer, officeDispatchPrefix, officeRootSessionId, officeTeamId,
+      observer, officeDispatchPrefix, officeRootSessionId, officeTeamId, fromHandoffId,
     } = input;
     // 批2：整批控制表分组 id（与办公室 dispatchId 前缀同源；缺省生成唯一批次号）。
     const bgBatchId = officeDispatchPrefix !== undefined && officeDispatchPrefix.length > 0
@@ -1340,6 +1703,67 @@ export function createDelegateBatchTool(
         },
       });
 
+      // ── M1：裁决后的接手重派（fromHandoffId）────────────────────────────────────────────────
+      // reserveTakeover → 用任务表 getHandoffWait 校验「裁决已认领且旧轮已确认停住（stage=resuming）」
+      // → 新 job 真正创建后才 bindTakeover。冲突（已 stop / 已有别的预占 / 不同 newTaskId）一律拒绝并行接手；
+      // 只有**明确未创建**新任务（runBodyStarted=false）时才 releaseTakeover(explicitNotCreated:true)。
+      // 重放（replayed）返回既有绑定：不重复创建、也绝不释放既有绑定。
+      let takeoverHandoffId: string | null = null;
+      if (typeof fromHandoffId === "string" && fromHandoffId.length > 0) {
+        const handoffHub = resolveBackgroundHandoffHub(ctx, parent);
+        const abandonTakeoverTask = (message: string, reason: string): void => {
+          try { cancelAc.abort(); } catch { /* 已中止 */ }
+          detachParentAbort();
+          backgroundTasks.discardTask(bgTask.taskId, reason);
+          fail(message, "job-error", skillTag);
+        };
+        if (handoffHub === undefined) {
+          abandonTakeoverTask("无法接手交接 " + fromHandoffId + "：交接台账不可用（未配置交接服务）", "handoff-unavailable");
+          continue;
+        }
+        try {
+          const reserved = handoffHub.reserveTakeover({
+            handoffId: fromHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+          });
+          if (reserved.ok !== true) {
+            abandonTakeoverTask("不得并行接手（" + fromHandoffId + "）：" + String(reserved.reason ?? reserved.status), "takeover-conflict");
+            continue;
+          }
+          if (reserved.status === "replayed") {
+            const boundState = handoffHub.getRecord(fromHandoffId)?.takeover?.state ?? "reserved";
+            abandonTakeoverTask("接手绑定已存在（重放返回既有绑定：" + fromHandoffId + " → " + bgTask.taskId + "，状态 " + boundState + "）；不重复创建", "takeover-replayed");
+            continue;
+          }
+          const sourceTaskId = reserved.record?.taskId;
+          const waitView = typeof sourceTaskId === "string" && sourceTaskId.length > 0
+            ? backgroundTasks.getHandoffWait(sourceTaskId) : undefined;
+          const verdictOk = waitView !== undefined
+            && waitView.handoffId === fromHandoffId
+            && waitView.stage === "resuming"
+            && (waitView.verdict === "continue" || waitView.verdict === "redirect" || waitView.verdict === "guide");
+          if (!verdictOk) {
+            // 明确未创建新任务 → 才允许释放预占。
+            const released = handoffHub.releaseTakeover({
+              handoffId: fromHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+              explicitNotCreated: true, reason: "任务表未进入 resuming（裁决未认领或旧轮未确认停住），新任务未创建",
+            });
+            abandonTakeoverTask("不能接手 " + fromHandoffId + "：裁决尚未认领或旧轮未确认停住（任务表未进入 resuming）"
+              + (released.ok === true ? "；已释放预占" : "；释放预占未成功：" + String(released.reason ?? released.status)), "takeover-wait-invalid");
+            continue;
+          }
+          takeoverHandoffId = fromHandoffId;
+        } catch (error) {
+          try {
+            handoffHub.releaseTakeover({
+              handoffId: fromHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+              explicitNotCreated: true, reason: "接手校验异常，新任务未创建",
+            });
+          } catch { /* 忽略 */ }
+          abandonTakeoverTask("接手校验失败：" + describeJobStartError(error), "takeover-error");
+          continue;
+        }
+      }
+
       let jobId: string | undefined;
       try {
         const startJob = (ownerValue: any) => jobs.start({
@@ -1371,6 +1795,20 @@ export function createDelegateBatchTool(
                   void backgroundTasks.bindAttempt(bgTask.taskId, binding).catch(() => { /* 绑定失败不影响派发 */ });
                 } catch { /* 绑定失败不影响派发 */ }
               },
+              // M1：超时交接成功挂起 → 任务表记下 handoffWait（私有字段，不进 snapshot/事件）；返回 ok=false 只提示不冒充已停。
+              onHandoffSuspended: async (info) => {
+                try {
+                  const outcome = await backgroundTasks.suspendForHandoff({
+                    taskId: bgTask.taskId,
+                    actorSessionId: jobOwnerId,
+                    handoffId: info.handoffId,
+                    runId: info.runId,
+                    ...(info.expiresAt === undefined ? {} : { expiresAt: info.expiresAt }),
+                    ...(info.partialSummary === undefined ? {} : { partialSummary: info.partialSummary }),
+                  });
+                  return outcome === undefined ? undefined : { ok: outcome.ok === true, ...(outcome.reason === undefined ? {} : { reason: String(outcome.reason) }) };
+                } catch { return undefined; }
+              },
             });
             // 独立的吞掉旁路：job 生产方（jobs-local）会读 done，这里再挂一条防 unhandledRejection
             body.catch(() => { /* done 消费同一结果 */ });
@@ -1388,6 +1826,12 @@ export function createDelegateBatchTool(
                   // 完整原文引用只转存到结算槽，绝不放进返回给 jobs 的对象。
                   pendingFullResult = outcome.fullResult;
                   return { status: "completed", result: String(outcome.result ?? "") };
+                }
+                if (outcome?.handoffSuspended !== undefined) {
+                  // M1：已挂起（超时交接成功）：job done 按 timeout 收口（detail=说明、result=有界现场摘要），不是失败也不是强停。
+                  pendingFullResult = undefined;
+                  const hs = outcome.handoffSuspended;
+                  return { status: "timeout", detail: hs.detail, result: hs.summary };
                 }
                 pendingFullResult = undefined;
                 return { status: "failed", detail: String(outcome?.error ?? "子代理未完成") };
@@ -1428,6 +1872,12 @@ export function createDelegateBatchTool(
                   await backgroundTasks.settleTask(bgTask.taskId, parentAborted
                     ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
                     : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                } else if (settled?.status === "timeout") {
+                  // M1：挂起超时 job 仍以 timeout 终态结算（原 timeout 口径）；settleTask 不清 handoffWait —— 挂起与裁决通道保持可用。
+                  await backgroundTasks.settleTask(bgTask.taskId, {
+                    state: "timeout", outcome: "timeout", stopReason: "timeout",
+                    reason: typeof settled?.detail === "string" ? settled.detail : "wall-clock-timeout",
+                  });
                 } else if (bgTimeoutHint) {
                   await backgroundTasks.settleTask(bgTask.taskId, {
                     state: "timeout", outcome: "timeout", stopReason: "timeout",
@@ -1468,6 +1918,15 @@ export function createDelegateBatchTool(
         // 能取消它 —— 这里主动中止，让运行体按 killed 结算并 dispose 子代理句柄。
         try { cancelAc.abort(); } catch { /* 已中止 */ }
         detachParentAbort();
+        // M1：接手重派时 jobs.start 失败 —— 只有明确未创建（runBodyStarted=false）才释放预占；已创建过则绝不释放。
+        if (takeoverHandoffId !== null && !runBodyStarted) {
+          try {
+            resolveBackgroundHandoffHub(ctx, parent)?.releaseTakeover({
+              handoffId: takeoverHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+              explicitNotCreated: true, reason: "jobs.start 失败且确认新任务未创建：" + describeJobStartError(error),
+            });
+          } catch { /* 忽略 */ }
+        }
         // 批2：未提交（无 jobId）→ 丢弃控制表草稿，不发布 task-created / 不保留孤儿 entry。
         backgroundTasks.discardTask(bgTask.taskId, "start-failed");
         const reason = "后台 job 启动失败：" + describeJobStartError(error);
@@ -1487,6 +1946,15 @@ export function createDelegateBatchTool(
         // start() 未抛错但没返回 jobId：同样是未提交 → 中止可能已启动的运行体（不留孤儿）并摘监听器
         try { cancelAc.abort(); } catch { /* 已中止 */ }
         detachParentAbort();
+        // M1：只有明确未创建（runBodyStarted=false）才释放接手预占；run() 已执行 → 新任务已创建，绝不释放。
+        if (takeoverHandoffId !== null && !runBodyStarted) {
+          try {
+            resolveBackgroundHandoffHub(ctx, parent)?.releaseTakeover({
+              handoffId: takeoverHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+              explicitNotCreated: true, reason: "jobs.start 未返回 jobId，确认新任务未创建",
+            });
+          } catch { /* 忽略 */ }
+        }
         backgroundTasks.discardTask(bgTask.taskId, "missing-job-id");
         const reason = "jobs.start 未返回 jobId，本任务未提交";
         ctx.logger?.warn?.("[cohub background-batch] task \"" + taskId + "\"：" + reason);
@@ -1509,6 +1977,49 @@ export function createDelegateBatchTool(
         await backgroundTasks.bindJob(bgTask.taskId, jobId);
       } catch (error) {
         ctx.logger?.warn?.("[cohub background-batch] 控制表绑定 jobId 失败（已忽略）：" + describeJobStartError(error));
+      }
+      // M1：新后台任务已真实创建（拿到 jobId）→ 接手绑定：reserved → bound（重放返回既有绑定，不重复创建）。
+      if (takeoverHandoffId !== null) {
+        try {
+          const bound = resolveBackgroundHandoffHub(ctx, parent)?.bindTakeover({
+            handoffId: takeoverHandoffId, ownerSessionId: jobOwnerId, newTaskId: bgTask.taskId,
+          });
+          if (bound?.ok !== true) {
+            ctx.logger?.warn?.("[cohub background-batch] 接手绑定失败（已忽略）：" + String(bound?.reason ?? bound?.status ?? "no-hub"));
+          } else {
+            // 第 3 项：重派成功 bindTakeover 后关闭 hub 记录（resuming → closing → closed）并推进旧任务等待阶段 closed，
+            // 让台账可回收；第 4 项：释放挂起期间保留的旧 run（Activation / inbox）。
+            // P4：只有 hub 侧确认真收口（closed.ok===true）才推进任务侧等待阶段 / 释放旧 run；
+            // 收口失败（closeHandoff 返回 close-failed 抛错都算）→ hub 记录停在 closing（stopConfirmed=false），
+            // 不标记 closed、不 closeHandoffWait、不 releaseSuspendedRun —— 否则「未确认停住就释放」与 P1 保守方向相反，
+            // 且旧 run 已释放而 hub 记录永不 closed。收口由到期守卫 scheduleVerdictExpiryGuard 的可重试路径接管
+            // （closing 且 stopConfirmed!==true → 重试 closePort → 成功才 onExpired + releaseSuspendedRun）。
+            // 收口失败只记日志，不影响新任务已提交。
+            const oldTaskId = typeof bound.record?.taskId === "string" ? bound.record.taskId : undefined;
+            let closeConfirmed = false;
+            try {
+              const hubForClose = resolveBackgroundHandoffHub(ctx, parent);
+              const closed = await hubForClose?.closeHandoff(takeoverHandoffId, {
+                force: true, reason: "重派接手已绑定（bindTakeover），旧轮收口",
+              });
+              closeConfirmed = closed?.ok === true;
+              if (!closeConfirmed) {
+                ctx.logger?.warn?.("[cohub background-batch] 旧交接收口未确认：保留旧 run（不释放）与任务侧等待登记，交由到期守卫重试收口：" + String(closed?.reason ?? "no-hub"));
+              }
+            } catch (error) {
+              closeConfirmed = false;
+              ctx.logger?.warn?.("[cohub background-batch] 旧交接收口异常：保留旧 run（不释放）与任务侧等待登记，交由到期守卫重试收口：" + describeJobStartError(error));
+            }
+            if (closeConfirmed && oldTaskId !== undefined) {
+              try { (backgroundTasks as any).closeHandoffWait?.(oldTaskId, takeoverHandoffId); } catch { /* 忽略 */ }
+            }
+            if (closeConfirmed) {
+              try { releaseSuspendedRun(takeoverHandoffId, "takeover-bound"); } catch { /* 已释放 */ }
+            }
+          }
+        } catch (error) {
+          ctx.logger?.warn?.("[cohub background-batch] 接手绑定异常（已忽略）：" + describeJobStartError(error));
+        }
       }
       pushBatchEvent(taskEvents, {
         taskId, phase: "submitted", at: Date.now(), detail: "job " + jobId + " · " + skill.name,
@@ -1642,13 +2153,20 @@ export function createDelegateBatchTool(
           },
         },
       },
+      // M1：裁决后接手重派（continue/redirect/guide）—— 传原交接 id；stop / 未认领 / 旧轮未确认停住 / 已有别的接手 → 该项拒绝，不并行接手。
+      fromHandoffId: {
+        type: "string",
+        description: "可选，仅主代理裁决（continue/redirect/guide）后的接手重派使用：填被裁决的原交接 id（handoffId）。"
+          + "本批每项各自 reserveTakeover → 校验任务表挂起已进入 resuming → 新后台任务创建后才 bindTakeover；"
+          + "交接已裁决 stop、尚未认领裁决、旧轮未确认停住或已有其它接手绑定 → 该项返回 error（不并行接手、不重复创建）。",
+      },
     },
 
     output: DELEGATE_OUTPUT_CONFIG,
 
     isConcurrencySafe: () => true,
 
-    async execute(args: { tasks: DelegateBatchTask[]; background?: boolean }, exec: any) {
+    async execute(args: { tasks: DelegateBatchTask[]; background?: boolean; fromHandoffId?: string }, exec: any) {
       const parent = exec?.agent;
       if (!parent) throw new Error("delegate_batch requires a calling agent (exec.agent was undefined)");
 
@@ -1774,6 +2292,8 @@ export function createDelegateBatchTool(
         officeDispatchPrefix: officeBatchId,
         officeRootSessionId: resolveOfficeRootSessionId(parent),
         officeTeamId: teamScope.team?.id,
+        ...(typeof args.fromHandoffId === "string" && args.fromHandoffId.trim().length > 0
+          ? { fromHandoffId: args.fromHandoffId.trim() } : {}),
       });
 
     },

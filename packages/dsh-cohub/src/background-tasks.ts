@@ -91,9 +91,15 @@ export type {
 } from "./background-pause.ts";
 import { readBackgroundResult } from "./background-result.ts";
 import type { BackgroundResultRef, BackgroundResultSlice } from "./background-result.ts";
+// 超时挂起后的主代理裁决通道（第 1–2 步）：只值导入服务名常量与纯校验函数；
+// background-handoff.ts 不反向值导入本文件（background-pause 只 type 导入本文件），无循环依赖。
+import { COHUB_BACKGROUND_HANDOFF_SERVICE, normalizeHandoffVerdict, releaseSuspendedRun } from "./background-handoff.ts";
+import type { BackgroundHandoffHub, HandoffVerdict } from "./background-handoff.ts";
 
 export const COHUB_BACKGROUND_TASKS_SERVICE = "cohubBackgroundTasks" as const;
 export const COHUB_BACKGROUND_TASKS_VERSION = 1 as const;
+/** 主代理裁决（带 handoffId + verdict 的 steer 分流）：continue / redirect / guide / stop。 */
+export type BackgroundSteerVerdict = HandoffVerdict;
 
 /** 步骤边界暂停的 pending 默认等待上限（毫秒）：超过仍未真正阻塞则自动撤销并回到 running。 */
 export const DEFAULT_STEP_PAUSE_TIMEOUT_MS = 60_000;
@@ -297,6 +303,16 @@ export interface BackgroundControlResult {
   readonly stillActive?: boolean;
   /** 仅步骤边界 pause：true 表示暂停请求已登记待步骤边界阻塞（任务此刻为 interrupting，尚未 paused）。 */
   readonly pending?: boolean;
+  /** 仅带裁决的 steer：关联的交接号。 */
+  readonly handoffId?: string;
+  /** 仅带裁决的 steer：主代理裁决（continue / redirect / guide / stop）。 */
+  readonly verdict?: BackgroundSteerVerdict;
+  /** 仅带裁决的 steer（guide / redirect）：裁决文本（已脱敏、有界）。 */
+  readonly verdictText?: string;
+  /** 仅带裁决的 steer：裁决认领状态（claimed = 首合法裁决生效；replayed = 同内容重放回原回执）。 */
+  readonly verdictStatus?: "claimed" | "replayed";
+  /** 仅带裁决的 steer：任务侧挂起阶段镜像（resuming / closing / closed）。 */
+  readonly handoffStage?: "resuming" | "closing" | "closed";
 }
 
 export interface BackgroundSteerInput {
@@ -304,6 +320,60 @@ export interface BackgroundSteerInput {
   readonly actorSessionId: string;
   readonly message: string;
   readonly signal?: AbortSignal;
+  /**
+   * 仅「超时挂起后主代理裁决」使用：与 verdict / verdictText 任一出现即进入裁决分流；
+   * 三字段全缺省 = 普通 steer，旧路径（含终态语义 TERMINAL）完全不变。走现有 steer 动作与既有拒绝码。
+   */
+  readonly handoffId?: string;
+  readonly verdict?: BackgroundSteerVerdict;
+  /** guide / redirect 必填非空；continue / stop 必须省略。 */
+  readonly verdictText?: string;
+}
+
+/** 超时挂起后登记主代理裁决等待的输入（仅 owner 可登记；只写包内私有引用，不新增 state / 终态 / 拒绝码）。 */
+export interface BackgroundHandoffSuspendInput {
+  readonly taskId: string;
+  readonly actorSessionId: string;
+  readonly handoffId: string;
+  /** 旧轮 runId（缺省取 entry.runId）。 */
+  readonly runId?: string;
+  /** 等待裁决的绝对截止时间（时钟值；缺省不设，以 hub 台账的 expiresAt 为准）。 */
+  readonly expiresAt?: number;
+  /** 挂起时固化的有界现场摘要（脱敏；超长截断）。 */
+  readonly partialSummary?: string;
+}
+
+export type BackgroundHandoffSuspendReason =
+  | "suspended"
+  | "already-suspended"
+  | "not-found"
+  | "unauthorized"
+  | "invalid-state"
+  | "conflict";
+
+export interface BackgroundHandoffSuspendResult {
+  readonly ok: boolean;
+  readonly reason: BackgroundHandoffSuspendReason;
+  readonly handoffId?: string;
+  readonly taskId?: string;
+  readonly wait?: BackgroundHandoffWaitView;
+}
+
+/** 任务层挂起引用只读视图（供内部步骤/测试读取；不是 background/* 事件或快照的一部分）。 */
+export interface BackgroundHandoffWaitView {
+  readonly taskId: string;
+  readonly handoffId: string;
+  readonly ownerSessionId: string;
+  readonly runId?: string;
+  readonly expiresAt?: number;
+  readonly stage: BackgroundHandoffStage;
+  readonly verdict?: BackgroundSteerVerdict;
+  readonly verdictText?: string;
+  readonly controlId?: string;
+  readonly partialSummary?: string;
+  readonly partialSummaryBytes?: number;
+  readonly takeoverNewTaskId?: string;
+  readonly takeoverState?: "reserved" | "bound" | "released";
 }
 
 export interface BackgroundCancelInput {
@@ -384,6 +454,11 @@ export interface BackgroundTaskRegistryOptions {
   readonly stepPause?: BackgroundStepPauseOptions;
   readonly maxTerminalPerOwner?: number;
   readonly maxTerminalTotal?: number;
+  /**
+   * 可选：裁决已认领但后续动作（stop 的 close / 非 stop 的 resume）失败后的兜底回收调度器。
+   * 缺省用 setTimeout + unref；测试注入假时钟（记录 callback / delay，手动推进）以确定性验证重试与到期收口。
+   */
+  readonly handoffReclaimScheduler?: BackgroundHandoffReclaimScheduler;
 }
 
 export interface BackgroundTasksService {
@@ -404,6 +479,24 @@ export interface BackgroundTasksService {
    * 分页非法、内容过期或不完整由底层抛出 BackgroundResultError（消息不含路径）。
    */
   readResult(taskId: string, offset: number, limit: number): Promise<BackgroundResultSlice | undefined>;
+  /**
+   * 超时挂起后登记主代理裁决等待（仅任务 owner；同 handoffId 幂等 already-suspended，不同 handoffId → conflict）。
+   * 只写包内私有字段（handoffWait / handoffStage / handoffPartialRef），不改 state / terminal / result，
+   * 不发 background/* 事件（新字段绝不进事件与快照）。只接受未终态或已结算 timeout 的任务。
+   */
+  suspendForHandoff(input: BackgroundHandoffSuspendInput): Promise<BackgroundHandoffSuspendResult>;
+  /** 只读副本：任务当前的挂起/裁决等待引用（内部步骤用；无则 undefined）。 */
+  getHandoffWait(taskId: string): BackgroundHandoffWaitView | undefined;
+  /**
+   * 接手重派成功（hub.bindTakeover 已 bound）后推进任务侧等待阶段：resuming → closed。
+   * 只改私有字段 stage，不发 background/* 事件；handoffId 不匹配返回 false。
+   */
+  closeHandoffWait(taskId: string, handoffId: string): boolean;
+  /**
+   * 等待裁决到期（二次上限）收口后清理任务侧 handoffWait / handoffStage / handoffPartialRef，
+   * 不残留在终态记录上；handoffId 不匹配返回 false。
+   */
+  expireHandoffWait(taskId: string, handoffId: string): boolean;
   // ── 控制（供批 5 delegate-control 调用） ──
   steer(input: BackgroundSteerInput): Promise<BackgroundControlResult>;
   cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult>;
@@ -463,6 +556,52 @@ function describeError(error: unknown): string {
   return clipText(String(error), 300);
 }
 
+/** 任务层私有挂起阶段（与 hub 台账的 suspended → resuming / closing → closed 对齐；不是 background state）。 */
+type BackgroundHandoffStage = "suspended" | "resuming" | "closing" | "closed";
+
+/** 兜底回收定时器句柄。 */
+export interface BackgroundHandoffReclaimTimer {
+  cancel(): void;
+}
+
+/** 兜底回收调度器：延迟 delayMs 后调用 callback；返回可取消的句柄。 */
+export type BackgroundHandoffReclaimScheduler = (callback: () => void, delayMs: number) => BackgroundHandoffReclaimTimer;
+
+/**
+ * 兜底回收的两类缺口（均为「裁决已认领、但后续动作未成功」）：
+ * - closing：stop 已认领但 closeHandoff 未确认停止（停 closing，主代理可能不再重试）；
+ * - resuming：非 stop 已认领但 resumeHandoff 失败（任务侧 stage 仍 suspended、hub verdict 已写入）。
+ */
+type HandoffReclaimKind = "closing" | "resuming";
+
+/** 包内私有：兜底回收状态（绝不进 snapshot / background/* 事件 / 旧 result）。 */
+interface HandoffReclaim {
+  readonly handoffId: string;
+  readonly kind: HandoffReclaimKind;
+  attempts: number;
+  inFlight?: boolean;
+  timer?: BackgroundHandoffReclaimTimer;
+}
+
+/** 包内私有：超时挂起后的主代理裁决等待引用（绝不进 snapshot / background/* 事件 / 旧 result）。 */
+interface BackgroundHandoffWait {
+  readonly handoffId: string;
+  readonly ownerSessionId: string;
+  readonly taskId: string;
+  readonly runId?: string;
+  readonly expiresAt?: number;
+  stage: BackgroundHandoffStage;
+  verdict?: HandoffVerdict;
+  verdictText?: string;
+  /** 首合法裁决的回执 controlId（同内容重试回原回执）。 */
+  controlId?: string;
+  /** 首合法裁决的完整回执（同内容重试原样返回）。 */
+  receipt?: BackgroundControlResult;
+  /** 接手预占（后续步骤使用；本步不写入）。 */
+  takeoverNewTaskId?: string;
+  takeoverState?: "reserved" | "bound" | "released";
+}
+
 interface Entry {
   readonly taskId: string;
   readonly origin: BackgroundTaskOrigin;
@@ -516,6 +655,19 @@ interface Entry {
   resultBinding?: { readonly attempt: number; readonly dispatchId: string };
   /** 会话释放后置 true：该 entry 不再接受新的 completed 引用（堵住结算与释放的竞态）。 */
   resultRevoked?: boolean;
+  /** 私有：超时挂起后的主代理裁决等待引用（绝不进 snapshot / background/* 事件 / 旧 result）。 */
+  handoffWait?: BackgroundHandoffWait;
+  /** 私有：挂起阶段镜像（suspended → resuming / closing → closed），与 handoffWait.stage 同步。 */
+  handoffStage?: BackgroundHandoffStage;
+  /** 私有：挂起时固化的有界现场摘要引用（脱敏；绝不进事件或旧 result）。 */
+  handoffPartialRef?: {
+    readonly handoffId: string;
+    readonly summary: string;
+    readonly bytes: number;
+    readonly frozenAt: number;
+  };
+  /** 私有：裁决已认领但后续动作失败后的兜底回收状态（绝不进 snapshot / background/* 事件）。 */
+  handoffReclaim?: HandoffReclaim;
   readonly lock: Mutex;
 }
 
@@ -706,6 +858,286 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     entry.pauseToken = undefined;
     entry.pauseMeta = undefined;
     entry.pauseApplied = undefined;
+  }
+
+  // ── 超时挂起后的主代理裁决等待（包内私有引用；绝不进 snapshot / background/* 事件 / 旧 result） ──
+  /** 单条挂起现场摘要的 UTF-8 字节上限（与 hub 的 partialSummary 预算对齐）。 */
+  const HANDOFF_PARTIAL_REF_MAX_BYTES = 1800;
+  /** 兜底回收：首次重试延迟（ms）；之后指数退避，上限 HANDOFF_RECLAIM_MAX_DELAY_MS。 */
+  const HANDOFF_RECLAIM_BASE_DELAY_MS = 1_000;
+  const HANDOFF_RECLAIM_MAX_DELAY_MS = 30_000;
+  /** 兜底回收调度：缺省 setTimeout + unref（不让进程因兜底定时器无法退出）；测试可注入假调度。 */
+  const scheduleHandoffReclaim: BackgroundHandoffReclaimScheduler =
+    typeof options.handoffReclaimScheduler === "function"
+      ? options.handoffReclaimScheduler
+      : (callback, delayMs) => {
+          const timer = setTimeout(() => {
+            callback();
+          }, delayMs);
+          try {
+            (timer as { unref?: () => void }).unref?.();
+          } catch {
+            /* 无 unref 的宿主不影响清理 */
+          }
+          return {
+            cancel: () => {
+              try {
+                clearTimeout(timer);
+              } catch {
+                /* 清理阶段不再抛错 */
+              }
+            },
+          };
+        };
+
+  function utf8Size(text: string): number {
+    let bytes = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) as number;
+      bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  function clipUtf8(text: string, maxBytes: number): string {
+    let bytes = 0;
+    let out = "";
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) as number;
+      const size = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (bytes + size > maxBytes) break;
+      bytes += size;
+      out += ch;
+    }
+    return out;
+  }
+
+  function clearHandoffWait(entry: Entry): void {
+    cancelHandoffReclaim(entry);
+    entry.handoffWait = undefined;
+    entry.handoffStage = undefined;
+    entry.handoffPartialRef = undefined;
+  }
+
+  /** 取消兜底回收定时器并清掉回收状态（幂等）。 */
+  function cancelHandoffReclaim(entry: Entry): void {
+    const reclaim = entry.handoffReclaim;
+    if (reclaim === undefined) return;
+    entry.handoffReclaim = undefined;
+    const timer = reclaim.timer;
+    reclaim.timer = undefined;
+    if (timer !== undefined) {
+      try {
+        timer.cancel();
+      } catch {
+        /* 清理阶段不再抛错 */
+      }
+    }
+  }
+
+  /** 当前任务侧阶段是否仍需要该类型的兜底回收（成功推进/清掉等待后即不再需要）。 */
+  function handoffReclaimNeeded(stage: BackgroundHandoffStage, kind: HandoffReclaimKind): boolean {
+    return kind === "closing" ? stage === "closing" : stage === "suspended";
+  }
+
+  /**
+   * 排一次兜底回收（幂等：已有定时器或在途回收时不重复排）。
+   * P5-a：stop 已认领但 close 未确认 → 停在 closing，主代理不重试也必须能自愈（定时重试 closeHandoff）；
+   * P5-b：非 stop 已认领但 resumeHandoff 失败 → hub suspended+verdict、任务侧仍 suspended，定时重试 resume。
+   * 两条路径都以 wait.expiresAt（二次上限）为止：到期仍未成功则按原 timeout 收口（force close + 释放挂起 run + 清任务侧等待），
+   * 不允许记录/等待永久挂住。到期前本身不会触发（见 runHandoffReclaim），所以不会干扰主代理同步重试。
+   */
+  function armHandoffReclaim(entry: Entry, handoffId: string, kind: HandoffReclaimKind): void {
+    if (disposed) return;
+    const wait = entry.handoffWait;
+    if (wait === undefined || wait.handoffId !== handoffId) return;
+    if (!handoffReclaimNeeded(wait.stage, kind)) return;
+    let reclaim = entry.handoffReclaim;
+    if (reclaim === undefined || reclaim.handoffId !== handoffId || reclaim.kind !== kind) {
+      cancelHandoffReclaim(entry);
+      reclaim = { handoffId, kind, attempts: 0 };
+      entry.handoffReclaim = reclaim;
+    }
+    if (reclaim.timer !== undefined || reclaim.inFlight === true) return;
+    const delayMs = Math.min(HANDOFF_RECLAIM_MAX_DELAY_MS, HANDOFF_RECLAIM_BASE_DELAY_MS * 2 ** Math.min(reclaim.attempts, 6));
+    reclaim.attempts += 1;
+    const armed = reclaim;
+    const timer = scheduleHandoffReclaim(() => {
+      if (entry.handoffReclaim !== armed) return;
+      armed.timer = undefined;
+      void runHandoffReclaim(entry, armed).catch(() => {
+        /* 兜底回收失败不产生无主拒绝；runHandoffReclaim 内部已按需重排下一轮或到期收口 */
+      });
+    }, delayMs);
+    // 假调度器可能同步触发回调并已完成回收（entry.handoffReclaim 已不是 armed）：此时不写回旧句柄。
+    if (entry.handoffReclaim === armed && armed.timer === undefined) armed.timer = timer;
+  }
+
+  /**
+   * 兜底回收到期/重试主体。成功：
+   * - closing：hub closed → 任务侧 stage closed、releaseSuspendedRun(verdict-stop)、刷新保存的成功回执（同内容重放可回成功）；
+   * - resuming：hub resuming → 任务侧 stage resuming（此后由重派 bind 收口；不篡改 hub 阶段、不再发控制事件）。
+   * 失败：未到期 → 指数退避再排；已到期（now() >= wait.expiresAt）→ 按原 timeout 收口：
+   * force closeHandoff（保留有界现场）、releaseSuspendedRun、清任务侧 handoffWait，绝不永久占住。
+   * 全程不发 background/control 事件（首发 accepted→rejected 是历史，这里只是内部自愈）。
+   */
+  async function runHandoffReclaim(entry: Entry, reclaim: HandoffReclaim): Promise<void> {
+    if (disposed || entry.handoffReclaim !== reclaim || reclaim.inFlight === true) return;
+    const wait = entry.handoffWait;
+    if (wait === undefined || wait.handoffId !== reclaim.handoffId || !handoffReclaimNeeded(wait.stage, reclaim.kind)) {
+      cancelHandoffReclaim(entry);
+      return;
+    }
+    const hub = resolveHandoffHub();
+    reclaim.inFlight = true;
+    let reschedule = false;
+    try {
+      if (hub === undefined) {
+        reschedule = true;
+      } else if (wait.expiresAt !== undefined && now() >= wait.expiresAt) {
+        // 二次上限到期仍未成功：按原 timeout 收口，释放挂起 run、清任务侧等待（hub 记录保留有界现场）。
+        let closedOk = false;
+        try {
+          const closed = await hub.closeHandoff(reclaim.handoffId, {
+            force: true,
+            reason: "等待裁决到期（二次上限），按原 timeout 收口；保留有界现场",
+          });
+          closedOk = closed.ok === true;
+        } catch {
+          closedOk = false;
+        }
+        await entry.lock(() => {
+          if (disposed || entry.handoffReclaim !== reclaim) return;
+          const w = entry.handoffWait;
+          if (w === undefined || w.handoffId !== reclaim.handoffId) return;
+          cancelHandoffReclaim(entry);
+          clearHandoffWait(entry);
+          try {
+            releaseSuspendedRun(reclaim.handoffId, closedOk && reclaim.kind === "closing" ? "verdict-stop" : "verdict-expired");
+          } catch {
+            /* 已释放 */
+          }
+        });
+        return;
+      } else if (reclaim.kind === "closing") {
+        let closedOk = false;
+        try {
+          const closed = await hub.closeHandoff(reclaim.handoffId, { force: true, reason: "主代理裁决停止" });
+          closedOk = closed.ok === true;
+        } catch {
+          closedOk = false;
+        }
+        if (closedOk) {
+          await entry.lock(() => {
+            if (disposed || entry.handoffReclaim !== reclaim) return;
+            const w = entry.handoffWait;
+            if (w === undefined || w.handoffId !== reclaim.handoffId) return;
+            setHandoffStage(entry, "closed");
+            try {
+              releaseSuspendedRun(reclaim.handoffId, "verdict-stop");
+            } catch {
+              /* 已释放 */
+            }
+            // 刷新保存的成功回执（同内容重放直接回成功；首发 accepted→rejected 不追加事件）。
+            const prev = w.receipt;
+            w.receipt = {
+              ok: true,
+              action: "steer",
+              taskId: entry.taskId,
+              controlId: w.controlId ?? prev?.controlId ?? "",
+              state: entry.state,
+              directionVersion: entry.directionVersion,
+              handoffId: reclaim.handoffId,
+              verdict: "stop",
+              verdictStatus: prev?.verdictStatus === "replayed" ? "replayed" : "claimed",
+              handoffStage: "closed",
+            };
+            cancelHandoffReclaim(entry);
+          });
+          return;
+        }
+        reschedule = true;
+      } else {
+        // P5-b：重试 resumeHandoff。先看台账现状，避免与其它路径并发推进。
+        const rec = hub.getRecord(reclaim.handoffId);
+        if (rec !== undefined && rec.phase === "resuming") {
+          await entry.lock(() => {
+            if (disposed || entry.handoffReclaim !== reclaim) return;
+            const w = entry.handoffWait;
+            if (w === undefined || w.handoffId !== reclaim.handoffId) return;
+            setHandoffStage(entry, "resuming");
+            cancelHandoffReclaim(entry);
+          });
+          return;
+        }
+        if (rec !== undefined && rec.phase === "closed") {
+          await entry.lock(() => {
+            if (disposed || entry.handoffReclaim !== reclaim) return;
+            const w = entry.handoffWait;
+            if (w === undefined || w.handoffId !== reclaim.handoffId) return;
+            setHandoffStage(entry, "closed");
+            try {
+              releaseSuspendedRun(reclaim.handoffId, "verdict-stop");
+            } catch {
+              /* 已释放 */
+            }
+            cancelHandoffReclaim(entry);
+          });
+          return;
+        }
+        if (rec !== undefined && rec.phase === "suspended") {
+          const resumed = hub.resumeHandoff(reclaim.handoffId);
+          if (resumed.ok === true) {
+            await entry.lock(() => {
+              if (disposed || entry.handoffReclaim !== reclaim) return;
+              const w = entry.handoffWait;
+              if (w === undefined || w.handoffId !== reclaim.handoffId) return;
+              setHandoffStage(entry, "resuming");
+              cancelHandoffReclaim(entry);
+            });
+            return;
+          }
+        }
+        reschedule = true;
+      }
+    } finally {
+      reclaim.inFlight = false;
+    }
+    if (reschedule) armHandoffReclaim(entry, reclaim.handoffId, reclaim.kind);
+  }
+
+  function setHandoffStage(entry: Entry, stage: BackgroundHandoffStage): void {
+    if (entry.handoffWait === undefined) return;
+    entry.handoffWait.stage = stage;
+    entry.handoffStage = stage;
+  }
+
+  function handoffWaitView(entry: Entry): BackgroundHandoffWaitView | undefined {
+    const wait = entry.handoffWait;
+    if (wait === undefined) return undefined;
+    const partial = entry.handoffPartialRef;
+    return Object.freeze({
+      taskId: wait.taskId,
+      handoffId: wait.handoffId,
+      ownerSessionId: wait.ownerSessionId,
+      ...(wait.runId === undefined ? {} : { runId: wait.runId }),
+      ...(wait.expiresAt === undefined ? {} : { expiresAt: wait.expiresAt }),
+      stage: wait.stage,
+      ...(wait.verdict === undefined ? {} : { verdict: wait.verdict }),
+      ...(wait.verdictText === undefined ? {} : { verdictText: wait.verdictText }),
+      ...(wait.controlId === undefined ? {} : { controlId: wait.controlId }),
+      ...(partial === undefined ? {} : { partialSummary: partial.summary, partialSummaryBytes: partial.bytes }),
+      ...(wait.takeoverNewTaskId === undefined ? {} : { takeoverNewTaskId: wait.takeoverNewTaskId }),
+      ...(wait.takeoverState === undefined ? {} : { takeoverState: wait.takeoverState }),
+    });
+  }
+
+  /** 交接协调器（hub 台账）：无/版本不符返回 undefined（裁决 steer 明确拒绝，不走旧路）。 */
+  function resolveHandoffHub(): BackgroundHandoffHub | undefined {
+    const candidate: any = resolveService(COHUB_BACKGROUND_HANDOFF_SERVICE);
+    if (candidate === null || candidate === undefined) return undefined;
+    if (typeof candidate.claimVerdict !== "function" || typeof candidate.closeHandoff !== "function") return undefined;
+    return candidate as BackgroundHandoffHub;
   }
 
   /** 取消/结算/换 attempt/会话释放/卸载：清除登记并解除闸门等待（绝不留下挂起 Promise）。 */
@@ -1579,6 +2011,85 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return slice;
   }
 
+  // ── 超时挂起后的主代理裁决通道（第 1–2 步）：挂起登记 + 只读视图 ────────────────
+
+  /**
+   * 在超时原位置（先停旧轮 / 写终态之前或之后皆可）登记「本轮交接等待主代理裁决」。
+   * 只做包内私有引用登记：不改 state / terminal / resultRef / directionVersion / updatedAt，
+   * 不发任何 background/* 事件（新字段永不进事件或快照）。仅任务 owner 可登记；同 handoffId 幂等。
+   */
+  async function suspendForHandoff(input: BackgroundHandoffSuspendInput): Promise<BackgroundHandoffSuspendResult> {
+    const taskId = typeof input?.taskId === "string" ? input.taskId : "";
+    const actor = typeof input?.actorSessionId === "string" ? input.actorSessionId : "";
+    const handoffId = typeof input?.handoffId === "string" ? input.handoffId.trim() : "";
+    const entry = entries.get(taskId);
+    if (entry === undefined) {
+      return { ok: false, reason: "not-found", ...(handoffId.length > 0 ? { handoffId } : {}), taskId };
+    }
+    return await entry.lock((): BackgroundHandoffSuspendResult => {
+      if (disposed) return { ok: false, reason: "invalid-state", ...(handoffId.length > 0 ? { handoffId } : {}), taskId };
+      if (handoffId.length === 0 || actor.length === 0 || actor !== entry.ownerSessionId) {
+        return { ok: false, reason: "unauthorized", ...(handoffId.length > 0 ? { handoffId } : {}), taskId };
+      }
+      const existing = entry.handoffWait;
+      if (existing !== undefined) {
+        if (existing.handoffId === handoffId) {
+          const view = handoffWaitView(entry);
+          return { ok: true, reason: "already-suspended", handoffId, taskId, ...(view === undefined ? {} : { wait: view }) };
+        }
+        return { ok: false, reason: "conflict", handoffId, taskId, wait: handoffWaitView(entry) };
+      }
+      // 只有未终态（尚在收口）或已按 timeout 结算的任务可登记挂起等待；其它终态一律拒绝（不回滚已结算结果）。
+      if (entry.terminal !== undefined && entry.terminal !== "timeout") {
+        return { ok: false, reason: "invalid-state", handoffId, taskId };
+      }
+      const runId = nonEmpty(input.runId) ? input.runId : nonEmpty(entry.runId) ? entry.runId : undefined;
+      const frozen: BackgroundHandoffWait = {
+        handoffId,
+        ownerSessionId: entry.ownerSessionId,
+        taskId: entry.taskId,
+        ...(runId === undefined ? {} : { runId }),
+        ...(typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt) ? { expiresAt: input.expiresAt } : {}),
+        stage: "suspended",
+      };
+      entry.handoffWait = frozen;
+      entry.handoffStage = "suspended";
+      // 现场摘要（若提供）按 UTF-8 字节截断固化，只存在包内私有引用里（绝不进事件、不进旧 result）。
+      const partialText = typeof input.partialSummary === "string" ? input.partialSummary : "";
+      const summary = clipUtf8(partialText, HANDOFF_PARTIAL_REF_MAX_BYTES);
+      entry.handoffPartialRef = { handoffId, summary, bytes: utf8Size(summary), frozenAt: now() };
+      const view = handoffWaitView(entry);
+      return { ok: true, reason: "suspended", handoffId, taskId, ...(view === undefined ? {} : { wait: view }) };
+    });
+  }
+
+  /** 只读副本：任务当前的挂起/裁决等待引用（供后续步骤核对 owner/裁决/预占；无则 undefined）。 */
+  function getHandoffWait(taskId: string): BackgroundHandoffWaitView | undefined {
+    const entry = entries.get(typeof taskId === "string" ? taskId : "");
+    if (entry === undefined) return undefined;
+    return handoffWaitView(entry);
+  }
+
+  /** 接手重派已绑定（bindTakeover bound）：任务侧等待阶段由 resuming 推进到 closed（记录可回收）。 */
+  function closeHandoffWait(taskId: string, handoffId: string): boolean {
+    const entry = entries.get(typeof taskId === "string" ? taskId : "");
+    if (entry === undefined) return false;
+    const wait = entry.handoffWait;
+    if (wait === undefined || wait.handoffId !== handoffId) return false;
+    if (wait.stage !== "closed") setHandoffStage(entry, "closed");
+    return true;
+  }
+
+  /** 二次上限到期收口：任务侧挂起等待引用整体清理（不残留在终态记录上）。 */
+  function expireHandoffWait(taskId: string, handoffId: string): boolean {
+    const entry = entries.get(typeof taskId === "string" ? taskId : "");
+    if (entry === undefined) return false;
+    const wait = entry.handoffWait;
+    if (wait === undefined || wait.handoffId !== handoffId) return false;
+    clearHandoffWait(entry);
+    return true;
+  }
+
   // ── 控制 API ────────────────────────────────────────────────────────────────
 
   /**
@@ -1605,6 +2116,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   }
 
   async function steerInner(input: BackgroundSteerInput): Promise<BackgroundControlResult> {
+    // 裁决分流：handoffId / verdict / verdictText 任一出现即走主代理裁决通道（action 仍是 "steer"）；
+    // 普通 steer 三字段全缺省 → 旧路径与终态语义（TERMINAL = 消息可能已送达、仅结果作废）完全不变。
+    if (input !== null && input !== undefined && (input.handoffId !== undefined || input.verdict !== undefined || input.verdictText !== undefined)) {
+      return await steerVerdictInner(input);
+    }
     const controlId = nextId("bgc", now());
     const action: BackgroundControlAction = "steer";
     const taskId = typeof input?.taskId === "string" ? input.taskId : "";
@@ -1641,6 +2157,14 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         };
       };
       if (actor !== entry.ownerSessionId) return deny("UNAUTHORIZED", "控制指令只能由任务 owner 会话发出");
+      // 超时挂起后的裁决等待：等待裁决期间拒普通 steer（提示改带 handoffId + verdict）；已认领后旧轮同样不再接受普通 steer。
+      if (entry.handoffWait !== undefined) {
+        const wait = entry.handoffWait;
+        if (wait.verdict === undefined) {
+          return deny("TERMINAL", "任务已超时挂起，等待主代理裁决（handoffId=" + wait.handoffId + "）；等待裁决期间不接受普通 steer，请带 handoffId + verdict 裁决");
+        }
+        return deny("TERMINAL", "交接已进入裁决收口（handoffId=" + wait.handoffId + "，verdict=" + wait.verdict + "，stage=" + wait.stage + "）；旧轮不再接受普通 steer");
+      }
       if (entry.terminal !== undefined) return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
       const denial = backgroundControlDenial(nativeReport(), "steer");
       if (denial !== undefined) return deny("CAPABILITY_UNAVAILABLE", denial.reason, { capability: denial.capability, fallback: denial.fallback });
@@ -1713,6 +2237,199 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion,
         ...(messageId === undefined ? {} : { messageId }),
       };
+    });
+  }
+
+  /**
+   * 带裁决的 steer（超时挂起后主代理裁决通道）：仍走现有 steer 动作与既有拒绝码，不新增 action / state / 终态 / 拒绝码；
+   * 普通 steer 的投递、directionVersion 递增与「消息可能已送达、仅结果作废」终态语义完全不经过这里。
+   *
+   * 锁内：身份校验 → 裁决参数归一 → 挂起引用核对 → 首合法裁决认领（hub.claimVerdict 同步纯内存）或同内容重放；
+   * 锁外：只有 stop 需要等待 hub.closeHandoff(force) 的停止确认；未确认停在 closing（待核实），绝不冒充已停。
+   */
+  async function steerVerdictInner(input: BackgroundSteerInput): Promise<BackgroundControlResult> {
+    const controlId = nextId("bgc", now());
+    const action: BackgroundControlAction = "steer";
+    const taskId = typeof input?.taskId === "string" ? input.taskId : "";
+    const actor = typeof input?.actorSessionId === "string" ? input.actorSessionId : "";
+    const entry = entries.get(taskId);
+    if (entry === undefined) {
+      return { ok: false, action, taskId, controlId, code: "NOT_FOUND", reason: "未找到后台任务：" + taskId };
+    }
+    type ClaimPhase =
+      | { readonly kind: "done"; readonly result: BackgroundControlResult }
+      | {
+          readonly kind: "close";
+          readonly handoffId: string;
+          readonly hub: BackgroundHandoffHub;
+          readonly verdictStatus: "claimed" | "replayed";
+          readonly retry: boolean;
+        };
+    const phase = await entry.lock((): ClaimPhase => {
+      /** 先 accepted 再 rejected（同一 controlId）——与普通 steer 的 deny 一致。 */
+      const deny = (code: BackgroundControlRejectCode, reason: string): ClaimPhase => {
+        emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
+        emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message: reason, directionVersion: entry.directionVersion });
+        return {
+          kind: "done",
+          result: { ok: false, action, taskId, controlId, code, reason, state: entry.state, directionVersion: entry.directionVersion },
+        };
+      };
+      if (entry.jobId === undefined) {
+        return { kind: "done", result: { ok: false, action, taskId, controlId, code: "INVALID_STATE", reason: "任务尚未提交（无 jobId），无法接受主代理裁决", state: entry.state } };
+      }
+      if (actor.length === 0) {
+        return { kind: "done", result: { ok: false, action, taskId, controlId, code: "UNAUTHORIZED", reason: "缺少 actorSessionId", state: entry.state } };
+      }
+      if (actor !== entry.ownerSessionId) return deny("UNAUTHORIZED", "控制指令只能由任务 owner 会话发出");
+      const handoffId = typeof input.handoffId === "string" ? input.handoffId.trim() : "";
+      if (handoffId.length === 0) return deny("CONFLICT", "裁决 steer 需要非空 handoffId");
+      const normalized = normalizeHandoffVerdict(input.verdict, input.verdictText);
+      if (!normalized.ok) return deny("CONFLICT", normalized.reason);
+      const wait = entry.handoffWait;
+      if (wait === undefined) {
+        if (entry.terminal !== undefined) {
+          return deny("TERMINAL", "任务已终态（" + entry.terminal + "），没有等待裁决的挂起交接，不回滚已结算结果");
+        }
+        return deny("INVALID_STATE", "当前没有等待主代理裁决的挂起交接（需先由超时挂起登记）");
+      }
+      if (wait.handoffId !== handoffId) {
+        return deny("CONFLICT", "裁决 handoffId 与任务当前挂起的交接不一致（当前 handoffId=" + wait.handoffId + "）");
+      }
+      const requestedText = normalized.verdictText;
+      if (wait.verdict !== undefined) {
+        // 首合法裁决生效：同内容重试原样回原回执（零事件）；异内容冲突且无副作用。
+        const sameContent = wait.verdict === normalized.verdict && (wait.verdictText ?? "") === (requestedText ?? "");
+        if (!sameContent) {
+          return deny("CONFLICT", "首合法裁决已生效（verdict=" + wait.verdict + "），不得改写为 " + normalized.verdict);
+        }
+        const saved = wait.receipt;
+        if (normalized.verdict !== "stop") {
+          if (saved !== undefined) return { kind: "done", result: saved };
+          return {
+            kind: "done",
+            result: {
+              ok: true, action, taskId, controlId: wait.controlId ?? controlId, state: entry.state, directionVersion: entry.directionVersion,
+              handoffId, verdict: wait.verdict, verdictStatus: "replayed", handoffStage: "resuming",
+              ...(wait.verdictText === undefined ? {} : { verdictText: wait.verdictText }),
+            },
+          };
+        }
+        if (wait.stage === "closed" && saved !== undefined && saved.ok === true) return { kind: "done", result: saved };
+        // stop 已认领但停止未确认：同内容重试再次向 hub 核实停止（closeHandoff 幂等），未确认前绝不冒充已停。
+        const hub = resolveHandoffHub();
+        if (hub === undefined) return deny("CONFLICT", "未接入交接协调器（" + COHUB_BACKGROUND_HANDOFF_SERVICE + "），无法核实停止");
+        return { kind: "close", handoffId, hub, verdictStatus: "replayed", retry: true };
+      }
+      const hub = resolveHandoffHub();
+      if (hub === undefined) return deny("CONFLICT", "未接入交接协调器（" + COHUB_BACKGROUND_HANDOFF_SERVICE + "），无法认领主代理裁决");
+      emitControl(entry, { controlId, action, stage: "accepted", actorSessionId: actor, directionVersion: entry.directionVersion });
+      const runId = wait.runId ?? entry.runId;
+      // hub.claimVerdict 是同步纯内存的原子认领（owner + taskId + runId + handoffId 四元组），在 entry 锁内调用不留竞态窗口。
+      const claimed = hub.claimVerdict({
+        handoffId,
+        ownerSessionId: actor,
+        taskId,
+        ...(runId === undefined ? {} : { runId }),
+        verdict: normalized.verdict,
+        ...(requestedText === undefined ? {} : { verdictText: requestedText }),
+        controlId,
+      });
+      if (!claimed.ok || (claimed.status !== "claimed" && claimed.status !== "replayed")) {
+        const rawCode = claimed.code;
+        const code: BackgroundControlRejectCode =
+          rawCode !== undefined && (BACKGROUND_CONTROL_REJECT_CODES as readonly string[]).includes(rawCode)
+            ? (rawCode as BackgroundControlRejectCode)
+            : "CONFLICT";
+        const reason = claimed.reason ?? "主代理裁决认领被拒（" + claimed.status + "）";
+        // accepted 已在 hub.claimVerdict 之前发出（上面那一行 emitControl）：这里只补 rejected，
+        // 同一 controlId 保持「accepted → rejected」恰两条（不能再走 deny()，否则会重复 accepted）。
+        emitControl(entry, { controlId, action, stage: "rejected", actorSessionId: actor, code, message: reason, directionVersion: entry.directionVersion });
+        return {
+          kind: "done",
+          result: { ok: false, action, taskId, controlId, code, reason, state: entry.state, directionVersion: entry.directionVersion },
+        };
+      }
+      const receiptControlId = claimed.receipt !== undefined && nonEmpty(claimed.receipt.controlId) ? claimed.receipt.controlId : controlId;
+      const verdict = claimed.verdict ?? normalized.verdict;
+      const verdictText = claimed.receipt !== undefined && claimed.receipt.verdictText !== undefined ? claimed.receipt.verdictText : requestedText;
+      const verdictStatus: "claimed" | "replayed" = claimed.status;
+      wait.verdict = verdict;
+      if (verdictText !== undefined) wait.verdictText = verdictText;
+      wait.controlId = receiptControlId;
+      if (verdict === "stop") {
+        return { kind: "close", handoffId, hub, verdictStatus, retry: false };
+      }
+      // 第 3 项：裁决生效 → hub 台账 phase 同步推进（suspended → resuming）；claimVerdict 本身不改 phase
+      // （冻结契约），由任务层在认领成功后推进，否则记录永停 suspended 占满 256 容量后拒建新交接。
+      const resumed = hub.resumeHandoff(handoffId);
+      if (resumed.ok !== true) {
+        const reason = "裁决已认领，但交接台账未能进入 resuming（" + String(resumed.reason ?? "unknown") + "）；不冒充可续跑";
+        emitControl(entry, { controlId: receiptControlId, action, stage: "rejected", actorSessionId: actor, code: "CONFLICT", message: reason, directionVersion: entry.directionVersion });
+        // P5-b：verdict 已写入但 resumeHandoff 失败 → 任务侧仍 suspended、hub suspended+verdict（到期守卫的
+        // unclaimedSuspended / orphanResuming 都不覆盖）→ 排兜底回收：定时重试 resume，到期仍未成功则按原 timeout 收口。
+        armHandoffReclaim(entry, handoffId, "resuming");
+        return {
+          kind: "done",
+          result: { ok: false, action, taskId, controlId: receiptControlId, code: "CONFLICT", reason, state: entry.state, directionVersion: entry.directionVersion, handoffId, verdict, verdictStatus },
+        };
+      }
+      // continue / redirect / guide：认领即生效，进入 resuming（受管新子代理重派由后续步骤的 delegate_batch(fromHandoffId) 完成）。
+      setHandoffStage(entry, "resuming");
+      const receipt: BackgroundControlResult = {
+        ok: true, action, taskId, controlId: receiptControlId, state: entry.state, directionVersion: entry.directionVersion,
+        handoffId, verdict, verdictStatus, handoffStage: "resuming",
+        ...(verdictText === undefined ? {} : { verdictText }),
+      };
+      wait.receipt = receipt;
+      emitControl(entry, { controlId: receiptControlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
+      return { kind: "done", result: receipt };
+    });
+    if (phase.kind === "done") return phase.result;
+
+    // 锁外等待 stop 的停止确认：只有 hub.closeHandoff(force) 成功才算已停；没有子会话 / 端口缺失时 hub 自己会给出明确结果。
+    let closeOutcome: { readonly ok: boolean; readonly reason?: string };
+    try {
+      const closed = await phase.hub.closeHandoff(phase.handoffId, { force: true, reason: "主代理裁决停止" });
+      closeOutcome = closed.ok === true ? { ok: true } : { ok: false, reason: closed.reason ?? "close-failed" };
+    } catch (error) {
+      closeOutcome = { ok: false, reason: describeError(error) };
+    }
+    return await entry.lock((): BackgroundControlResult => {
+      const wait = entry.handoffWait;
+      const receiptControlId = wait !== undefined && nonEmpty(wait.controlId) ? wait.controlId : controlId;
+      if (closeOutcome.ok) {
+        if (wait !== undefined) setHandoffStage(entry, "closed");
+        // 第 4 项：stop 裁决已确认停止 → 释放挂起期间保留的旧 run（Activation / inbox），不泄漏。
+        try { releaseSuspendedRun(phase.handoffId, "verdict-stop"); } catch { /* 已释放 */ }
+        const receipt: BackgroundControlResult = {
+          ok: true, action, taskId, controlId: receiptControlId, state: entry.state, directionVersion: entry.directionVersion,
+          handoffId: phase.handoffId, verdict: "stop", verdictStatus: phase.verdictStatus, handoffStage: "closed",
+        };
+        if (wait !== undefined) wait.receipt = receipt;
+        // 已确认停止：撤销可能还在排队的兜底回收（同内容重试成功时之前那轮失败排的定时器不再需要）。
+        cancelHandoffReclaim(entry);
+        if (!phase.retry) {
+          emitControl(entry, { controlId: receiptControlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
+        }
+        return receipt;
+      }
+      // 停止未确认：停在 closing（待核实），保留有界现场，绝不冒充已停；同内容重试可再次核实。
+      if (wait !== undefined) setHandoffStage(entry, "closing");
+      const reason =
+        "主代理裁决 stop 已认领，但停止未确认（待核实）：" + (closeOutcome.reason ?? "close-failed") + "；不冒充已停，有界现场保留";
+      const receipt: BackgroundControlResult = {
+        ok: false, action, taskId, controlId: receiptControlId, code: "CONFLICT", reason, state: entry.state, directionVersion: entry.directionVersion,
+        handoffId: phase.handoffId, verdict: "stop", verdictStatus: phase.verdictStatus, handoffStage: "closing",
+      };
+      if (wait !== undefined) wait.receipt = receipt;
+      // P5-a：stop 已认领但 close 失败 → 停在 closing，不能只靠主代理同内容重试；
+      // 排兜底回收：定时重试 closeHandoff（成功则 closed + 释放挂起 run），到期仍未确认则按原 timeout 收口。
+      armHandoffReclaim(entry, phase.handoffId, "closing");
+      if (!phase.retry) {
+        emitControl(entry, { controlId: receiptControlId, action, stage: "rejected", actorSessionId: actor, code: "CONFLICT", message: reason, directionVersion: entry.directionVersion });
+      }
+      return receipt;
     });
   }
 
@@ -1818,7 +2535,11 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         };
       };
       if (actor !== entry.ownerSessionId) return deny("UNAUTHORIZED", "控制指令只能由任务 owner 会话发出");
-      if (entry.terminal !== undefined) return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      if (entry.terminal !== undefined) {
+        // 取消沿用原语义（已终态仍 TERMINAL，不回滚已结算结果）：挂起等待随之清理，不残留在终态记录上。
+        if (entry.handoffWait !== undefined) clearHandoffWait(entry);
+        return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      }
       const handler = entry.requestCancel;
       const jobsService: any = resolveService("jobs");
       const canKill = typeof jobsService?.kill === "function";
@@ -1908,6 +2629,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         if (resolution.kind === "resolved") {
           entry.cancelFailed = undefined;
           finalizeTerminal(entry, { state: resolution.state, reason: "cancel: job already finished（" + resolution.state + "）" });
+          // 任务已按实际终态结算：挂起等待不再保留（取消成功路径同样清理）。
+          if (entry.handoffWait !== undefined) clearHandoffWait(entry);
           return reject("CONFLICT", "取消失败：job 已结束（already-finished），已按实际终态 " + resolution.state + " 结算，未取消");
         }
         // 拿不到实际终态：按实际错误保守处理——不结算终态，记 cancelFailed，保留 interrupting，
@@ -1932,6 +2655,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       // 消费方按 accepted → applied → terminal 读事件；先发 terminal 会把迟到的 applied 当越序。
       emitControl(entry, { controlId, action, stage: "applied", actorSessionId: actor, directionVersion: entry.directionVersion });
       finalizeTerminal(entry, { state: "cancelled", reason, stopReason: "control-cancel" });
+      // 取消成功：清掉超时挂起的裁决等待引用（已终态记录不再持有挂起/裁决/现场摘要）。
+      if (entry.handoffWait !== undefined) clearHandoffWait(entry);
       return { ok: true, action, taskId, controlId, state: entry.state, directionVersion: entry.directionVersion };
     });
   }
@@ -1976,7 +2701,16 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
         };
       };
       if (actor !== entry.ownerSessionId) return deny("UNAUTHORIZED", "控制指令只能由任务 owner 会话发出");
-      if (entry.terminal !== undefined) return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      if (entry.terminal !== undefined) {
+        const wait = entry.handoffWait;
+        if (wait !== undefined && wait.stage !== "closed") {
+          return deny(
+            "TERMINAL",
+            "任务已超时挂起（" + entry.terminal + "），等待主代理裁决（handoffId=" + wait.handoffId + "）；等待裁决期间不接受 " + action + "，不回滚已结算结果",
+          );
+        }
+        return deny("TERMINAL", "任务已终态（" + entry.terminal + "），不回滚已结算结果");
+      }
       // ── 可选：步骤边界原地暂停（rc.4 同一活子会话；仅显式 stepPause.enabled 后启用） ──
       // 不篡改原生探针；未显式接入时走下面完全不变的原生门控 + hostAdapters 路径。
       if (stepPauseEnabled && pauseGate !== undefined) {
@@ -2219,6 +2953,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     if (releaseOptions.purgeTerminal === true) {
       for (const entry of [...entries.values()]) {
         if (entry.ownerSessionId === owner && entry.terminal !== undefined) {
+          cancelHandoffReclaim(entry);
           entries.delete(entry.taskId);
           terminalOrder.delete(entry.taskId);
         }
@@ -2256,6 +2991,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     pauseGate?.cancelAll("disposed");
     for (const entry of entries.values()) {
       clearPauseFields(entry);
+      cancelHandoffReclaim(entry);
       entry.resultRevoked = true;
       clearResultRef(entry);
       const handler = entry.requestCancel;
@@ -2290,6 +3026,10 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     findByJobId,
     list,
     readResult,
+    suspendForHandoff,
+    getHandoffWait,
+    closeHandoffWait,
+    expireHandoffWait,
     steer,
     cancel,
     pause,

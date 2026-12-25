@@ -25,6 +25,15 @@ import type { SkillRouteConfig } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { getFallbackBackgroundRegistry, resolveBackgroundPublisher } from "../src/background-tasks.ts";
 import { COHUB_LIFECYCLE_SERVICE } from "../src/lifecycle.ts";
+import { COHUB_BACKGROUND_HANDOFF_SERVICE } from "../src/background-handoff.ts";
+import {
+  BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS,
+  BACKGROUND_HANDOFF_NOTICE_MAX_RETAINED,
+  BACKGROUND_HANDOFF_NOTICE_RETENTION_MS,
+  BACKGROUND_HANDOFF_NOTICE_RETRY_INTERVAL_MS,
+  BACKGROUND_HANDOFF_NOTICE_RETRY_MAX_INTERVAL_MS,
+  COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE,
+} from "../src/background-notice.ts";
 import {
   COHUB_ROUTE_RECEIPTS_SERVICE,
   RouteReceiptLedger,
@@ -557,6 +566,89 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && changelog018.includes("不再要求传 `background`")
     && changelog018.includes("不轮询") && changelog018.includes("不建议 `wait: true`")
     && readme.includes("后台通知仅台账") && changelog.includes("通知中继本版只做台账"));
+}
+
+// ───────────────────────── D. 裁决通道第 4 步：交接协调器接线（index.ts）+ M3 有界重试 ─────────────────────────
+group("D0. 服务名常量与 M3 有界重试默认策略（直接校验模块导出）");
+{
+  check("D0.1 交接协调器服务名常量恰为 cohubBackgroundHandoff（主代理发带裁决 steer 时按此名解析）",
+    COHUB_BACKGROUND_HANDOFF_SERVICE === "cohubBackgroundHandoff", COHUB_BACKGROUND_HANDOFF_SERVICE);
+  // 两个服务名常量都是字面量类型：「互不相同」是这里要守的契约（防两服务名被改成同一个），
+  // 但 TS 会把两个字面量类型的直接比较判为无重叠（TS2367）；先各自拓宽为 string 再比较，运行期断言不变。
+  const hubServiceName: string = COHUB_BACKGROUND_HANDOFF_SERVICE;
+  const noticesServiceName: string = COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE;
+  check("D0.2 私有交接通知服务名仍独立为 cohubBackgroundHandoffNotices（未与交接 hub 服务名混用）",
+    noticesServiceName === "cohubBackgroundHandoffNotices"
+    && noticesServiceName !== hubServiceName,
+    COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE);
+  check("D0.3 M3 默认策略有界：最多 5 次尝试（含首次）/ 自首次失败起保留 15min / 退避 2s 起封顶 30s / 滞留区 64 条",
+    BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS === 5
+    && BACKGROUND_HANDOFF_NOTICE_RETENTION_MS === 900_000
+    && BACKGROUND_HANDOFF_NOTICE_RETRY_INTERVAL_MS === 2_000
+    && BACKGROUND_HANDOFF_NOTICE_RETRY_MAX_INTERVAL_MS === 30_000
+    && BACKGROUND_HANDOFF_NOTICE_MAX_RETAINED === 64,
+    { BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS, BACKGROUND_HANDOFF_NOTICE_RETENTION_MS });
+}
+
+group("D. index.ts 交接协调器接线（provide / 订阅 / lifecycle / 卸载清理）与 M3 重试接线源码断言");
+{
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(path.join(here, "../src/index.ts"), "utf8");
+  check("D1 从 background-handoff 导入服务名常量 COHUB_BACKGROUND_HANDOFF_SERVICE 及创建/投递/事件转换函数",
+    /import \{[\s\S]*?COHUB_BACKGROUND_HANDOFF_SERVICE,[\s\S]*?createCohubBackgroundHandoffHub,[\s\S]*?deliverBackgroundHandoffNotice,[\s\S]*?handoffEventToNoticeInput,[\s\S]*?type BackgroundHandoffHub,[\s\S]*?\} from "\.\/background-handoff\.ts";/.test(source));
+  check("D2 交接 hub 由 createCohubBackgroundHandoffHub(ctx, ...) 创建，并以服务名常量 COHUB_BACKGROUND_HANDOFF_SERVICE 对外 provide（不是字面量、不是其他名字）",
+    source.includes("backgroundHandoffHub = createCohubBackgroundHandoffHub(ctx, {")
+    && source.includes("if (typeof ctx.provide === \"function\") ctx.provide(COHUB_BACKGROUND_HANDOFF_SERVICE, backgroundHandoffHub);")
+    && !source.includes("ctx.provide(\"cohubBackgroundHandoff\"")
+    && !source.includes("ctx.provide('cohubBackgroundHandoff'"));
+  check("D3 私有交接通知 notifier 仍以 COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE provide，deliver 走 deliverBackgroundHandoffNotice(ctx, notice)（owner 私有 inbox）",
+    source.includes("ctx.provide(COHUB_BACKGROUND_HANDOFF_NOTICES_SERVICE, backgroundHandoffNotifier)")
+    && /deliver: \(notice\) => \{\s+deliverBackgroundHandoffNotice\(ctx, notice\);\s+\},/.test(source));
+  const effectMatch = /const hub = backgroundHandoffHub;([\s\S]*?)\}, "cohub: background-handoff"\);/.exec(source);
+  const body = effectMatch?.[1] ?? "";
+  check("D4 订阅交接事件：hub.subscribe → handoffEventToNoticeInput(event, { summaryBytes: DEFAULT_BACKGROUND_HANDOFF_NOTICE_BYTES }) → notifier.notify；无 owner 的输入不入账",
+    body.includes("hub.subscribe((event) => {")
+    && body.includes("const input = handoffEventToNoticeInput(event, { summaryBytes: DEFAULT_BACKGROUND_HANDOFF_NOTICE_BYTES });")
+    && body.includes("if (input !== undefined) backgroundHandoffNotifier.notify(input);"),
+    body);
+  check("D5 lifecycle 绑定：lifecycle.subscribeBackground 的返回值作为退订函数保存（offBackground），事件转 hub.observeBackgroundEvent",
+    body.includes("const offBackground = lifecycle.subscribeBackground((event) => {")
+    && body.includes("hub?.observeBackgroundEvent(event);"),
+    body);
+  check("D6 会话观察绑定：ctx.on(\"session/event\", ...) 的返回值作为退订函数保存（offSession），事件转 hub.observeSessionEvent(session?.id, event)",
+    body.includes("const offSession = typeof ctx.on === \"function\"")
+    && body.includes("? ctx.on(\"session/event\", (session: any, event: any) => {")
+    && body.includes("hub?.observeSessionEvent(session?.id, event);")
+    && body.includes(": undefined;"),
+    body);
+  const cleanAt = body.indexOf("return () => {");
+  const cleanBody = cleanAt >= 0 ? body.slice(cleanAt) : "";
+  const steps = [
+    "try { offHandoff?.(); } catch { /* 已释放 */ }",
+    "try { offBackground(); } catch { /* 已释放 */ }",
+    "try { offSession?.(); } catch { /* 已释放 */ }",
+    "try { hub?.dispose(); } catch { /* 已释放 */ }",
+    "backgroundHandoffNotifier.dispose();",
+  ];
+  let lastAt = -1;
+  let ordered = cleanBody.length > 0;
+  for (const step of steps) {
+    const at = cleanBody.indexOf(step);
+    if (at <= lastAt) { ordered = false; break; }
+    lastAt = at;
+  }
+  check("D7 卸载清理（同一 effect 的 disposer）：先退订 offHandoff → offBackground → offSession，再 hub.dispose() → notifier.dispose()（顺序保证新事件不再进入将释放对象）",
+    ordered, cleanBody);
+  check("D8 M3 接线：notifier 显式启用 autoRetry 并传入有界策略常量 maxAttempts=BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS / maxRetentionMs=BACKGROUND_HANDOFF_NOTICE_RETENTION_MS（定时器由 notifier unref + dispose 清理）",
+    /autoRetry: true,\s+maxAttempts: BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS,\s+maxRetentionMs: BACKGROUND_HANDOFF_NOTICE_RETENTION_MS,\s+\}\);/.test(source)
+    && /import \{[\s\S]*?BACKGROUND_HANDOFF_NOTICE_MAX_ATTEMPTS,[\s\S]*?BACKGROUND_HANDOFF_NOTICE_RETENTION_MS,[\s\S]*?createBackgroundHandoffNotifier,[\s\S]*?\} from "\.\/background-notice\.ts";/.test(source),
+    source.slice(source.indexOf("createBackgroundHandoffNotifier({"), source.indexOf("createBackgroundHandoffNotifier({") + 900));
+  check("D9 既有公开终态台账（background-notices relay）仍独立 provide / ingest / dispose，未被交接 notifier 取代或改动",
+    source.includes("ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices)")
+    && source.includes("backgroundNotices.ingest(event)")
+    && source.includes("const backgroundNotices = createBackgroundNoticeRelay({")
+    && !source.includes("backgroundNotices = createBackgroundHandoffNotifier")
+    && /try \{ unsubscribe\(\); \} catch \{ \/\* 已释放 \*\/ \}\s+backgroundNotices\.dispose\(\);\s+\};\s+\}, "cohub: background-notices"\)/.test(source));
 }
 
 console.log("");
