@@ -117,7 +117,8 @@
         #   - maxRetries: 0 = 不重试；>0 时仅对 retryableReasons 中的 reason 重试
         #   - retryableReasons: 默认仅 "aborted"；未知 stopReason 一律不重试（保守，跨版本安全）
         # delegateRetry.stall（P3-1 N2 停滞检测）：默认关闭（enabled=false）。启用后会在 spawn 子代理
-        # 时挂载 StallWatchdog，按 session/event 在线估计 S1-S4 信号并提前中止（复用 delegateRetry 重试预算）：
+        # 时挂载 StallWatchdog，按 session/event 在线估计 S1-S4 信号；致命档不再直接终止，而是先要求
+        # 子代理交接现场、再挂起等主代理裁决（未挂起时仍按 delegateRetry 重试预算处置）：
         #   delegateRetry:
         #     maxRetries: 2
         #     retryDelayMs: 1500
@@ -129,7 +130,7 @@
         #       reasoningWithoutAction: 50 # S3 纯推理无动作阈值（连续推理块数，期间 0 工具调用）
         #       loopCount: 3              # S4 同工具名 + 同参数重复次数
         #       graceMs: 30000            # 宽限窗口（最近一次成功工具结果距今超过它才允许触发）
-        #       recoverable: true         # 触发后按 retryableReasons 判定（false 则直接失败）
+        #       recoverable: true         # 未挂起时按 retryableReasons 判定（false 则不重试直接失败）
         # envSignatures（P3-2 N1 环境契约持久化）：默认 auto（无缓存时与 P1 行为完全一致）。
         # 累计同一归一化签名达 confirmCount 次后写入 dshHomePath("cohub","env-signatures.json")；
         # 下次 spawn 命中缓存（指纹 + TTL 有效）→ 用确定性契约文本前馈注入，跳过探针。

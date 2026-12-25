@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.18.1**（适配 DSH `0.4.0-alpha.1`，新增真实 SDK 兼容门禁 `test:dsh-compat`，并修复后台子代理启动失败时办公室视图缺少失败原因）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.19.0**（超时不再直接终止：先要求子代理交接现场、再挂起待主代理裁决，新增自动现场摘要与裁决通道）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -190,10 +190,10 @@ co-editor（事实/逻辑/标点审校，只读）
 
 ### 后台批量派发（`delegate_batch`）
 
-`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job，工具立即返回逐项提交回执（`status: "submitted"` + 各自 `jobId`；不合法的 task 单独标 error，不影响其它项提交）。委派固定后台，结果依赖 DSH 完成通知送达。
+`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job，工具立即返回逐项提交回执（`status: "submitted"` + 各自 `jobId`；不合法的 task 单独标 error，不影响其它项提交）。委派固定后台，结果依赖 DSH 完成通知送达。`tasks` 之外还有一个**可选顶层参数 `fromHandoffId`**：超时交接挂起并裁决（`continue` / `redirect` / `guide`）后，接手重派时填原交接 id；不传则与旧行为完全一致（见下文「超时交接与裁决通道（超时不再直接终止）」）。
 
 - **取结果**：通知已含结果或完整正文时直接采用，不重复读；只有缺正文才按 `jobId` 用 `job_output({ job_id })` 非阻塞读一次。用户要求查看进度或改方向时，才按需 `job_list` / `delegate_control({ action: "status" })`（发现活跃任务用 `list`），不做定时轮询、不要求每轮先 `list`、不建议 `wait: true`。被预算裁剪的已完成受管任务用 `delegate_control({ action: "result" })` 按 UTF-8 字节分页续读（见上文「被裁剪的受管任务结果」）。
-- **失败隔离**：单项准备或提交失败只在该项返回 error，其余已提交 job 照常运行；不改为同步重跑，也不影响其它项。单项超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。
+- **失败隔离**：单项准备或提交失败只在该项返回 error，其余已提交 job 照常运行；不改为同步重跑，也不影响其它项。单项超时、取消与 strict 契约重写都在该项自己的 job 生命周期内闭环；迟到结算被幂等挡住，不覆盖首次终态。其中**超时不再直接终止**：先要求子代理交接现场、再挂起等主代理裁决，见下文「超时交接与裁决通道（超时不再直接终止）」。
 - **原生暂停与恢复**：宿主提供可注册的 `agent/pre-step` waterfall 且钩子注册成功时，`delegate_control({ action: "pause", taskId | jobId })` 登记后仅在子会话下一步骤边界原地阻塞，不 kill、不重派、不打断正在执行的工具。返回 `state: "interrupting"` 且 `pending: true` 只表示等待到达边界，`state: "paused"` 才表示已暂停。`resume` 释放暂停，`cancel` 可直接取消已暂停任务，`steer` 向同一活子会话投递新方向，均在原任务上完成、不换会话。暂停期间**沿用原有墙钟上限**（不重置、不延长）；宿主不支持或钩子未注册成功时返回 `CAPABILITY_UNAVAILABLE` 明确拒绝，不得宣称已暂停或已恢复。
 - **取消**：单项可用 `job_kill({ job_id })`，也可用 `delegate_control({ action: "cancel", taskId | jobId })`；整批 / 成员用 `batchId`（可加 `itemId`）。`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）可按需使用 `list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，子代理会话不可见、不可执行。
 
@@ -204,6 +204,22 @@ co-editor（事实/逻辑/标点审校，只读）
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（`delegate_batch` 同批并行委派）→ co-planner 方案 → 审核 → 执行 → 验证
 3. 子代理统一通过 `delegate_batch` 委派（单任务也用它，固定后台提交）；后台任务按需用完成通知 / `job_output` / `delegate_control` 查看状态、读取结果，或暂停、恢复、取消、改方向。
+
+### 超时交接与裁决通道（超时不再直接终止）
+
+**超时 ≠ 任务失败**：墙钟到期、主动取消、可控失败、看门狗致命档不再直接终止子代理——运行时先向子代理发出交接请求，要求按五项交代现场：**已完成工作、当前步骤、剩余事项、文件与命令现场、后续建议**；交接完成（或确认持续无响应）后转入**挂起**（保留子会话与现场，可续接）。任务表维持 `running`，包内阶段按 `active → reporting → suspended → resuming → active` 推进；阶段只在包内台账，**不新增 action / state / 终态 / 拒绝码**（冻结契约 v1 未动）。超时回执里**没有最终结论**：`result` 仍只在 `state === "completed"` 时可读，读不到就对了。
+
+- **主代理自动收到现场摘要**：交接进入 `reporting`（收尾中）、`suspended`（已挂起待裁决）、`closed`（已最终停止）时，或交接受阻（`delivery-failed`）时，通知器把摘要送进任务真实 owner 会话的私有 inbox（owner 忙走 steer、空闲走 followup，来源 `cohub-handoff-notice`；不写公开 reason、不进 `background/*` 冻结事件族、不广播）。摘要含 taskId / jobId、中止原因、预算与耗时、最后业务阶段、childSessionId / runId、轮次、最近三次工具名与安全结果摘录、五项交接、partial 片段、是否可续接、**裁决截止时间与可用动作**；已脱敏：文件只留相对路径与状态，命令只留名称 / 进度 / 退出状态，不含完整参数、文件内容、凭据或内部推理。
+- **终态摘要走宿主 job 的 `result` 字段**（上限约 1.8KB）；其余交接通知正文预算 4096 字节（UTF-8，含头尾）。待投通知按指数退避重试（2s 起、封顶 30s，最多 5 次、自首次失败起不超过 15 分钟）；超限后不再重试，摘要留在超限滞留区仍可读（`listExhausted` / `getExhausted`，滞留区容量上限 64 条），不会静默丢弃。
+- **四种裁决**：`delegate_control({ action: "steer", taskId | jobId, handoffId, verdict, verdictText? })`——沿用 `steer` 动作加三个**可选参数**（不是新动作，不需要 `message`；三个参数都不带时走的仍是原来的普通 steer 路径）：
+  - `continue`：保留原目标 + 现场摘要重派；
+  - `redirect`：明确新目标与验收条件重派（**必填非空 `verdictText`**）；
+  - `guide`：保留原目标 + 指导语重派（**必填非空 `verdictText`**）；
+  - `stop`：中断清理、保留现场、**不再派发**。
+- **校验与回执**：`handoffId` 与 `verdict` 必须成对同时提供；`verdictText` 只能随二者一起出现（三者只传其一或只传 `verdictText` 返回 `CONFLICT`）；`verdict` 只接受 `continue` / `redirect` / `guide` / `stop`；`redirect` / `guide` 缺非空 `verdictText` 被拒；`continue` / `stop` 可省略 `verdictText`，但带非空 `verdictText` 也会被拒；`verdictText` 超过 2000 字符按上限截断（末尾 …）并在回执标注 `verdictTextTruncated: true`。成功回执含 `handoffId`、`verdict`、`verdictStatus: "claimed" | "replayed"`、`handoffStage`；`stop` 未确认停住时返回 `ok: false`（`CONFLICT`，`handoffStage: "closing"`），不冒充已停。等待裁决期间普通 steer 被拒（`TERMINAL`）；显式 `cancel` 仍按原取消语义处理并清理挂起。`status` 只返回裁决元信息（handoffId / stage / expiresAt / verdict 等），不附摘要正文。
+- **重新接手（`continue` / `redirect` / `guide`）**：裁决只完成认领，实际重派由主代理再调一次 `delegate_batch` 并带上**可选顶层参数 `fromHandoffId`**（填原交接 id）。运行时走 takeover 预占 → 校验（裁决已认领且旧轮已确认停住，任务表 `handoffWait.stage === "resuming"`）→ 新任务真正创建成功后才绑定；重放返回既有绑定（不重复创建新任务，也不释放既有绑定）；只有明确未创建新任务时才释放预占。**裁决文本不会自动拼进 prompt**：重派时必须在 `tasks[].prompt` 里写清——`continue` 写原目标与未完成项，`redirect` 写新目标与验收条件，`guide` 写指导语与原目标。旧轮未确认结束时禁止并行接手；前三类裁决统一用受管新子代理重派（不唤醒原子代理会话、不读子代理历史）。`stop` 不需要重派，也不得再派。
+- **二次上限**：挂起后再等**一个原墙钟预算**（默认 600000ms）作为裁决截止时间；到期仍未裁决即按原 timeout 收口、释放临时资源、只保留有界现场记录。等待裁决期间不轮询；不裁决的后果就是到期按原 timeout 收口。
+- **不变的**：`result` 仍仅 `state === "completed"` 时可读（超时回执里没有最终结论）；「同一个子代理任务连续超时两次必须拆任务、不得原样重试」的判据不变；墙钟缺省仍是 600000ms；raced abort 仍需用 `git status` / `git diff` 核对落盘副作用。
 
 ### 设置页（「CoHub 代理」）
 
@@ -348,6 +364,8 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 `delegate_control`（`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`，含整批与成员取消，owner 校验；`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本，UTF-8 字节分页，见上文「被裁剪的受管任务结果」）不再有 `delegateControl` 键：非子代理会话默认可用。`pause` / `resume` 仅在宿主提供可注册的 `agent/pre-step` waterfall 且钩子注册成功时启用：在下一步骤边界原地暂停同一活子会话，不 kill、不重派；`state: "interrupting"` 且 `pending: true` 只表示等待到达边界，`state: "paused"` 才表示已暂停；`resume` / `cancel` / `steer` 作用于同一任务，暂停沿用原墙钟上限（不重置、不延长）。宿主不支持或钩子未注册成功时返回 `CAPABILITY_UNAVAILABLE`。`delegateBackground` 键同样已移除：单任务与批量一律异步后台提交，公开参数只支持 `tasks`；旧 `background`（含 `false`）被忽略，不再有前台内联模式。
 
+`steer` 的三个**可选参数** `handoffId` / `verdict` / `verdictText` 承载超时挂起后的主代理裁决（动作列表仍是上面 7 个，不新增动作）：`handoffId` 与 `verdict` 必须成对，`verdict` 只接受 `continue` / `redirect` / `guide` / `stop`；`redirect` / `guide` 必须带非空 `verdictText`，`continue` / `stop` 带非空 `verdictText` 会被拒；`verdictText` 超 2000 字符截断并标注 `verdictTextTruncated: true`。三者都不带时走原来的普通 steer 路径（向同一活子会话投递 `message`）。`delegate_batch` 对应新增可选顶层参数 `fromHandoffId`：`continue` / `redirect` / `guide` 裁决后由主代理以新任务接手重派，裁决文本需写进 `tasks[].prompt`。完整流程与校验见上文「超时交接与裁决通道（超时不再直接终止）」。
+
 三个 `nativeTakeover` 键都声明为 `volatile`，但**生效时机各不相同**，不要一概当成「设置页改完立刻热生效」：
 
 | 键 | 默认 | 恢复后的行为 | 何时读取 / 如何生效 |
@@ -361,6 +379,8 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 > 生效时机差异：`todoReminder` 与 `compactConfirm` 的服务端均在事件 / 调用时现读 volatile 值，`jobOutputView` 为纯客户端开关。若绕过 volatile 推送直接修改 profile 文件，已加载的插件不会自动应用新值：请重载 CoHub 插件行并刷新页面，让新配置同时到达服务端和客户端。
 
 **后台通知仅台账**：`cohubBackgroundNotices`（`createBackgroundNoticeRelay`）只对 `background/*` 终态做去重入账，**不发送任何展示通知**——插件内没有传 `deliver`，也没有 `on()` 订阅方；完成通知与结果展示由宿主原生 jobs 负责。`delegate_batch` 的提交回执与提示词只引导按 DSH 完成通知取结果，被裁剪的已完成受管结果用 `delegate_control({ action: "result" })` 分页读回。该服务暴露只读查询（`stats` / `getNotice` / `hasNotified`）供外部插件注入后自行消费，不要当作已接线的通知管道。
+
+**私有交接通知另走 owner 私有 inbox**：`cohubBackgroundHandoffNotices`（`createBackgroundHandoffNotifier`）是独立于上述公开台账的服务，只把超时交接的摘要（`reporting` / `delivery-failed` / `suspended` / `closed`）经 `deliverBackgroundHandoffNotice` 投递给任务真实 owner 会话（owner 忙走 steer、空闲走 followup，来源 `cohub-handoff-notice`），不写公开 reason、不进 `background/*` 冻结事件族、不广播；待投失败按指数退避重试（最多 5 次 / 15 分钟），超限后摘要留在滞留区仍可读。两者互不影响：公开终态台账仍只入账、不发送任何展示通知。
 
 ### 按代理配置推理强度（reasoningEffort）
 
