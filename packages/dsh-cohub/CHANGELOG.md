@@ -2,6 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.20.1] - 2026-12-25
+
+本版修复主动取消直接强停与取消结算误判问题：主动取消同样先交接再停，owner 释放保持立即停。
+
+### 修复
+
+- **主动取消（`job_kill` / `delegate_control cancel`）不再直接强停，先交接再停。** 运行时先要求子代理交代现场，交接窗口到期或子代理无响应后收口关闭交接并推送现场摘要；任务终态仍为 `cancelled`，**不挂起待裁决**。
+- **teardown / owner 释放保持立即停。** 系统 teardown reason 与父轮 abort 等 owner 释放场景不进入交接窗口，保持立即停。
+- **修正取消判定与单发预算落盘挂起。** 不再把「取消后宽限期内才完成」误判为已完成（`completed`）；修复单发预算落盘挂起拖住取消结算的问题。
+
 ## [0.20.0] - 2026-12-25
 
 本版完全取消并发上限，新增七条并行委派条款，并统一旧串行口径。
