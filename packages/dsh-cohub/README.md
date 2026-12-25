@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.19.1**（超时不再直接终止：先要求子代理交接现场、再挂起待主代理裁决，新增自动现场摘要与裁决通道）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.20.0**（并发上限完全取消，新增七条并行委派条款）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -336,10 +336,10 @@ revision 冲突拒绝保存、只写显式配置的代理等。
       ttlMs: 604800000           # 7 天
       confirmCount: 2
     # 调度参数：通过 systemPrompt.section 注入实际生效值（cohub:schedule），子代理可见。
+    # 单批并行数量不设上限，每批规模由依赖拓扑与写冲突决定。
     # ⚠️ useJobTracking 与 adaptiveBatch 已于 2026-09-03 移除（声明了但代码不读的死参数），不要再配。
     schedule:
-      maxParallelBatch: 5
-      wallClockBudgetMs: 600000
+      wallClockBudgetMs: 600000   # 墙钟预算（缺省 600000ms = 10 分钟）
 ```
 
 完整字段含义与缺省见 [`cordis.patch.yml`](cordis.patch.yml) 顶部注释块。
