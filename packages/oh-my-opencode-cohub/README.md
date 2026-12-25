@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.25.3
+> 本文对应 v1.26.0
 
 ## 特性
 
@@ -47,10 +47,10 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 ```bash
 # OpenCode 2.3+
-opencode plugin add oh-my-opencode-cohub@1.25.2
+opencode plugin add oh-my-opencode-cohub@1.26.0
 
 # OpenCode 1.x
-opencode plugin oh-my-opencode-cohub@1.25.2 --global --force
+opencode plugin oh-my-opencode-cohub@1.26.0 --global --force
 ```
 
 如果之前使用本地目录加载 CoHub，请确保配置中只保留一条 CoHub 引用，避免重复注册。安装后重启 OpenCode 加载新版本。插件的模型配置保存在 `~/.config/opencode/oh-my-opencode-cohub.json`。
@@ -600,7 +600,7 @@ CoHub 采用 Wave 波次分组并行模式。并行与推进由**主代理显式
 - **失败重派**：task 返回失败时，由 orchestrator 根据结果显式决定重派/换策略，不自动重试
 - **取消后继**：需要取消时显式调用 `close_job`——插件唯一注册的取消工具，对**已绑定子会话**的目标执行真实 `session.abort()`（未绑定子会话仅本地取消，以返回的 `session_aborted` 为准）；OpenCode 原生 `cancel_task` 路径仅同步插件内部状态（引擎标记 cancelled），不承诺真实中止目标会话。无自动级联取消——编排引擎的「级联取消」仅是内部状态同步（把未完成后继标记为 cancelled），不会自动中止其他运行中的会话
 - **验证区分**：修改 Wave 只改不编译（注明「验证待统一执行」），多文件修改完成后统一编译一次
-- **委派粒度**：以证据集聚类为默认拆分维度，单包硬上限为可独立判定诉求 ≤3、模块域 ≤2，跨模块交叉比对与多条件合成判定不入包；拆分不足与拆分过度同属违规。跨包结论由 orchestrator 基于「结论 + `path:line` 锚点」合成，或单独一个 co-oracle 合成判定包置于本 Wave 最后一层，不由证据包顺手汇总
+- **委派粒度**：默认按「可独立验收、失败可独立返工」的最小工作单元拆分（先拆分再并行；只有同文件写冲突或明确共享前置产物时才合并/串行）。跨包结论由 orchestrator 基于「结论 + `path:line` 锚点」合成，或单独一个 co-oracle 合成判定包置于本 Wave 最后一层，不由证据包顺手汇总
 
 ## 依赖
 
