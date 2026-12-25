@@ -1,6 +1,12 @@
 // dsh-cohub/src/background-handoff.ts
 //
-// 任务 #1「交接框架与私有投递」：任何由插件发起的停机都**先向子代理要交接，保存后再停**。
+// 任务 #1「交接框架与私有投递」：超时、stall 致命档与**主动取消后台任务**（job_kill / delegate_control cancel）
+// 在 hub 可用、已有 childId 且交接指令确认送达时，都**先向子代理要交接，保存后再停**：
+//   - 超时 / stall：交接后走 suspendHandoff 挂起，保留可续接性等待主代理裁决；
+//   - 主动取消（reason: "cancel"）：明确要停，交接窗口结束或收齐五项后走 closeHandoff 收口（**不挂起**），
+//     推终态现场摘要后再 abort / dispose 子代理，任务终态仍为 cancelled（正常完成先赢除外）；
+//   - 父轮 abort / owner 释放 / 启动失败清理等 teardown，以及 hub 不可用、无 childId、交接投递失败等异常路径，
+//     仍保持**立即停止**，不进入交接等待。
 //
 // 一条停机流程（所有入口共用；本模块只提供框架，入口接入由后续任务完成）：
 //   1. requestHandoff(input)   登记交接请求（先存）→ 向绑定的在跑子会话发一次带交接号的指令
@@ -2216,7 +2222,9 @@ export function createBackgroundHandoffHub(options: CreateHandoffHubOptions = {}
             ? "主代理裁决 " + String(rec.verdict) + " 并已接手重派（新任务 " + String(rec.takeover?.newTaskId ?? "-") + "）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
             : verdictPendingTakeover
               ? "主代理已裁决 " + String(rec.verdict) + "，但接手重派尚未绑定；按最终停止收口（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
-              : "主代理明确裁决最终停止（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
+              : rec.reason === "cancel"
+                ? "主动取消交接（cancel）：收齐五项或取消窗口到期即收口停止，不挂起待裁决（force 收口通道）；缺回复=" + (rec.reportMissing ? "是" : "否")
+                : "主代理明确裁决最终停止（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
           : basis === "completed"
             ? "已收到完整五项交接（已完成交接）；非无响应判定、非强制停止。缺回复=" + (rec.reportMissing ? "是" : "否")
             : "无响应窗口 " + windowMs + "ms 到期：投递=已送达，进度=" + rec.progressCount + " 次，截止点=" + String(rec.deadlineAt ?? "-") + "，缺回复=" + (rec.reportMissing ? "是" : "否"),
@@ -2453,7 +2461,11 @@ export function buildHandoffSummary(record: HandoffRecord, options: BuildHandoff
   ];
   const footerLines: string[] = [
     "—— 说明 ——",
-    handedOff ? handedOffHint(record) : HANDOFF_STAGE_HINTS[stage],
+    handedOff
+      ? handedOffHint(record)
+      : stage === "closed" && rec.reason === "cancel"
+        ? "主动取消已收口：按取消请求先交接再停止（不挂起待裁决），任务按 cancelled 结算；缺项以已固化现场证据为准。"
+        : HANDOFF_STAGE_HINTS[stage],
     "交接=子代理自报；现场=观察推断（文件未落盘核验，仅相对路径与状态）；摘要按 " + maxBytes + " 字节预算逐项留位截断。",
   ];
 

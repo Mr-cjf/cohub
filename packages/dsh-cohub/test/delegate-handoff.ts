@@ -30,9 +30,14 @@ import {
   COHUB_BACKGROUND_HANDOFF_SERVICE,
   TERMINAL_HANDOFF_SUMMARY_BYTES,
   DEFAULT_VERDICT_BUDGET_MS,
+  DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS,
   createBackgroundHandoffHub,
   registerSuspendedRunRelease,
+  handoffEventToNoticeInput,
 } from "../src/background-handoff.ts";
+import { formatBackgroundHandoffNotice, createBackgroundHandoffNotifier } from "../src/background-notice.ts";
+import { createBackgroundTaskRegistry } from "../src/background-tasks.ts";
+import { createDelegateControlTool } from "../src/delegate-control.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 
 // ── 断言/工具 ──────────────────────────────────────────────────────────────
@@ -113,6 +118,7 @@ function makeHarness(options: {
   hub?: any;
   sessionQuery?: any;
   jobs?: any;
+  spillStore?: any;
   start?: (norm: any, ctx: any) => any;
 } = {}) {
   const spawns: any[] = [];
@@ -124,6 +130,7 @@ function makeHarness(options: {
     get(name: string) {
       if (name === "sessionQuery") return options.sessionQuery;
       if (name === "jobs") return options.jobs;
+      if (name === "spillStore") return options.spillStore;
       if (name === COHUB_BACKGROUND_HANDOFF_SERVICE) return hub;
       return undefined;
     },
@@ -2371,6 +2378,394 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
     check("P5-c 未登记拒建的窄到期路径：到期收口（abort run + dispose 恰 1 次 + expireHandoffWait 恰 1 次），不登记合成回执、不二次释放",
       stoppedLater && disposeCalls === 1 && expireCalls.length === 1 && String(expireCalls[0]?.handoffId ?? "").startsWith("hof:capacity-full") && expireCalls[0]?.taskId === bg.prepared[0]?.taskId && hub.getRecord(String(expireCalls[0]?.handoffId ?? "")) === undefined && hub.getRecord("hof:capacity-full") === undefined && hub.listRecords().length === 4,
       JSON.stringify({ stoppedLater, disposeCalls, expireCalls, records: hub.listRecords().length }));
+  }
+}
+
+{
+  group("C6. 单发 delegate 主动取消先交接再停（后台：delegate_control / job_kill / 完成竞态 / teardown / 前台取消边界）");
+  const FIVE_REPLY_DH = [
+    "1. 已完成工作：D1-五项完成（单发已完成现场核对）",
+    "2. 当前步骤：D1-五项步骤（单发正在整理收尾）",
+    "3. 剩余事项：D1-五项剩余（单发仅剩测试）",
+    "4. 文件与命令现场：D1-五项现场（单发改了 b.ts）",
+    "5. 后续建议：D1-五项建议（单发先跑测试）",
+  ].join("\n");
+  const NO_STALL_CFG = { delegateRetry: { maxRetries: 0, retryDelayMs: 1, stall: { enabled: false } } };
+
+  const makeJobsCancelDH = () => {
+    const started: any[] = [];
+    const service = {
+      start(spec: any) {
+        const record: any = { spec, doneSettled: undefined, cancelCalls: 0 };
+        const handle = spec.run();
+        record.handle = handle;
+        record.done = handle.done.then((o: any) => { record.doneSettled = o; return o; });
+        void record.done.catch(() => { /* 防无主拒绝 */ });
+        record.producerCancel = (reason?: unknown) => {
+          record.cancelCalls += 1;
+          return handle.cancel(reason);
+        };
+        record.cancel = (reason?: unknown) => record.producerCancel(reason);
+        started.push(record);
+        record.jobId = "job-" + started.length;
+        return record.jobId;
+      },
+      kill(id: any, _caller?: any, reason?: any) {
+        const rec = started.find((r) => r.jobId === id);
+        if (rec === undefined || rec.doneSettled !== undefined) return "already-finished";
+        rec.producerCancel(reason);
+        return "requested";
+      },
+    };
+    return { service, started };
+  };
+
+  const makeHubCancelDH = (opts: {
+    windowMs?: number;
+    autoReply?: string;
+    autoReplyChildId?: string;
+    autoReplyDelayMs?: number;
+    sendError?: Error;
+    hangClose?: boolean;
+  } = {}) => {
+    const suspendCalls: any[] = [];
+    const closeCalls: any[] = [];
+    const sendCalls: any[] = [];
+    const stages: string[] = [];
+    const closedTexts: string[] = [];
+    let hubRef: any;
+    const hub: any = createBackgroundHandoffHub({
+      unresponsiveWindowMs: opts.windowMs ?? 200,
+      verdictBudgetMs: 60_000,
+      sendInstruction: (input: any) => {
+        sendCalls.push(input);
+        if (opts.sendError !== undefined) throw opts.sendError;
+        if (opts.autoReply !== undefined) {
+          const childId = String(input?.childSessionId ?? input?.childId ?? "") || (opts.autoReplyChildId ?? "child-c1");
+          const text = opts.autoReply;
+          setTimeout(() => {
+            hubRef.observeSessionEvent(childId, {
+              type: "assistant/message",
+              data: { message: { content: [{ type: "text", text }] } },
+            });
+          }, opts.autoReplyDelayMs ?? 20);
+        }
+        return "m-dh-" + sendCalls.length;
+      },
+      readSession: () => ({ events: [] }),
+      suspend: (input: any) => { suspendCalls.push(input); },
+      close: (input: any) => {
+        closeCalls.push(input);
+        if (opts.hangClose === true) return new Promise<void>(() => { /* 强停确认挂起 */ });
+      },
+    });
+    hubRef = hub;
+    const notifier = createBackgroundHandoffNotifier({ autoRetry: false, deliver: () => {} });
+    notifier.on((notice: any) => {
+      if (notice.stage === "closed") closedTexts.push(formatBackgroundHandoffNotice(notice));
+    });
+    const unsub = hub.subscribe((ev: any) => {
+      const input = handoffEventToNoticeInput(ev, { summaryBytes: 4096 });
+      if (input !== undefined) {
+        stages.push(input.stage);
+        notifier.notify(input);
+      }
+    });
+    return {
+      hub, suspendCalls, closeCalls, sendCalls, stages, closedTexts,
+      dispose() { try { unsub(); } catch { /* ignore */ } notifier.dispose(); hub.dispose(); },
+    };
+  };
+
+  const pendingRunDH = (childId: string, normSignal?: AbortSignal) => {
+    const d = deferred();
+    const run: any = {
+      id: childId,
+      result: d.promise,
+      disposeCalls: 0,
+      dispose() { run.disposeCalls += 1; d.resolve({ output: [{ type: "text", text: "ABORTED-FRAGMENT" }], stopReason: "aborted" }); },
+    };
+    normSignal?.addEventListener("abort", () => {
+      d.resolve({ output: [{ type: "text", text: "ABORTED-FRAGMENT" }], stopReason: "aborted" });
+    }, { once: true });
+    return run;
+  };
+
+  const ownerAgentDH = (ctx: any) => ({
+    id: "parent-handoff",
+    session: { header: { ...makeSessionHeader({ delegationDepth: 0 }), id: "parent-handoff" } },
+    ctx,
+  });
+  const execForDH = (agent: any, signal?: AbortSignal) =>
+    makeToolRunContext({ agent, signal: signal ?? new AbortController().signal });
+
+  // S1：B6 主用例 —— 单发后台取消（delegate_control cancel）+ 五项回复 → cancelled、closed、五项摘要、close 调/suspend 不调
+  {
+    const reg: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs = makeJobsCancelDH();
+    const hc = makeHubCancelDH({ windowMs: 5000, autoReply: FIVE_REPLY_DH, autoReplyChildId: "child-dh-s1" });
+    const h = makeHarness({
+      hub: hc.hub, jobs: jobs.service,
+      start: (norm: any) => pendingRunDH("child-dh-s1", norm.signal),
+    });
+    const agent = ownerAgentDH(h.ctx);
+    const tool: any = createDelegateTool(h.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: reg });
+    const submit: any = await tool.execute({ skill: "co-fixer", prompt: "单发后台取消", background: true }, execForDH(agent));
+    const spawned = await waitUntil(() => h.spawns.length === 1 && reg.list().length === 1, 1000);
+    check("S1 前置：单发后台提交成功并 spawn 子代理", typeof submit === "string" && submit.includes("job-1") && spawned);
+    const taskId = String(reg.list()[0]?.taskId ?? "");
+    const control: any = createDelegateControlTool({}, { backgroundTasks: reg });
+    const t0 = Date.now();
+    const ctlRes: any = await withTimeout(control.execute({ action: "cancel", taskId }, execForDH(agent)), 2000, { ok: false, code: "TIMEOUT" });
+    const done: any = await withTimeout(jobs.started[0].done, 3000, "TIMEOUT");
+    const elapsed = Date.now() - t0;
+    const rec: any = hc.hub.listRecords().find((r: any) => r.reason === "cancel");
+    const textS1 = hc.closedTexts[hc.closedTexts.length - 1] ?? "";
+    check("S1 delegate_control cancel 返回 ok:true，单发 done 结算 killed（远小于 5s 窗口）",
+      ctlRes?.ok === true && done !== "TIMEOUT" && done?.status === "killed" && elapsed < 3000,
+      JSON.stringify({ ctl: ctlRes, status: done?.status, elapsed }));
+    check("S1 控制表终态为 cancelled（不是 timeout），非 completed 无可读 resultRef",
+      reg.get(taskId)?.state === "cancelled" && (await reg.readResult(taskId, 0, 64)) === undefined);
+    check("S1 交接记录 closed、closeHandoff 端口恰调 1 次、suspendHandoff 端口 0 次、子代理 signal 被中止",
+      rec?.phase === "closed" && rec?.stopConfirmed === true && hc.closeCalls.length === 1
+      && hc.suspendCalls.length === 0 && hc.sendCalls.length === 1 && h.spawns[0]?.norm.signal?.aborted === true);
+    check("S1 closed 摘要含五项标签与五项具体内容，尾注标明按 cancelled 结算",
+      ["交接·已完成工作", "交接·当前步骤", "交接·剩余事项", "交接·文件与命令现场", "交接·后续建议"].every((l) => textS1.includes(l))
+      && ["D1-五项完成", "D1-五项步骤", "D1-五项剩余", "D1-五项现场", "D1-五项建议"].every((v) => textS1.includes(v))
+      && textS1.includes("主动取消已收口") && textS1.includes("任务按 cancelled 结算"));
+    check("S1 交接文本未被当作成功正文返回（done 无含五项的 result）",
+      done === "TIMEOUT" || done.result === undefined || !String(done.result).includes("D1-五项完成"));
+    hc.dispose();
+  }
+
+  // S2：单发取消 + 子代理不回复 → 短窗口到期强停仍推出现场/缺项摘要，终态 cancelled
+  {
+    const reg: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs = makeJobsCancelDH();
+    const hc = makeHubCancelDH({ windowMs: 120 });
+    const h = makeHarness({
+      hub: hc.hub, jobs: jobs.service,
+      start: (norm: any) => pendingRunDH("child-dh-s2", norm.signal),
+    });
+    const agent = ownerAgentDH(h.ctx);
+    const tool: any = createDelegateTool(h.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: reg });
+    await tool.execute({ skill: "co-fixer", prompt: "单发不回复取消", background: true }, execForDH(agent));
+    await waitUntil(() => h.spawns.length === 1 && reg.list().length === 1, 1000);
+    await waitUntil(() => String(reg.list()[0]?.childSessionId ?? "") === "child-dh-s2", 500);
+    const taskId = String(reg.list()[0]?.taskId ?? "");
+    const t0 = Date.now();
+    await reg.cancel({ taskId, actorSessionId: "parent-handoff", reason: "单发不回复取消" });
+    const done: any = await withTimeout(jobs.started[0].done, 2000, "TIMEOUT");
+    const elapsed = Date.now() - t0;
+    const rec: any = hc.hub.listRecords().find((r: any) => r.reason === "cancel");
+    const textS2 = hc.closedTexts[hc.closedTexts.length - 1] ?? "";
+    check("S2 不回复时等短窗口到期强停（≥100ms 且 <2000ms）→ done killed / 控制表 cancelled",
+      done !== "TIMEOUT" && done?.status === "killed" && elapsed >= 100 && elapsed < 2000 && reg.get(taskId)?.state === "cancelled",
+      JSON.stringify({ status: done?.status, state: reg.get(taskId)?.state, elapsed }));
+    check("S2 窗口到期后仍推出现场摘要（含缺项标注 + cancelled 尾注），hub closed 不挂起",
+      rec?.phase === "closed" && rec?.reportMissing === true && hc.suspendCalls.length === 0
+      && textS2.includes("（未收到，缺项）") && textS2.includes("主动取消已收口"));
+    hc.dispose();
+  }
+
+  // S3：单发两条取消入口 —— job_kill 单独走交接；job_kill + delegate_control 并发只交接一次
+  {
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeJobsCancelDH();
+    const hcA = makeHubCancelDH({ windowMs: 5000, autoReply: FIVE_REPLY_DH, autoReplyChildId: "child-dh-s3a" });
+    const hA = makeHarness({ hub: hcA.hub, jobs: jobsA.service, start: (norm: any) => pendingRunDH("child-dh-s3a", norm.signal) });
+    const agentA = ownerAgentDH(hA.ctx);
+    const toolA: any = createDelegateTool(hA.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regA });
+    await toolA.execute({ skill: "co-fixer", prompt: "job_kill 取消", background: true }, execForDH(agentA));
+    await waitUntil(() => hA.spawns.length === 1 && regA.list().length === 1, 1000);
+    await waitUntil(() => String(regA.list()[0]?.childSessionId ?? "") === "child-dh-s3a", 500);
+    const taskIdA = String(regA.list()[0]?.taskId ?? "");
+    const killRes = jobsA.service.kill("job-1", "parent-handoff");
+    const doneA: any = await withTimeout(jobsA.started[0].done, 3000, "TIMEOUT");
+    check("S3-1 宿主 job_kill（jobs.kill → producer.cancel）单独触发交接并结算 killed/cancelled",
+      killRes === "requested" && doneA?.status === "killed" && regA.get(taskIdA)?.state === "cancelled"
+      && hcA.sendCalls.length === 1 && hcA.closeCalls.length === 1 && hcA.suspendCalls.length === 0
+      && (hcA.closedTexts[hcA.closedTexts.length - 1] ?? "").includes("D1-五项完成"));
+    hcA.dispose();
+
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeJobsCancelDH();
+    const hcB = makeHubCancelDH({ windowMs: 5000, autoReply: FIVE_REPLY_DH, autoReplyChildId: "child-dh-s3b", autoReplyDelayMs: 60 });
+    const hB = makeHarness({ hub: hcB.hub, jobs: jobsB.service, start: (norm: any) => pendingRunDH("child-dh-s3b", norm.signal) });
+    const agentB = ownerAgentDH(hB.ctx);
+    const toolB: any = createDelegateTool(hB.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regB });
+    await toolB.execute({ skill: "co-fixer", prompt: "双入口重入", background: true }, execForDH(agentB));
+    await waitUntil(() => hB.spawns.length === 1 && regB.list().length === 1, 1000);
+    await waitUntil(() => String(regB.list()[0]?.childSessionId ?? "") === "child-dh-s3b", 500);
+    const taskIdB = String(regB.list()[0]?.taskId ?? "");
+    const controlB: any = createDelegateControlTool({}, { backgroundTasks: regB });
+    const [killB] = await Promise.all([
+      Promise.resolve(jobsB.service.kill("job-1", "parent-handoff")),
+      controlB.execute({ action: "cancel", taskId: taskIdB }, execForDH(agentB)),
+      Promise.resolve(jobsB.started[0].producerCancel()),
+    ]);
+    const doneB: any = await withTimeout(jobsB.started[0].done, 3000, "TIMEOUT");
+    check("S3-2 job_kill 与 delegate_control cancel 重入只交接一次（send=1, close=1），终态 cancelled",
+      killB === "requested" && doneB?.status === "killed" && regB.get(taskIdB)?.state === "cancelled"
+      && hcB.sendCalls.length === 1 && hcB.closeCalls.length === 1 && hcB.suspendCalls.length === 0);
+    hcB.dispose();
+  }
+
+  // S4：单发已完成按 completed 不抢占；result completed 但 body 未完成（saveText 挂起）→ 取消赢
+  {
+    // S4-1 body 已 completed 后再取消 → completed 不变、不发起交接
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeJobsCancelDH();
+    const hcA = makeHubCancelDH({ windowMs: 5000 });
+    const hA = makeHarness({
+      hub: hcA.hub, jobs: jobsA.service,
+      start: () => ({ id: "child-dh-s4a", result: Promise.resolve({ output: [{ type: "text", text: "S4-1-正常成功正文" }], stopReason: "completed" }), dispose() {} }),
+    });
+    const agentA = ownerAgentDH(hA.ctx);
+    const toolA: any = createDelegateTool(hA.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regA });
+    await toolA.execute({ skill: "co-fixer", prompt: "已完成单发", background: true }, execForDH(agentA));
+    await withTimeout(jobsA.started[0].done, 2000, "TIMEOUT");
+    const taskIdA = String(regA.list({ includeTerminal: true })[0]?.taskId ?? "");
+    await waitUntil(() => regA.get(taskIdA)?.state === "completed", 1000);
+    jobsA.started[0].producerCancel();
+    await sleep(30);
+    await regA.cancel({ taskId: taskIdA, actorSessionId: "parent-handoff", reason: "迟到取消" });
+    check("S4-1 单发已完成后再取消（job_kill + service.cancel）：completed 不被抢占、不发起交接",
+      regA.get(taskIdA)?.state === "completed" && jobsA.started[0].doneSettled?.status === "completed"
+      && hcA.hub.listRecords().length === 0 && hcA.sendCalls.length === 0
+      && String(jobsA.started[0].doneSettled?.result ?? "").includes("S4-1-正常成功正文"));
+    hcA.dispose();
+
+    // S4-2 子代理 result 已 completed 但预算落盘 saveText 挂起（body 未完成）→ 取消交接后按 cancelled 结算
+    const LONG_S4 = "S4-2-超长正文触发预算落盘".repeat(40);
+    let saveCalls = 0;
+    let releaseSave: (v: any) => void = () => {};
+    const saveP = new Promise<any>((resolve) => { releaseSave = resolve; });
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeJobsCancelDH();
+    const hcB = makeHubCancelDH({ windowMs: 5000, autoReply: FIVE_REPLY_DH, autoReplyChildId: "child-dh-s4b", autoReplyDelayMs: 15 });
+    const hB = makeHarness({
+      hub: hcB.hub, jobs: jobsB.service,
+      spillStore: { saveText: () => { saveCalls += 1; return saveP; } },
+      start: (norm: any) => {
+        norm.signal?.addEventListener("abort", () => {}, { once: true });
+        return { id: "child-dh-s4b", result: Promise.resolve({ output: [{ type: "text", text: LONG_S4 }], stopReason: "completed" }), dispose() {} };
+      },
+    });
+    const agentB = ownerAgentDH(hB.ctx);
+    const toolB: any = createDelegateTool(hB.ctx, () => [], {
+      ...NO_STALL_CFG, backgroundTasks: regB, resultBudget: { enabled: true, maxChars: 200 },
+    });
+    await toolB.execute({ skill: "co-fixer", prompt: "saveText 挂起单发", background: true }, execForDH(agentB));
+    const saveEntered = await waitUntil(() => saveCalls === 1, 1000);
+    check("S4-2 前置区分成立：子代理 result 已 completed 且进入 saveText，整项 body 尚未结算",
+      saveEntered && jobsB.started[0].doneSettled === undefined);
+    const taskIdB = String(regB.list()[0]?.taskId ?? "");
+    await regB.cancel({ taskId: taskIdB, actorSessionId: "parent-handoff", reason: "saveText 挂起取消" });
+    const doneB: any = await withTimeout(jobsB.started[0].done, 2500, "TIMEOUT");
+    check("S4-2 result completed 但 body 未完成 → 取消先交接再停（send=1, close=1）结算 killed/cancelled",
+      doneB !== "TIMEOUT" && doneB?.status === "killed" && regB.get(taskIdB)?.state === "cancelled"
+      && hcB.sendCalls.length === 1 && hcB.closeCalls.length === 1 && hcB.suspendCalls.length === 0,
+      JSON.stringify({ status: doneB?.status, state: regB.get(taskIdB)?.state, send: hcB.sendCalls.length }));
+    releaseSave({ locator: "spill://dh-late-s4", bytes: 4096, retrievalHint: "late" });
+    await sleep(50);
+    check("S4-2 迟到 saveText 完成后终态仍 cancelled、无可读 resultRef",
+      regB.get(taskIdB)?.state === "cancelled" && jobsB.started[0].doneSettled?.status === "killed"
+      && (await regB.readResult(taskIdB, 0, 64)) === undefined);
+    hcB.dispose();
+  }
+
+  // S5：teardown / owner 释放立即停（不等 10s 窗口；user 取消在途遇 teardown 也不被挂起的 close 拖住）
+  {
+    check("S5-0 默认无响应窗口常量为 10 秒", DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS === 10_000);
+    // S5-1 producer.cancel("owner disposed")（宿主 owner 释放直调 job.cancel）→ 立即停、不发交接
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeJobsCancelDH();
+    const hcA = makeHubCancelDH({ windowMs: DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS, hangClose: true });
+    const hA = makeHarness({ hub: hcA.hub, jobs: jobsA.service, start: (norm: any) => pendingRunDH("child-dh-s5a", norm.signal) });
+    const agentA = ownerAgentDH(hA.ctx);
+    const toolA: any = createDelegateTool(hA.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regA });
+    await toolA.execute({ skill: "co-fixer", prompt: "owner 释放单发", background: true }, execForDH(agentA));
+    await waitUntil(() => hA.spawns.length === 1, 1000);
+    const tA = Date.now();
+    jobsA.started[0].producerCancel("owner disposed");
+    const doneA: any = await withTimeout(jobsA.started[0].done, 1500, "TIMEOUT");
+    const elapsedA = Date.now() - tA;
+    check("S5-1 单发 job.cancel('owner disposed') teardown → <500ms 立即结算 killed、不发 10s 窗口交接、不挂起",
+      doneA !== "TIMEOUT" && doneA?.status === "killed" && elapsedA < 500 && hcA.sendCalls.length === 0 && hcA.suspendCalls.length === 0,
+      JSON.stringify({ status: doneA?.status, elapsed: elapsedA, send: hcA.sendCalls.length }));
+    hcA.dispose();
+
+    // S5-2 releaseSession（owner-released）→ 立即停
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeJobsCancelDH();
+    const hcB = makeHubCancelDH({ windowMs: DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS });
+    const hB = makeHarness({ hub: hcB.hub, jobs: jobsB.service, start: (norm: any) => pendingRunDH("child-dh-s5b", norm.signal) });
+    const agentB = ownerAgentDH(hB.ctx);
+    const toolB: any = createDelegateTool(hB.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regB });
+    await toolB.execute({ skill: "co-fixer", prompt: "releaseSession 单发", background: true }, execForDH(agentB));
+    await waitUntil(() => hB.spawns.length === 1 && regB.list()[0]?.jobId !== undefined, 1000);
+    const tB = Date.now();
+    await regB.releaseSession(String(regB.list()[0]?.ownerSessionId ?? "parent-handoff")).catch(() => undefined);
+    const doneB: any = await withTimeout(jobsB.started[0].done, 1500, "TIMEOUT");
+    const elapsedB = Date.now() - tB;
+    check("S5-2 单发 releaseSession（owner-released）→ <800ms 立即停（不等 10s 窗口）、不挂起",
+      doneB !== "TIMEOUT" && doneB?.status === "killed" && elapsedB < 800 && hcB.suspendCalls.length === 0,
+      JSON.stringify({ status: doneB?.status, elapsed: elapsedB }));
+    hcB.dispose();
+
+    // S5-3 user 取消交接在途（窗口 10s、close 端口挂起）→ 父轮 teardown（abort）→ <500ms killed
+    const regC: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsC = makeJobsCancelDH();
+    const hcC = makeHubCancelDH({ windowMs: DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS, hangClose: true });
+    const hC = makeHarness({ hub: hcC.hub, jobs: jobsC.service, start: (norm: any) => pendingRunDH("child-dh-s5c", norm.signal) });
+    const agentC = ownerAgentDH(hC.ctx);
+    const parentAc = new AbortController();
+    const toolC: any = createDelegateTool(hC.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: regC });
+    await toolC.execute({ skill: "co-fixer", prompt: "单发在途遇 teardown", background: true }, execForDH(agentC, parentAc.signal));
+    await waitUntil(() => hC.spawns.length === 1 && String(regC.list()[0]?.childSessionId ?? "") === "child-dh-s5c", 1000);
+    const taskIdC = String(regC.list()[0]?.taskId ?? "");
+    const cancelPC = regC.cancel({ taskId: taskIdC, actorSessionId: "parent-handoff", reason: "先 user 取消" }).catch(() => undefined);
+    const reportingC = await waitUntil(() => hcC.hub.listRecords().some((r: any) => r.reason === "cancel" && r.phase === "reporting"), 1000);
+    const tC = Date.now();
+    parentAc.abort();
+    const doneC: any = await withTimeout(jobsC.started[0].done, 1500, "TIMEOUT");
+    const elapsedC = Date.now() - tC;
+    await cancelPC;
+    check("S5-3 单发 user 取消在途遇父轮 teardown → <500ms 立即结算 killed（不等 10s 窗口、不等挂起 close、不 suspend）",
+      reportingC && doneC !== "TIMEOUT" && doneC?.status === "killed" && elapsedC < 500 && hcC.suspendCalls.length === 0,
+      JSON.stringify({ reportingC, status: doneC?.status, elapsed: elapsedC }));
+    hcC.dispose();
+  }
+
+  // S6：A2 前台（background:false）取消边界 —— 非后台 job，不走 cancel 交接，父轮 abort 立即停止且不当成功正文
+  {
+    const hub = makeHubCancelDH({ windowMs: 5000 });
+    const jobs = makeJobsCancelDH();
+    let fgChildSignal: any;
+    const h = makeHarness({
+      hub: hub.hub, jobs: jobs.service,
+      start: (norm: any) => {
+        fgChildSignal = norm.signal;
+        return pendingRunDH("child-dh-fg", norm.signal);
+      },
+    });
+    const agent = ownerAgentDH(h.ctx);
+    const fgAc = new AbortController();
+    const tool: any = createDelegateTool(h.ctx, () => [], { ...NO_STALL_CFG, backgroundTasks: undefined });
+    const p = tool.execute({ skill: "co-fixer", prompt: "前台 delegate 取消边界", background: false }, execForDH(agent, fgAc.signal))
+      .then((v: any) => ({ kind: "resolved", v }), (e: any) => ({ kind: "rejected", e: String(e?.message ?? e) }));
+    const startedOk = await waitUntil(() => h.spawns.length === 1, 1000);
+    fgAc.abort();
+    const out: any = await withTimeout(p, 1500, { kind: "timeout" });
+    check("S6 前置：前台 delegate 子代理已 spawn 且未创建后台 job", startedOk && fgAc.signal.aborted && jobs.started.length === 0);
+    check("S6 前台取消（exec.signal abort）立即停子代理并在 1.5s 内落定（不把取消当 completed 正文、不走后台交接）",
+      fgChildSignal?.aborted === true && out.kind !== "timeout"
+      && !JSON.stringify(out).includes("D1-五项完成") && !JSON.stringify(out).includes("S1 已完成"),
+      JSON.stringify(out).slice(0, 200));
+    check("S6 前台取消未调用 suspend、未产生 reason=cancel 的后台取消交接",
+      hub.suspendCalls.length === 0 && hub.hub.listRecords().every((r: any) => r.reason !== "cancel"));
+    hub.dispose();
   }
 }
 

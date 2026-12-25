@@ -63,6 +63,9 @@ import {
   // M1：超时先交接再挂起、裁决后接手重派共用同一套协调器解析与到期守卫。
   resolveBackgroundHandoffHub,
   resolveOwnerSessionId,
+  // 主动取消（job_kill / delegate_control cancel）先交接、closeHandoff 收口后再强停（不挂起）。
+  runCancelHandoffSequence,
+  isTeardownCancelReason,
   scheduleUnregisteredHoldExpiry,
   scheduleVerdictExpiryGuard,
   type SkillRouteSource,
@@ -522,6 +525,7 @@ export function createDelegateBatchTool(
 
   /** runBackgroundTask 的入参（每项独立，绝无跨 job 共享的可变引用） */
   interface BackgroundTaskInput {
+    /** 内部强停信号：外层在主动取消交接 closeHandoff 完成后（或 teardown 立即）才 abort 本信号。 */
     cancelAc: AbortController;
     taskId: string;
     skillName: string;
@@ -565,6 +569,8 @@ export function createDelegateBatchTool(
     onHandoffSuspended?: (info: {
       handoffId: string; runId: string; expiresAt?: number; partialSummary?: string;
     }) => Promise<{ ok: boolean; reason?: string } | void> | { ok: boolean; reason?: string } | void;
+    /** 主动取消交接是否正在进行：进行中 wallClock 到期不抢成 timeout 挂起，直接按取消中断。 */
+    isCancelHandoffActive?: () => boolean;
   }
 
   /**
@@ -574,8 +580,10 @@ export function createDelegateBatchTool(
    * 三条硬约束（对应 review 的 P1 边界缺陷）：
    *   1. 截止定时器在 run() **第一刻**建立，而不是等 startSubagentRun 回来才建 ——
    *      挂死在「路由 / 启动」阶段的 job 同样会超时，不会无限挂起；
-   *   2. cancel（job_kill / owner 释放）与父轮 abort **不等**子代理服从 signal：中断通道一经触发即抛，
-   *      done 立即结算 killed，句柄在 finally 里同步发起 dispose，绝不无限等待清理；
+   *   2. 主动取消（job_kill / delegate_control cancel）由外层先做「交接 → closeHandoff → 推终态摘要」，
+   *      随后才 abort 本 input.cancelAc；teardown（父轮 abort / 启动失败清理）立即 abort 本信号。
+   *      本中断通道一经触发即**不等**子代理服从 signal：立即抛中断，由 done 按外层收口结果结算，
+   *      句柄在 finally 里同步发起 dispose，绝不无限等待清理；
    *   3. 迟到 receipt（中断先到、start 后到）拿到即 dispose，绝不留无人持有的孤儿子代理。
    *
    * strict 契约语义与前台一致：首次违约时在**同一个 job 内**重写一次（同一 route / toolFilter /
@@ -877,6 +885,11 @@ export function createDelegateBatchTool(
      */
     const onWallClockTimeout = async (): Promise<void> => {
       if (interruptReason !== undefined || epochDecision !== "none" || timeoutClaimed) return;
+      if (input.isCancelHandoffActive?.() === true) {
+        // 主动取消交接已在途：墙钟到期不改判 timeout、不发起挂起；直接中断运行体（done 等取消交接 close 完再结算 killed/cancelled）。
+        fireInterrupt("cancelled");
+        return;
+      }
       const hub = resolveBackgroundHandoffHub(ctx, input.parent);
       const handle = activeRun;
       const childId = typeof handle?.id === "string" ? handle.id : "";
@@ -1647,12 +1660,22 @@ export function createDelegateBatchTool(
 
       // ⑥ 注册独立 job：cancel/abort 只作用于本 job（cancelAc），绝不整批共享
       const cancelAc = new AbortController();
+      // "none" 未触发；"user" 主动取消（job_kill / delegate_control cancel）；"teardown" 父轮 abort / takeover 放弃 / jobs.start 失败。
+      let cancelMode: "none" | "user" | "teardown" = "none";
+      // run() 内挂接的「立即强停」钩子：供 run() 外的 teardown 触发点立即中止 innerCancelAc，
+      // 也保证 user 交接在途时收到的 teardown 不被 waitCancelHandoff / closePort 拖住。
+      let teardownNowHook: (() => void) | undefined;
       const parentSig: AbortSignal | undefined = exec?.signal;
       /** run() 闭包是否已被 jobs.start 真正执行（防「start 抛错后 0.1.x 实例重试」把同一任务启动两次） */
       let runBodyStarted = false;
-      const onParentAbort = (): void => { try { cancelAc.abort(); } catch { /* 已中止 */ } };
+      const onParentAbort = (): void => {
+        cancelMode = "teardown";
+        try { cancelAc.abort(); } catch { /* 已中止 */ }
+        try { teardownNowHook?.(); } catch { /* 立即强停兜底忽略 */ }
+      };
       const detachParentAbort = (): void => {
         try { parentSig?.removeEventListener("abort", onParentAbort); } catch { /* ignore */ }
+        teardownNowHook = undefined;
       };
       if (parentSig) {
         if (parentSig.aborted) onParentAbort();
@@ -1674,9 +1697,15 @@ export function createDelegateBatchTool(
           // S1：把 jobs.kill 的返回值/异常原样交给控制表解释（见 delegate.ts 同款注释）。
           // 原生 jobs.kill(id, caller?) 带 owner 围栏：caller 必须是任务 owner（= actor），否则 JOB_FOREIGN_SESSION。
           // 只有「已请求取消」才 abort 本地运行体；kill 明确失败/已结束时不 abort，保证返回结果与最终终态一致。
+          // owner 释放（releaseSession）等 teardown 原因先标记 teardown；仍只在确认「已请求取消」后才强停本地运行体。
+          if (isTeardownCancelReason(info?.reason)) cancelMode = "teardown";
           const killFn = (jobs as any)?.kill;
           if (typeof killFn !== "function") {
+            if (cancelMode === "none") cancelMode = "user";
             try { cancelAc.abort(); } catch { /* 已中止 */ }
+            if (cancelMode === "teardown" || parentSig?.aborted === true) {
+              try { teardownNowHook?.(); } catch { /* 忽略 */ }
+            }
             return undefined;
           }
           let killed: unknown;
@@ -1691,7 +1720,11 @@ export function createDelegateBatchTool(
             };
           }
           if (isCancelRequested(killed)) {
+            if (cancelMode === "none") cancelMode = "user";
             try { cancelAc.abort(); } catch { /* 已中止 */ }
+            if (cancelMode === "teardown" || parentSig?.aborted === true) {
+              try { teardownNowHook?.(); } catch { /* 忽略 */ }
+            }
           }
           return killed;
         },
@@ -1706,7 +1739,9 @@ export function createDelegateBatchTool(
       if (typeof fromHandoffId === "string" && fromHandoffId.length > 0) {
         const handoffHub = resolveBackgroundHandoffHub(ctx, parent);
         const abandonTakeoverTask = (message: string, reason: string): void => {
+          cancelMode = "teardown";
           try { cancelAc.abort(); } catch { /* 已中止 */ }
+          try { teardownNowHook?.(); } catch { /* 忽略 */ }
           detachParentAbort();
           backgroundTasks.discardTask(bgTask.taskId, reason);
           fail(message, "job-error", skillTag);
@@ -1768,11 +1803,99 @@ export function createDelegateBatchTool(
           outputLimitBytes: Math.max(65_536, budget.batchTaskMaxChars * 4),
           run: () => {
             runBodyStarted = true;
+            // innerCancelAc 传给 runBackgroundTask：主动取消时等交接 closeHandoff 完成后才 abort（触发
+            // 内部 fireInterrupt("cancelled") → dispose），teardown 时立即 abort。
+            // 外层 cancelAc 只作「取消请求已到达」的通知信号，不直接传给 runBackgroundTask。
+            const innerCancelAc = new AbortController();
+            let cancelSettlesAsKilled = false;
+            let cancelHandoffStarted = false;
+            let cancelHandoffPromise: Promise<void> | undefined;
+            let lastChildSessionId = "";
+            let lastAttemptNo = 1;
+            let lastDispatchId: string | undefined;
+            // 「任务已完成」以整项 runBackgroundTask 已正常完成为准（不能只看子代理单次 result：
+            // 子代理已吐正文但预算落盘 saveText 挂起时，任务尚未完成，取消仍必须赢并 killed）。
+            const bodyCompletedRef: { value: boolean; settled: boolean } = { value: false, settled: false };
+            const onCancelRequest = (): void => {
+              if (cancelHandoffStarted) return;
+              cancelHandoffStarted = true;
+              if (cancelMode === "teardown" || parentSig?.aborted === true) {
+                cancelSettlesAsKilled = true;
+                try { innerCancelAc.abort(); } catch { /* 已中止 */ }
+                return;
+              }
+              cancelHandoffPromise = (async () => {
+                // 只给「取消信号到达同一拍已 resolve、但 .then 标记尚未落位」的微任务栅栏（不经过真实时钟，≤12 个微任务）：
+                // 确保「取消到达这一刻已完成」不被误判成取消中，又绝不把取消到达后才完成的子代理放跑成 completed。
+                for (let i = 0; i < 12 && !bodyCompletedRef.settled; i += 1) {
+                  await Promise.resolve();
+                }
+                // 正常完成先赢只在「取消信号到达这一刻」快照判定；一旦进入取消交接，之后子代理再 completed 也不抢回终态。
+                if (bodyCompletedRef.value) {
+                  try {
+                    const hub0 = resolveBackgroundHandoffHub(ctx, parent);
+                    const open = typeof (hub0 as any)?.findOpenByTask === "function"
+                      ? (hub0 as any).findOpenByTask(bgTask.taskId) : undefined;
+                    if (open !== undefined && open.phase === "reporting" && open.handoffId !== undefined) {
+                      await hub0!.closeHandoff(String(open.handoffId), { force: true, reason: "正常完成先赢，取消交接" });
+                    }
+                  } catch { /* 清理 open 交接失败不影响已完成结算 */ }
+                  return;
+                }
+                cancelSettlesAsKilled = true;
+                const hub = resolveBackgroundHandoffHub(ctx, parent);
+                const childId = lastChildSessionId;
+                if (hub === undefined || childId.length === 0) {
+                  // 无 hub / 无 childId：保持现有立即停止行为。
+                  try { innerCancelAc.abort(); } catch { /* 已中止 */ }
+                  return;
+                }
+                try {
+                  await runCancelHandoffSequence({
+                    hub,
+                    childSessionId: childId,
+                    taskId: bgTask.taskId,
+                    ...(jobId === undefined ? {} : { jobId }),
+                    attempt: lastAttemptNo,
+                    ...(lastDispatchId === undefined ? {} : { dispatchId: lastDispatchId }),
+                    ownerSessionId: resolveOwnerSessionId(exec) ?? jobOwnerId,
+                    skill: skill.name,
+                    title: "delegate_batch:" + taskId + ":" + skill.name,
+                    stopNow: () => cancelMode === "teardown" || parentSig?.aborted === true,
+                  });
+                } catch { /* 交接异常兜底继续强停 */ }
+                // 终态现场摘要已由 closeHandoff → handoff/closed 推出；现在才 fireInterrupt("cancelled") / dispose。
+                try { innerCancelAc.abort(); } catch { /* 已中止 */ }
+              })();
+              void cancelHandoffPromise.catch(() => { /* 协程内部已全兜底 */ });
+            };
+            const forceStopForTeardown = (): void => {
+              cancelMode = "teardown";
+              cancelSettlesAsKilled = true;
+              try { cancelAc.abort(); } catch { /* 已中止 */ }
+              try { innerCancelAc.abort(); } catch { /* 已中止 */ }
+            };
+            teardownNowHook = forceStopForTeardown;
+            if (cancelMode === "teardown" || parentSig?.aborted === true) {
+              forceStopForTeardown();
+            }
+            if (cancelAc.signal.aborted) onCancelRequest();
+            else cancelAc.signal.addEventListener("abort", onCancelRequest, { once: true });
+            const detachCancelRequest = (): void => {
+              try { cancelAc.signal.removeEventListener("abort", onCancelRequest); } catch { /* ignore */ }
+            };
+            const waitCancelHandoff = async (): Promise<void> => {
+              // teardown 已立即强停运行体：绝不再等仍在后台收尾的交接协程（closePort 慢也不拖住结算）。
+              if (cancelMode === "teardown" || parentSig?.aborted === true) return;
+              if (cancelHandoffPromise !== undefined) {
+                try { await cancelHandoffPromise; } catch { /* 已兜底 */ }
+              }
+            };
             /** 本 job 完成凭据槽：只在 completed 分支装入，只传给 settleTask；绝不写入 job 输出。 */
             let pendingFullResult: BackgroundFullResultClaim | undefined;
             // 整项生命周期（截止 / 取消 / 启动 / 结果 / strict 重写）都在 runBackgroundTask 内闭环
             const body = runBackgroundTask({
-              cancelAc, taskId, skillName: skill.name, skillTag, route,
+              cancelAc: innerCancelAc, taskId, skillName: skill.name, skillTag, route,
               buildPrompt, outputContract, taskNotes,
               toolFilter, agentPreset, parentComposition, taskTier, wallClockBudgetMs, budget, parent, exec,
               // P6（办公室）：后台 job 的每次真实派发同样上报（同一套 dispatchId / attempt / 终态语义）
@@ -1785,10 +1908,16 @@ export function createDelegateBatchTool(
               backgroundTaskId: bgTask.taskId,
               // 批2：真实子代理绑定回调 → 写回控制表（jobId→childSessionId 映射 / attempt / dispatchId / runId）。
               onAttemptBound: (binding: BackgroundAttemptBinding) => {
+                if (typeof binding.childSessionId === "string" && binding.childSessionId.length > 0) {
+                  lastChildSessionId = binding.childSessionId;
+                }
+                lastAttemptNo = binding.attempt;
+                lastDispatchId = binding.dispatchId;
                 try {
                   void backgroundTasks.bindAttempt(bgTask.taskId, binding).catch(() => { /* 绑定失败不影响派发 */ });
                 } catch { /* 绑定失败不影响派发 */ }
               },
+              isCancelHandoffActive: () => cancelSettlesAsKilled,
               // M1：超时交接成功挂起 → 任务表记下 handoffWait（私有字段，不进 snapshot/事件）；返回 ok=false 只提示不冒充已停。
               onHandoffSuspended: async (info) => {
                 try {
@@ -1805,12 +1934,17 @@ export function createDelegateBatchTool(
               },
             });
             // 独立的吞掉旁路：job 生产方（jobs-local）会读 done，这里再挂一条防 unhandledRejection
+            void body.then((o: any) => {
+              bodyCompletedRef.settled = true;
+              if (o?.status === "completed") bodyCompletedRef.value = true;
+            }, () => { bodyCompletedRef.settled = true; });
             body.catch(() => { /* done 消费同一结果 */ });
             /** 拒绝分支识别到的超时归因（jobs 终态仍按 failed 结算，控制表记 timeout）。 */
             let bgTimeoutHint = false;
             const done = body.then(
-              (outcome): any => {
-                if (cancelAc.signal.aborted) {
+              async (outcome): Promise<any> => {
+                await waitCancelHandoff();
+                if (cancelSettlesAsKilled || innerCancelAc.signal.aborted) {
                   pendingFullResult = undefined;
                   return { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）" };
                 }
@@ -1830,7 +1964,8 @@ export function createDelegateBatchTool(
                 pendingFullResult = undefined;
                 return { status: "failed", detail: String(outcome?.error ?? "子代理未完成") };
               },
-              (error: any): any => {
+              async (error: any): Promise<any> => {
+                await waitCancelHandoff();
                 pendingFullResult = undefined;
                 const kind = (error as any)?.batchInterrupt;
                 // 原文优先（子会话最后可见错误）：describeJobStartError 只作非 Error 兜底，
@@ -1838,7 +1973,7 @@ export function createDelegateBatchTool(
                 const message = error instanceof Error && error.message.length > 0
                   ? error.message
                   : describeJobStartError(error);
-                // 取消 → killed（立即结算，不依赖子代理服从 signal）；超时 → failed（含「超时」原因）
+                // 取消 → killed（交接收口完成后结算，不依赖子代理服从 signal）；超时 → failed（含「超时」原因）
                 if (kind === "cancelled") {
                   return { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）" };
                 }
@@ -1846,11 +1981,12 @@ export function createDelegateBatchTool(
                   bgTimeoutHint = true;
                   return { status: "failed", detail: message };
                 }
-                return cancelAc.signal.aborted
+                return (cancelSettlesAsKilled || innerCancelAc.signal.aborted || (!cancelHandoffStarted && cancelAc.signal.aborted))
                   ? { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）：" + message }
                   : { status: "failed", detail: message };
               },
             ).then(async (settled: any) => {
+              detachCancelRequest();
               detachParentAbort();
               // 批2：终态结算（first-wins）。取消经控制表已先结算 cancelled，这里对 killed 的结算会被忽略；
               // 自然完成先结算则后续 cancel 得到 TERMINAL —— 取消与完成的竞态只结算一次。
@@ -1889,7 +2025,16 @@ export function createDelegateBatchTool(
               return settled;
             });
             return {
-              cancel: () => { try { cancelAc.abort(); } catch { /* 已中止 */ } },
+              cancel: (reason?: unknown) => {
+                if (isTeardownCancelReason(reason) || parentSig?.aborted === true) {
+                  // 宿主 owner dispose（'owner disposed'）/ jobs service dispose / 父轮已中止 → teardown，立即停不等交接。
+                  forceStopForTeardown();
+                  return;
+                }
+                if (cancelMode === "none") cancelMode = "user";
+                try { cancelAc.abort(); } catch { /* 已中止 */ }
+                if (cancelMode === "teardown") forceStopForTeardown();
+              },
               done,
             };
           },
@@ -1910,7 +2055,9 @@ export function createDelegateBatchTool(
         // 该项明确失败并保留其它已提交 job —— 绝不回退前台，也绝不整批取消。
         // **孤儿清理**：jobs.start 可能已经执行过 run()（producer 启动后才抛），没有 jobId 就再也没人
         // 能取消它 —— 这里主动中止，让运行体按 killed 结算并 dispose 子代理句柄。
+        cancelMode = "teardown";
         try { cancelAc.abort(); } catch { /* 已中止 */ }
+        try { teardownNowHook?.(); } catch { /* 忽略 */ }
         detachParentAbort();
         // M1：接手重派时 jobs.start 失败 —— 只有明确未创建（runBodyStarted=false）才释放预占；已创建过则绝不释放。
         if (takeoverHandoffId !== null && !runBodyStarted) {
@@ -1938,7 +2085,9 @@ export function createDelegateBatchTool(
 
       if (jobId === undefined) {
         // start() 未抛错但没返回 jobId：同样是未提交 → 中止可能已启动的运行体（不留孤儿）并摘监听器
+        cancelMode = "teardown";
         try { cancelAc.abort(); } catch { /* 已中止 */ }
+        try { teardownNowHook?.(); } catch { /* 忽略 */ }
         detachParentAbort();
         // M1：只有明确未创建（runBodyStarted=false）才释放接手预占；run() 已执行 → 新任务已创建，绝不释放。
         if (takeoverHandoffId !== null && !runBodyStarted) {

@@ -24,7 +24,10 @@ import {
   registerSuspendedRunRelease,
   COHUB_BACKGROUND_HANDOFF_SERVICE,
   TERMINAL_HANDOFF_SUMMARY_BYTES,
+  DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS,
+  handoffEventToNoticeInput,
 } from "../src/background-handoff.ts";
+import { formatBackgroundHandoffNotice, createBackgroundHandoffNotifier } from "../src/background-notice.ts";
 import { scheduleVerdictExpiryGuard } from "../src/delegate.ts";
 import { createBackgroundTaskRegistry } from "../src/background-tasks.ts";
 
@@ -1795,6 +1798,419 @@ async function main() {
     check("16k 到期守卫 onExpired → expireHandoffWait 恰一次且不重复 dispose（run 仅 dispose 一次）",
       expireCalls16k.length === 1 && expireCalls16k[0]?.taskId === taskId && expireCalls16k[0]?.handoffId === hid
       && h.disposals.length === 1);
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  group("17. 主动取消先交接再停（批量：delegate_control / job_kill / 重入 / 完成竞态 / teardown）");
+  const FIVE_REPLY_17 = [
+    "1. 已完成工作：C1-五项完成（已核对现场并写好草稿）",
+    "2. 当前步骤：C1-五项步骤（正在整理收尾说明）",
+    "3. 剩余事项：C1-五项剩余（仅剩回归测试未跑）",
+    "4. 文件与命令现场：C1-五项现场（改了 a.ts，跑过 ls）",
+    "5. 后续建议：C1-五项建议（接手后先跑测试）",
+  ].join("\n");
+  const FIVE_LABELS_17 = ["交接·已完成工作", "交接·当前步骤", "交接·剩余事项", "交接·文件与命令现场", "交接·后续建议"];
+
+  /** 带宿主 kill 语义的 jobs 桩：kill 同步调 producer.cancel(reason)，终态后返回 already-finished */
+  const makeCancelJobs17 = () => {
+    const started: any[] = [];
+    const service = {
+      start(spec: any) {
+        const record: any = { spec, cancelCalls: 0, producerCancelCalls: 0, doneSettled: undefined };
+        const handle = spec.run();
+        record.handle = handle;
+        record.done = handle.done.then((o: any) => { record.doneSettled = o; return o; });
+        void record.done.catch(() => { /* 防无主拒绝 */ });
+        record.producerCancel = (reason?: unknown) => {
+          record.producerCancelCalls += 1;
+          record.cancelCalls += 1;
+          return handle.cancel(reason);
+        };
+        record.cancel = (reason?: unknown) => record.producerCancel(reason);
+        started.push(record);
+        record.jobId = "job-" + started.length;
+        return record.jobId;
+      },
+      kill(id: any, _caller?: any, reason?: any) {
+        const rec = started.find((r) => r.jobId === id);
+        if (rec === undefined || rec.doneSettled !== undefined) return "already-finished";
+        rec.producerCancel(reason);
+        return "requested";
+      },
+    };
+    return { service, started };
+  };
+
+  const makeCancelHub17 = (opts: {
+    windowMs?: number;
+    sendError?: Error;
+    autoReply?: string;
+    autoReplyDelayMs?: number;
+    fallbackChildId?: string;
+    readEvents?: () => any[];
+    hangClose?: boolean;
+    onEvent?: (ev: any) => void;
+  } = {}) => {
+    const suspendCalls: any[] = [];
+    const closeCalls: any[] = [];
+    const sendCalls: any[] = [];
+    const stages: string[] = [];
+    const closedTexts: string[] = [];
+    const closedNotices: any[] = [];
+    let hubRef: any;
+    const hub: any = createBackgroundHandoffHub({
+      unresponsiveWindowMs: opts.windowMs ?? 200,
+      verdictBudgetMs: 60_000,
+      sendInstruction: (input: any) => {
+        sendCalls.push(input);
+        if (opts.sendError !== undefined) throw opts.sendError;
+        if (opts.autoReply !== undefined) {
+          const childId = String(input?.childSessionId ?? input?.childId ?? "") || (opts.fallbackChildId ?? "bg1");
+          const text = opts.autoReply;
+          setTimeout(() => {
+            hubRef.observeSessionEvent(childId, {
+              type: "assistant/message",
+              data: { message: { content: [{ type: "text", text }] } },
+            });
+          }, opts.autoReplyDelayMs ?? 20);
+        }
+        return "m-cancel-" + sendCalls.length;
+      },
+      readSession: () => ({ events: opts.readEvents !== undefined ? opts.readEvents() : [] }),
+      suspend: (input: any) => { suspendCalls.push(input); },
+      close: (input: any) => {
+        closeCalls.push(input);
+        if (opts.hangClose === true) return new Promise<void>(() => { /* 模拟强停确认端口挂起 */ });
+      },
+    });
+    hubRef = hub;
+    // 与生产一致：input 入账 notifier 补齐 noticeId/dedupeKey 后用 formatBackgroundHandoffNotice 渲染
+    const notifier = createBackgroundHandoffNotifier({ autoRetry: false, deliver: () => {} });
+    notifier.on((notice: any) => {
+      if (notice.stage === "closed") {
+        closedNotices.push(notice);
+        closedTexts.push(formatBackgroundHandoffNotice(notice));
+      }
+    });
+    const unsub = hub.subscribe((ev: any) => {
+      if (opts.onEvent !== undefined) opts.onEvent(ev);
+      const input = handoffEventToNoticeInput(ev, { summaryBytes: 4096 });
+      if (input !== undefined) {
+        stages.push(input.stage);
+        notifier.notify(input);
+      }
+    });
+    return {
+      hub, suspendCalls, closeCalls, sendCalls, stages, closedTexts, closedNotices,
+      dispose() { try { unsub(); } catch { /* ignore */ } notifier.dispose(); hub.dispose(); },
+    };
+  };
+  const ownerExec17 = (h: any) => ({ agent: h.exec.agent, signal: undefined });
+
+  // 17a（B1 + B5 delegate_control）：批量取消 + 五项回复 → 摘要含五项、cohub cancelled（非 timeout）、closed、不挂起、只交接一次
+  {
+    const reg: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs = makeCancelJobs17();
+    const hc = makeCancelHub17({ windowMs: 5000, autoReply: FIVE_REPLY_17 });
+    const h = makeHarness({
+      hub: hc.hub, jobs, config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => { /* 不自行完成 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "c1", skill: "co-fixer", prompt: "任务 17a" }] }, h.exec);
+    await waitFor(() => h.spawned.length === 1 && reg.list().length === 1, 500);
+    const taskId = String(reg.list()[0]?.taskId ?? "");
+    const control: any = createDelegateControlTool({}, { backgroundTasks: reg });
+    const t0 = Date.now();
+    const cancelRes: any = await settleWithin(control.execute({ action: "cancel", taskId }, ownerExec17(h)), 2000);
+    const done: any = await settleWithin(jobs.started[0].done, 3000);
+    const elapsed = Date.now() - t0;
+    const rec: any = hc.hub.listRecords().find((r: any) => r.reason === "cancel");
+    const snap: any = reg.get(taskId);
+    check("17a delegate_control cancel 成功返回 ok:true（未被拒）", cancelRes !== "TIMEOUT" && cancelRes?.ok === true);
+    check("17a 子代理五项提前收口 → done 及时 killed（远小于 5s 窗口）且非 timeout/completed",
+      done !== "TIMEOUT" && done?.status === "killed" && elapsed < 3000);
+    check("17a cohub 控制表终态为 cancelled（不是 timeout）", snap?.state === "cancelled");
+    check("17a 非 completed 终态不留可读 resultRef（readResult 返回 undefined）", (await reg.readResult(taskId, 0, 64)) === undefined);
+    check("17a hub 阶段 closed、stopConfirmed=true，suspend 从未调用",
+      rec?.phase === "closed" && rec?.stopConfirmed === true && hc.suspendCalls.length === 0);
+    check("17a 只交接一次（send=1, close=1），阶段序列恰为 [reporting, closed]",
+      hc.sendCalls.length === 1 && hc.closeCalls.length === 1 && hc.stages.join(",") === "reporting,closed");
+    const text17a = hc.closedTexts[hc.closedTexts.length - 1] ?? "";
+    check("17a closed 摘要含子代理回复的五项具体内容与全部五项标签",
+      FIVE_LABELS_17.every((l) => text17a.includes(l)) && ["C1-五项完成", "C1-五项步骤", "C1-五项剩余", "C1-五项现场", "C1-五项建议"].every((v) => text17a.includes(v)));
+    check("17a closed 摘要尾注标明主动取消收口按 cancelled 结算且不冒充挂起",
+      text17a.includes("主动取消已收口") && text17a.includes("任务按 cancelled 结算") && !text17a.includes("已挂起待裁决"));
+    check("17a 取消交接窗口未把子代理正文冒充 completed 正文（job done 无成功正文 result）",
+      done === "TIMEOUT" || done.result === undefined || !String(done.result).includes("C1-五项完成"));
+    hc.dispose();
+  }
+
+  // 17b（B2）：批量取消 + 子代理不回复 → 短窗口到期强停，仍推出现场摘要（工具/命令/轮次 + 缺项标注），终态 cancelled
+  {
+    const sceneEvents = [
+      { type: "tool/call", seq: 1, data: { name: "bash", callId: "call-17b", arguments: JSON.stringify({ command: "git status --short" }) } },
+      { type: "tool/result", seq: 2, data: { message: { toolCallId: "call-17b", content: [{ type: "text", text: "M src/a.ts" }], isError: false } } },
+      { type: "turn/end", seq: 3, data: { reason: { kind: "error", error: { code: "UPSTREAM_RESET", message: "连接被重置" } } } },
+    ];
+    const reg: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs = makeCancelJobs17();
+    const hc = makeCancelHub17({ windowMs: 120, readEvents: () => sceneEvents });
+    const h = makeHarness({
+      hub: hc.hub, jobs, config: { backgroundTasks: reg },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => { /* 子代理永不回复 */ }),
+    });
+    await h.tool.execute({ tasks: [{ id: "c2", skill: "co-fixer", prompt: "任务 17b" }] }, h.exec);
+    await waitFor(() => h.spawned.length === 1 && reg.list().length === 1, 500);
+    // 子代理取消前已在干活的现场（observer 实时观察 + collectScene 回读双通道同源事件）
+    for (const ev of sceneEvents) hc.hub.observeSessionEvent("bg1", ev);
+    const taskId = String(reg.list()[0]?.taskId ?? "");
+    const t0 = Date.now();
+    await reg.cancel({ taskId, actorSessionId: "p-bg", reason: "用户取消-不回复" });
+    const done: any = await settleWithin(jobs.started[0].done, 2000);
+    const elapsed = Date.now() - t0;
+    const rec: any = hc.hub.listRecords().find((r: any) => r.reason === "cancel");
+    const text17b = hc.closedTexts[hc.closedTexts.length - 1] ?? "";
+    check("17b 子代理不回复 → 等满短窗口后强停（elapsed ≥100ms 且 <2000ms，不等 10s 默认窗口）",
+      done !== "TIMEOUT" && done?.status === "killed" && elapsed >= 100 && elapsed < 2000);
+    check("17b cohub 终态 cancelled（不是 timeout）", reg.get(taskId)?.state === "cancelled");
+    check("17b hub closed、缺回复标记 reportMissing=true、suspend 0 次",
+      rec?.phase === "closed" && rec?.reportMissing === true && hc.suspendCalls.length === 0);
+    check("17b 未收到回复仍推出 closed 现场摘要且含缺项标注",
+      text17b.includes("主动取消已收口") && text17b.includes("（未收到，缺项）") && text17b.includes("尚未收到任何交接回复"));
+    check("17b 现场摘要含观察推断的现场工具 bash、命令 git 及轮次结束信息",
+      text17b.includes("现场·最近工具") && text17b.includes("bash")
+      && text17b.includes("现场·命令") && text17b.includes("git")
+      && text17b.includes("现场·轮次结束"));
+    hc.dispose();
+  }
+
+  // 17c（B3）：hub 不可用 / 无 childId / requestHandoff 返回 ok:false → 立即停，不卡住、不等满窗口
+  {
+    // 17c-1 hub 不可用（无交接服务）
+    const reg1: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs1 = makeCancelJobs17();
+    const h1 = makeHarness({
+      jobs: jobs1, config: { backgroundTasks: reg1 },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await h1.tool.execute({ tasks: [{ id: "c3a", skill: "co-fixer", prompt: "无 hub" }] }, h1.exec);
+    await waitFor(() => h1.spawned.length === 1 && reg1.list().length === 1, 500);
+    const taskId1 = String(reg1.list()[0]?.taskId ?? "");
+    const t1 = Date.now();
+    await reg1.cancel({ taskId: taskId1, actorSessionId: "p-bg", reason: "无 hub 取消" });
+    const done1: any = await settleWithin(jobs1.started[0].done, 600);
+    check("17c-1 无 hub → 立即强停（<500ms 结算 killed），终态 cancelled 非 timeout",
+      done1 !== "TIMEOUT" && done1?.status === "killed" && (Date.now() - t1) < 500 && reg1.get(taskId1)?.state === "cancelled");
+
+    // 17c-2 无 childId（startActivation 回执 childId 为空串）
+    const reg2: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs2 = makeCancelJobs17();
+    const hc2 = makeCancelHub17({ windowMs: 5000 });
+    const h2 = makeHarness({
+      hub: hc2.hub, jobs: jobs2, config: { backgroundTasks: reg2 },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+      onHandle: (handle: any) => { handle.childId = ""; },
+    });
+    await h2.tool.execute({ tasks: [{ id: "c3b", skill: "co-fixer", prompt: "无 childId" }] }, h2.exec);
+    await waitFor(() => h2.spawned.length === 1 && reg2.list().length === 1, 500);
+    await new Promise((r) => setTimeout(r, 20)); // 等 attempt 绑定完成（childId 仍为空）
+    const taskId2 = String(reg2.list()[0]?.taskId ?? "");
+    const t2 = Date.now();
+    await reg2.cancel({ taskId: taskId2, actorSessionId: "p-bg", reason: "无 childId 取消" });
+    const done2: any = await settleWithin(jobs2.started[0].done, 600);
+    check("17c-2 无 childId → 立即强停（<500ms 结算 killed），不发交接指令、终态 cancelled",
+      done2 !== "TIMEOUT" && done2?.status === "killed" && (Date.now() - t2) < 500
+      && hc2.sendCalls.length === 0 && reg2.get(taskId2)?.state === "cancelled");
+    hc2.dispose();
+
+    // 17c-3 requestHandoff 返回 ok:false（sendInstruction 抛错 → delivery failed）
+    const reg3: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobs3 = makeCancelJobs17();
+    const hc3 = makeCancelHub17({ windowMs: 5000, sendError: new Error("inbox closed") });
+    const h3 = makeHarness({
+      hub: hc3.hub, jobs: jobs3, config: { backgroundTasks: reg3 },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await h3.tool.execute({ tasks: [{ id: "c3c", skill: "co-fixer", prompt: "投递失败" }] }, h3.exec);
+    await waitFor(() => h3.spawned.length === 1 && reg3.list().length === 1, 500);
+    const taskId3 = String(reg3.list()[0]?.taskId ?? "");
+    const t3 = Date.now();
+    await reg3.cancel({ taskId: taskId3, actorSessionId: "p-bg", reason: "投递失败取消" });
+    const done3: any = await settleWithin(jobs3.started[0].done, 800);
+    check("17c-3 requestHandoff ok:false → 立即停（<800ms，不等 5s 窗口）结算 killed，终态 cancelled",
+      done3 !== "TIMEOUT" && done3?.status === "killed" && (Date.now() - t3) < 800
+      && hc3.sendCalls.length === 1 && reg3.get(taskId3)?.state === "cancelled");
+    await waitFor(() => hc3.closeCalls.length === 1, 500);
+    check("17c-3 未送达交接后台清理 close 已发出、suspend 从未调用", hc3.closeCalls.length === 1 && hc3.suspendCalls.length === 0);
+    hc3.dispose();
+  }
+
+  // 17d（B4）：已完成按 completed 不抢占；区分「子代理 result completed 但 body 未完成（saveText 挂起）」
+  {
+    // 17d-1 整项 body 已 completed → 即使直调 producer.cancel（job_kill）也不抢占、不发起交接
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeCancelJobs17();
+    const hcA = makeCancelHub17({ windowMs: 5000 });
+    const hA = makeHarness({
+      hub: hcA.hub, jobs: jobsA, config: { backgroundTasks: regA },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      respond: () => COMPLETED("17d1-最终成功正文-COMPLETED-OK"),
+    });
+    await hA.tool.execute({ tasks: [{ id: "c4a", skill: "co-fixer", prompt: "已完成任务" }] }, hA.exec);
+    const doneA: any = await settleWithin(jobsA.started[0].done, 2000);
+    await waitFor(() => regA.get(String(regA.list({ includeTerminal: true })[0]?.taskId ?? ""))?.state === "completed", 500);
+    const taskIdA = String(regA.list({ includeTerminal: true })[0]?.taskId ?? "");
+    jobsA.started[0].producerCancel(); // 任务已完成后再到达的取消（job_kill 直调 producer.cancel）
+    await new Promise((r) => setTimeout(r, 60)); // 跨过 onCancelRequest 的 20ms grace 与微任务
+    await regA.cancel({ taskId: taskIdA, actorSessionId: "p-bg", reason: "迟到取消" });
+    check("17d-1 body 已 completed：迟到取消（job_kill 直调 + service.cancel）均不抢占，仍 completed",
+      doneA?.status === "completed" && regA.get(taskIdA)?.state === "completed");
+    check("17d-1 交接未发起（无 handoff 记录、send=0），completed 正文仍可读",
+      hcA.hub.listRecords().length === 0 && hcA.sendCalls.length === 0
+      && String(doneA?.result ?? "").includes("17d1-最终成功正文-COMPLETED-OK")
+      && (await regA.readResult(taskIdA, 0, 200)) !== undefined);
+    hcA.dispose();
+
+    // 17d-2 子代理 result 已 completed，但整项 body 卡在 saveText 落盘 → 取消仍赢（cancelled），迟到 saveText 不复活终态
+    const LONG_17 = "17d2-超长正文触发落盘".repeat(40);
+    let saveCalls = 0;
+    let releaseSave: (v: any) => void = () => {};
+    const savePromise = new Promise<any>((resolve) => { releaseSave = resolve; });
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeCancelJobs17();
+    const hcB = makeCancelHub17({ windowMs: 5000, autoReply: FIVE_REPLY_17, autoReplyDelayMs: 15 });
+    const hB = makeHarness({
+      hub: hcB.hub, jobs: jobsB, config: { backgroundTasks: regB },
+      settings: { schedule: { wallClockBudgetMs: 60_000 }, resultBudget: { enabled: true, batchTaskMaxChars: 200 } },
+      respond: () => COMPLETED(LONG_17),
+      spillStore: { saveText: () => { saveCalls += 1; return savePromise; } },
+    });
+    await hB.tool.execute({ tasks: [{ id: "c4b", skill: "co-fixer", prompt: "saveText 挂起任务" }] }, hB.exec);
+    const saveEntered = await waitFor(() => saveCalls === 1, 500);
+    check("17d-2 前置区分成立：子代理 result 已 completed 并已进 saveText 落盘，但整项 body 尚未结算",
+      saveEntered && jobsB.started[0].doneSettled === undefined && hB.disposals.length === 0);
+    const taskIdB = String(regB.list()[0]?.taskId ?? "");
+    await regB.cancel({ taskId: taskIdB, actorSessionId: "p-bg", reason: "saveText 挂起时取消" });
+    const doneB: any = await settleWithin(jobsB.started[0].done, 2500);
+    check("17d-2 result completed 但 body 未完成 → 不误判为已完成：先交接（send=1, close=1）再停为 killed/cancelled",
+      doneB !== "TIMEOUT" && doneB?.status === "killed" && regB.get(taskIdB)?.state === "cancelled"
+      && hcB.sendCalls.length === 1 && hcB.closeCalls.length === 1 && hcB.suspendCalls.length === 0);
+    // 现在才让迟到 saveText 完成：迟到结算必须被丢弃，终态与 resultRef 均不复活
+    releaseSave({ locator: "spill://late-17d2", bytes: 4096, retrievalHint: "late" });
+    await new Promise((r) => setTimeout(r, 50));
+    check("17d-2 迟到 saveText 完成后终态仍 cancelled、仍无可读 resultRef（迟到结算隔离未破坏）",
+      regB.get(taskIdB)?.state === "cancelled" && jobsB.started[0].doneSettled?.status === "killed"
+      && (await regB.readResult(taskIdB, 0, 64)) === undefined);
+    hcB.dispose();
+  }
+
+  // 17e（B5）：job_kill 单独入口走交接；job_kill 与 delegate_control 双入口并发重入只交接一次
+  {
+    // 17e-1 仅 job_kill（jobs.kill → producer.cancel）触发交接，控制表由 settleTask 自己写成 cancelled
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeCancelJobs17();
+    const hcA = makeCancelHub17({ windowMs: 5000, autoReply: FIVE_REPLY_17 });
+    const hA = makeHarness({
+      hub: hcA.hub, jobs: jobsA, config: { backgroundTasks: regA },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await hA.tool.execute({ tasks: [{ id: "c5a", skill: "co-fixer", prompt: "job_kill 取消" }] }, hA.exec);
+    await waitFor(() => hA.spawned.length === 1 && regA.list().length === 1, 500);
+    const taskIdA = String(regA.list()[0]?.taskId ?? "");
+    const killRes = jobsA.service.kill("job-1", "sess-bg");
+    const doneA: any = await settleWithin(jobsA.started[0].done, 3000);
+    check("17e-1 宿主 job_kill（jobs.kill → producer.cancel）单独触发交接并收口为 killed",
+      killRes === "requested" && doneA !== "TIMEOUT" && doneA?.status === "killed");
+    check("17e-1 无 control cancel 兜底时 settleTask 自己把控制表写为 cancelled，摘要五项齐全",
+      regA.get(taskIdA)?.state === "cancelled" && hcA.closeCalls.length === 1 && hcA.sendCalls.length === 1
+      && (hcA.closedTexts[hcA.closedTexts.length - 1] ?? "").includes("C1-五项完成")
+      && hcA.suspendCalls.length === 0);
+    hcA.dispose();
+
+    // 17e-2 job_kill 与 delegate_control cancel 同时到达 → 重入去重只交接一次
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeCancelJobs17();
+    const hcB = makeCancelHub17({ windowMs: 5000, autoReply: FIVE_REPLY_17, autoReplyDelayMs: 60 });
+    const hB = makeHarness({
+      hub: hcB.hub, jobs: jobsB, config: { backgroundTasks: regB },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await hB.tool.execute({ tasks: [{ id: "c5b", skill: "co-fixer", prompt: "双入口重入" }] }, hB.exec);
+    await waitFor(() => hB.spawned.length === 1 && regB.list().length === 1, 500);
+    const taskIdB = String(regB.list()[0]?.taskId ?? "");
+    const controlB: any = createDelegateControlTool({}, { backgroundTasks: regB });
+    const killP = Promise.resolve(jobsB.service.kill("job-1", "sess-bg"));
+    const ctlP = controlB.execute({ action: "cancel", taskId: taskIdB }, ownerExec17(hB));
+    const producerAgainP = Promise.resolve(jobsB.started[0].producerCancel());
+    const [killResB] = await Promise.all([killP, ctlP, producerAgainP]);
+    const doneB: any = await settleWithin(jobsB.started[0].done, 3000);
+    check("17e-2 job_kill + delegate_control cancel + 重复 producer.cancel 并发重入：只交接一次、只 close 一次",
+      killResB === "requested" && doneB?.status === "killed" && regB.get(taskIdB)?.state === "cancelled"
+      && hcB.sendCalls.length === 1 && hcB.closeCalls.length === 1 && hcB.suspendCalls.length === 0);
+    hcB.dispose();
+  }
+
+  // 17f（B7）：teardown / owner 释放立即停不走 10s 窗口；user 取消在途遇 teardown 立即强停（不被挂起的 close 拖住）
+  {
+    // 17f-1 owner 释放（releaseSession → reason="owner-released"）：默认 10s 窗口下 <500ms 结算
+    check("17f-0 默认无响应窗口常量保持 10 秒（用于证明 teardown 不等它）", DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS === 10_000);
+    const regA: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsA = makeCancelJobs17();
+    const hcA = makeCancelHub17({ windowMs: DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS, hangClose: true });
+    const hA = makeHarness({
+      hub: hcA.hub, jobs: jobsA, config: { backgroundTasks: regA },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await hA.tool.execute({ tasks: [{ id: "c7a", skill: "co-fixer", prompt: "owner 释放" }] }, hA.exec);
+    await waitFor(() => hA.spawned.length === 1 && regA.list()[0]?.jobId !== undefined, 500);
+    const taskIdA = String(regA.list()[0]?.taskId ?? "");
+    const ownerIdA = String(regA.list()[0]?.ownerSessionId ?? "sess-bg");
+    const tA = Date.now();
+    const relP = regA.releaseSession(ownerIdA).catch(() => undefined);
+    const doneA: any = await settleWithin(jobsA.started[0].done, 1500);
+    const elapsedA = Date.now() - tA;
+    await relP;
+    check("17f-1 owner 释放 → 立即停（<500ms 结算 killed，不等 10s 窗口），suspend 0 次且未进入交接窗口等待",
+      doneA !== "TIMEOUT" && doneA?.status === "killed" && elapsedA < 500 && hcA.suspendCalls.length === 0 && hcA.sendCalls.length === 0);
+    check("17f-1 owner 释放后控制表终态非 timeout 且无可读 resultRef",
+      regA.get(taskIdA)?.state !== "timeout" && regA.get(taskIdA)?.state !== "completed"
+      && (await regA.readResult(taskIdA, 0, 64)) === undefined);
+
+    // 17f-2 user 取消已进入交接轮询（窗口 10s）→ teardown（父轮 abort）打断交接立即强停，不等窗口也不等挂起的 closePort
+    const regB: any = createBackgroundTaskRegistry({ publish: () => {} });
+    const jobsB = makeCancelJobs17();
+    const hcB = makeCancelHub17({ windowMs: DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS, hangClose: true });
+    const hB = makeHarness({
+      hub: hcB.hub, jobs: jobsB, config: { backgroundTasks: regB },
+      settings: { schedule: { wallClockBudgetMs: 60_000 } },
+      settleOnAbort: true, respond: () => new Promise<StubOutcome>(() => {}),
+    });
+    await hB.tool.execute({ tasks: [{ id: "c7b", skill: "co-fixer", prompt: "取消在途遇 teardown" }] }, hB.exec);
+    await waitFor(() => hB.spawned.length === 1 && regB.list()[0]?.jobId !== undefined, 500);
+    const taskIdB = String(regB.list()[0]?.taskId ?? "");
+    const ctlB: any = createDelegateControlTool({}, { backgroundTasks: regB });
+    const cancelPB = ctlB.execute({ action: "cancel", taskId: taskIdB }, ownerExec17(hB));
+    const reportingB = await waitFor(() => hcB.hub.listRecords().some((r: any) => r.reason === "cancel" && r.phase === "reporting"), 1000);
+    const tB = Date.now();
+    hB.controller.abort(); // teardown：父轮 abort
+    const doneB: any = await settleWithin(jobsB.started[0].done, 1500);
+    const elapsedB = Date.now() - tB;
+    await cancelPB;
+    check("17f-2 前置：user 取消已进入 reporting（窗口 10s，子代理未回复）", reportingB);
+    check("17f-2 交接在途收到 teardown（父轮 abort）→ <500ms 立即结算 killed，不等 10s 窗口也不等挂起的 close 端口",
+      doneB !== "TIMEOUT" && doneB?.status === "killed" && elapsedB < 500);
+    check("17f-2 teardown 打断交接时不调 suspend、控制表终态非 timeout",
+      hcB.suspendCalls.length === 0 && regB.get(taskIdB)?.state !== "timeout");
+    hcB.dispose();
+    hcA.dispose();
   }
 
   check("全程无 unhandledRejection（取消/超时/孤儿清理都不留无主拒绝）", unhandled.length === 0);

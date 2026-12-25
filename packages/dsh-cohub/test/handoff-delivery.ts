@@ -1770,6 +1770,63 @@ await check("H3 createCohubBackgroundHandoffHub：真实 ctx 构建，端到端 
   notifier.dispose();
 });
 
+await check("G-cancel 主动取消交接（reason=cancel）：closeHandoff 收口不挂起、closed 摘要标明取消收口与按 cancelled 结算", async () => {
+  const suspendCalls: any[] = [];
+  const closeCalls: any[] = [];
+  const hub = createBackgroundHandoffHub({
+    unresponsiveWindowMs: 10_000,
+    verdictBudgetMs: 60_000,
+    sendInstruction: () => "m-cancel-1",
+    readSession: () => ({ events: [] }),
+    suspend: (input) => { suspendCalls.push(input); },
+    close: (input) => { closeCalls.push(input); },
+  });
+  const stages: string[] = [];
+  let closedText = "";
+  // 与生产一致：handoffEventToNoticeInput 产出私有通知入账输入，经 notifier 入账补齐 noticeId/dedupeKey 后再格式化。
+  const notifier = createBackgroundHandoffNotifier({ autoRetry: false, deliver: () => {} });
+  notifier.on((notice) => {
+    if (notice.stage === "closed") closedText = formatBackgroundHandoffNotice(notice);
+  });
+  hub.subscribe((ev: any) => {
+    const input = handoffEventToNoticeInput(ev, { summaryBytes: DEFAULT_HANDOFF_SUMMARY_BYTES });
+    if (input !== undefined) {
+      stages.push(input.stage);
+      notifier.notify(input);
+    }
+  });
+  assert.equal(DEFAULT_HANDOFF_UNRESPONSIVE_WINDOW_MS, 10_000, "默认无响应窗口保持 10 秒");
+  const req = await hub.requestHandoff({
+    taskId: "t-cancel-1",
+    round: 1,
+    ownerSessionId: "owner-c",
+    childSessionId: "child-c",
+    reason: "cancel",
+  });
+  assert.equal(req.ok, true);
+  hub.observeSessionEvent("child-c", { type: "tool/call", seq: 1, data: { callId: "k1", name: "bash", arguments: JSON.stringify({ command: "ls -la" }) } });
+  hub.observeSessionEvent("child-c", { type: "tool/result", seq: 2, data: { message: { toolCallId: "k1", content: [{ type: "text", text: "a.txt" }] } } });
+  hub.observeSessionEvent("child-c", { type: "turn/end", seq: 3, data: { reason: { kind: "error", error: { code: "UPSTREAM_RESET", message: "连接被重置" } } } });
+
+  // 主动取消不经过 suspend，直接 closeHandoff（force 收口通道，basis 仍是 closed 允许的枚举值）
+  const closed: any = await hub.closeHandoff(req.handoffId, { force: true, reason: "主动取消后台任务" });
+  assert.equal(closed.ok, true);
+  assert.equal(closed.basis, "forced");
+  assert.equal(closed.record.phase, "closed");
+  assert.equal(suspendCalls.length, 0, "取消交接绝不调 suspend");
+  assert.equal(closeCalls.length, 1);
+  assert.ok(String(closed.record.evidence.note).includes("主动取消交接（cancel）"), "证据 note 准确说明主动取消而非无响应判定");
+  assert.ok(String(closed.record.evidence.note).includes("不挂起待裁决"));
+  assert.deepEqual(stages, ["reporting", "closed"], "取消交接只产 reporting 与 closed 通知，不产 suspended/closing 通知");
+  assert.ok(closedText.includes("已最终停止"), "closed 通知用终态标题");
+  assert.ok(closedText.includes("原因 cancel"), "摘要记录原因 cancel");
+  assert.ok(closedText.includes("主动取消已收口"), "closed 摘要尾注标明主动取消收口");
+  assert.ok(closedText.includes("任务按 cancelled 结算"), "closed 摘要尾注说明终态 cancelled");
+  assert.ok(!closedText.includes("已挂起待裁决"), "取消摘要不得误导为挂起待裁决");
+  notifier.dispose();
+  hub.dispose();
+});
+
 console.log("\nhandoff-delivery: " + passed + " passed, " + failures.length + " failed");
 if (failures.length > 0) {
   for (const failure of failures) console.log("  FAIL " + failure);
