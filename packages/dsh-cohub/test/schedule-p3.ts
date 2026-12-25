@@ -44,7 +44,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
   // DSH 0.2：Config 的 skills/schedule/delegateRetry 是 .volatile() 字段，
   // 解析输出为 Volatile<T> 引用，需 .get() 取当前快照（见 runtime-0.2.ts）。
   const def = Config({});
-  check("缺省 maxParallelBatch=5", def.schedule.get().maxParallelBatch === 5);
+  check("缺省 maxParallelBatch=Infinity（不限制）", def.schedule.get().maxParallelBatch === Number.POSITIVE_INFINITY);
   check("缺省 wallClockBudgetMs=600000", def.schedule.get().wallClockBudgetMs === 600_000);
   // useJobTracking / adaptiveBatch 已于 2026-09-03 从 ScheduleConfig 移除；以下反向断言验证不存在
   check("useJobTracking 已移除 → undefined", def.schedule.get().useJobTracking === undefined);
@@ -110,7 +110,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
   check("settings.delegateRetry.maxRetries=2", parsed.delegateRetry.maxRetries === 2);
   check("settings.delegateRetry.stall 缺省 enabled=false", parsed.delegateRetry.stall.enabled === false);
   const empty = CohubSettingsSchema({});
-  check("空 settings.schedule 缺省齐全", empty.schedule.maxParallelBatch === 5 && empty.schedule.wallClockBudgetMs === 600_000);
+  check("空 settings.schedule 缺省齐全（maxParallelBatch=Infinity 不限制）", empty.schedule.maxParallelBatch === Number.POSITIVE_INFINITY && empty.schedule.wallClockBudgetMs === 600_000);
   check("空 settings.delegateRetry 缺省 maxRetries=0", empty.delegateRetry.maxRetries === 0);
 }
 

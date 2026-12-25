@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 export const START_MARKER = "<!-- COHUB_ORCHESTRATOR_START -->";
 export const END_MARKER = "<!-- COHUB_ORCHESTRATOR_END -->";
 
-const BLOCK = `${START_MARKER}\nCoHub 默认编排入口（指导模式）。\n- 工程、代码库、部署状态、故障排查、测试、远程检查和服务操作先加载 CoHub 编排技能。\n- 主代理负责理解目标、拆分任务、准备完整任务包、派发、等待、复核和汇总；实际代码搜索、文件读取、命令、SSH、测试、部署和验证交给子代理。\n- 普通工程任务至少派发一个相关 worker；独立任务并行，简单任务合并为一个 worker；只有用户明确不委派、普通闲聊/改写，或更高优先级规则禁止时才豁免。\n- 不得把主代理直接执行的业务操作包装成已委派；工具或技能不可用时明确报告编排未生效。子代理不得递归启动 CoHub。\n${END_MARKER}`;
+const BLOCK = `${START_MARKER}\nCoHub 默认编排入口（指导模式）。\n- 工程、代码库、部署状态、故障排查、测试、远程检查和服务操作先加载 CoHub 编排技能。\n- 文件/代码变更先加载 cohub 技能的 references/efficiency.md 并完成并行可行性评估。\n- 主代理负责理解目标、拆分任务、准备完整任务包、派发、等待、复核和汇总；实际代码搜索、文件读取、命令、SSH、测试、部署和验证交给子代理。\n- 普通工程任务至少派发一个相关 worker；独立任务并行，简单任务合并为一个 worker；只有用户明确不委派、普通闲聊/改写，或更高优先级规则禁止时才豁免。\n- 不得把主代理直接执行的业务操作包装成已委派；工具或技能不可用时明确报告编排未生效。子代理不得递归启动 CoHub。\n${END_MARKER}`;
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

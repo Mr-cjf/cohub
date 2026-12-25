@@ -225,6 +225,28 @@ describe('聚合上界契约：单包硬上限与对称违规', () => {
   });
 });
 
+describe('并行委派条款：七条措辞级契约', () => {
+  for (const [role, prompt] of [
+    ['orchestrator', orchestrator],
+    ['orchestrator-gpt', orchestratorGpt],
+    ['planner', planner],
+  ] as const) {
+    test(`${role}：并行委派七条款锚串`, () => {
+      for (const phrase of [
+        '排程估算', '不排批次',        // ① 并行前置
+        '保护目的', '已知可行手段',     // ② 目的与手段
+        '按职责分文件', '调整写入归属', // ③ 文件归属与串行
+        '移出关键路径', '隔离共享资源', // ④ 瓶颈反推
+        '预计失效数', '最小改动推演',   // ⑤ 量化否决
+        '一个写入目标', '一个只读结论', '回评估能否再拆', // ⑥ 任务粒度：单写入 / 单结论 / 回评估再拆
+        '预估耗时', '15 分钟', '串行波次', // ⑦ 任务时长
+      ]) {
+        expect(prompt, `${role} 缺少短语：${phrase}`).toContain(phrase);
+      }
+    });
+  }
+});
+
 describe('GPT 专用 orchestrator 变体（co-orchestrator-gpt）', () => {
   test('分诊交给 co-planner：方案须输出任务级别/阶段划分/验证级别/Wave 分组', () => {
     expect(orchestratorGpt).toContain('分诊交给 @co-planner');

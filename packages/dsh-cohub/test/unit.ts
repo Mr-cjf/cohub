@@ -140,15 +140,15 @@ const okDelegate = capturedPrompt.includes(fixer.brief)
   && !capturedPrompt.includes('破坏性或大范围的 shell 操作前');
 console.log('delegate 注入 brief:', okDelegate ? 'PASS' : 'FAIL');
 
-// ③d 编排契约保留：orchestrator 技能关键规则原样存在（纯调度禁止 / schema / 批次 / 失败处理 / 专责审查）
+// ③d 编排契约保留：orchestrator 技能关键规则原样存在（纯调度禁止 / schema / 批规模口径 / 失败处理 / 专责审查）
 const orchContent = COHUB_SKILLS.find((s: any) => s.name === 'co-orchestrator')!.content;
 const ORCH_KEYS: [string, string][] = [
   ['纯调度禁止', '禁止使用任何文件/代码操作工具'],
   ['仅允许调度工具', '仅允许调度工具'],
   ['delegate schema 必填 skill', 'invalid arguments: missing required property "skill"'],
   ['delegate schema 必填 prompt', 'prompt'],
-  ['批次限制参数', 'schedule.maxParallelBatch'],
-  ['缺省批大小 5', '缺省 5'],
+  ['批规模由依赖拓扑与写冲突决定', '每批规模由依赖拓扑与写冲突决定'],
+  ['单批并行数量不设上限', '单批并行数量不设上限'],
   ['墙钟预算参数', 'wallClockBudgetMs'],
   ['批量并行(工具层 allSettled)', 'Promise.allSettled'],
   ['消息层多 tool_use 并发', 'tool_use'],
@@ -182,12 +182,14 @@ const okLayer1 = orchContent.includes('子代理内部')
   && orchContent.includes('不按文件数')
   && orchContent.includes('不自动合并');
 const okLayer2 = orchContent.includes('可独立执行验收')
-  && orchContent.includes('maxParallelBatch')
-  && orchContent.includes('缺省 5')
+  && orchContent.includes('单批并行数量不设上限')
+  && orchContent.includes('每批规模由依赖拓扑与写冲突决定')
   && orchContent.includes('delegate_batch')
   && orchContent.includes('tool_use');
 const okWriteConflict = orchContent.includes('写冲突')
-  && orchContent.includes('独立只读同文件可并行');
+  && orchContent.includes('独立只读同文件可并行')
+  && orchContent.includes('同文件多写先视为冲突')
+  && orchContent.includes('按职责分文件或调整写入归属');
 console.log('第一层(子代理内部工具并行):', okLayer1 ? 'PASS' : 'FAIL');
 console.log('第二层(代理间独立验收并行):', okLayer2 ? 'PASS' : 'FAIL');
 console.log('写冲突精确限定(非一律同文件串行):', okWriteConflict ? 'PASS' : 'FAIL');
@@ -199,16 +201,16 @@ const okBriefBudget = ['co-orchestrator', 'co-planner'].every((n) => {
   return s.brief.length <= 300 && /[\u4e00-\u9fff]/.test(s.brief);
 });
 const plannerBrief = COHUB_SKILLS.find((x: any) => x.name === 'co-planner')!.brief;
-// planner brief 必须给出完整并行判据（与 skills/planner.md:62-64 一致）：
-// 可独立验收 → 并行；不按文件数拆任务；同文件写冲突 → 串行；每批 ≤5。
+// planner brief 必须给出完整并行判据（与 skills/planner.md:62-67 一致）：
+// 可独立验收 → 并行；不按文件数拆任务；同文件多写先视为冲突，先查能否按职责分文件或调整写入归属，量化后选择。
 const okPlannerBrief = plannerBrief.includes('可独立验收')
   && plannerBrief.includes('无依赖/写冲突')
   && plannerBrief.includes('同问题多文件/多搜索交单代理内部并行')
   && plannerBrief.includes('不按文件数')
-  && plannerBrief.includes('同文件写冲突串行')
-  && plannerBrief.includes('每批≤5');
+  && plannerBrief.includes('同文件多写先视为冲突')
+  && plannerBrief.includes('先查能否按职责分文件或调整写入归属');
 console.log('brief 预算(≤300/含中文):', okBriefBudget ? 'PASS' : 'FAIL');
-console.log('planner brief 并行判据(独立验收/非文件数/写冲突/批上限):', okPlannerBrief ? 'PASS' : 'FAIL');
+console.log('planner brief 并行判据(独立验收/非文件数/同文件多写先视为冲突/按职责分文件或调整写入归属):', okPlannerBrief ? 'PASS' : 'FAIL');
 
 // ③f2 orchestrator brief 并行/专责语义：brief 受 ≤300 字硬约束，只承载高层契约；
 // 正文 orchestrator.md 的细粒度并行语义由 ③e 断言（子代理内部聚合 / 独立验收并行 / 写冲突精确限定）。
@@ -227,18 +229,20 @@ const okOrchBrief = orchBrief.includes('delegate_batch/ask_user_question/job_*')
   && orchBrief.includes('ask_user_question')                            // 审批工具保留
   && orchBrief.includes('co-fixer')                                     // 执行专责保留
   && orchBrief.includes('T0') && orchBrief.includes('T3')               // 任务分档保留
-  && orchBrief.includes('无依赖同批并行、有依赖串行')                      // 并行判据保留
+  && orchBrief.includes('无依赖且无写冲突同批并行，有依赖才串行')            // 并行判据保留（新口径：无依赖且无写冲突）
+  && orchBrief.includes('同文件多写先视为冲突')                            // 同文件多写先视为冲突保留
+  && orchBrief.includes('先查能否按职责分文件或调整写入归属')              // 按职责分文件/调整写入归属保留
   && orchBrief.includes('单包≤3诉求/≤2模块域')                           // 粒度硬上限保留
   && !orchBrief.includes('同文件/依赖串行');                             // 负断言：旧笼统"同文件一律串行"语义已删除
 // 正文细则保留（brief 受 ≤300 字硬约束承载不了的部分，不在 brief 中，但不得在正文丢失）：
 const okOrchDetail = orchContent.includes('并行是为省墙钟，不是为凑数')      // 并行省墙钟而非凑数
   && orchContent.includes('没有第二个独立任务时')                         // 反向：无独立任务不强行凑批
-  && orchContent.includes('单批 ≤ `schedule.maxParallelBatch`')          // 批次上限语义完整
+  && orchContent.includes('单批并行数量不设上限，每批规模由依赖拓扑与写冲突决定') // 批规模口径完整：不设上限，由依赖拓扑与写冲突决定
   && orchContent.includes('只有 UI 改动的 T1/T2 才需 co-designer')        // 专责保留：UI/视觉类才派 co-designer
   && orchContent.includes('已核实的事实')                                // 增量边界（不重跑探索）保留
   && orchContent.includes('缺省 600000ms = 10 分钟');                    // 单执行墙钟预算保留
 console.log('orchestrator brief 语义(后台通知/暂停恢复/纯调度/并行/档位):', okOrchBrief ? 'PASS' : 'FAIL');
-console.log('orchestrator 正文细则(并行省墙钟/不强行凑批/批次上限/专责co-designer/增量边界/≤10分钟):', okOrchDetail ? 'PASS' : 'FAIL');
+console.log('orchestrator 正文细则(并行省墙钟/不强行凑批/批规模口径/专责co-designer/增量边界/≤10分钟):', okOrchDetail ? 'PASS' : 'FAIL');
 
 // ③g 生成源一致：COHUB_SKILLS.content 与磁盘 skills/*.md 完全一致（需先 bun run build 重新生成）
 // 磁盘文件按 checkout 可能为 CRLF/CR，而模板字面量运行时恒为 LF：比较前仅规范化换行，其余字符/空格/内容严格相等

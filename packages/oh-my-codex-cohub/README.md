@@ -34,6 +34,8 @@ npm --prefix packages/oh-my-codex-cohub run orchestrator:enable
 
 启用命令只维护 `~/.codex/AGENTS.md` 或当前生效的 `AGENTS.override.md` 中的 CoHub 受管区块，保留其他内容；重复启用幂等。禁用使用 `orchestrator:disable`。启用后新建 Codex 会话验证入口，旧会话不能据此判定已经加载。指导模式要求主代理准备任务包并委派至少一个相关 worker；它不提供主代理的权限隔离。严格模式需要宿主额外提供可靠的主/子代理身份和独立工具权限，当前版本不宣称已具备。
 
+升级说明：已启用默认编排入口的用户，若新版本更新了受管区块（`BLOCK`），请在更新插件后于仓库根重新运行 `npm --prefix packages/oh-my-codex-cohub run orchestrator:enable`，刷新已有受管区块，再新建 Codex 会话验证。仅更新插件不会自动刷新已写入的区块。
+
 旧个人版可在新版本验证成功后卸载：
 
 ```bash

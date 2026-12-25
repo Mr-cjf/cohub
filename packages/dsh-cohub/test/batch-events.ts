@@ -10,7 +10,8 @@
 //   ③ events 约束：每 task ≤5 条、detail ≤120 字符且单行；strict 重写与违约标记由真实
 //      spawn 次数 / prompt / job.done 结果证明，不伪造 contract-retry/completed/failed 事件；
 //   ④ 预算裁剪：极小 batchTotalMaxChars 只裁 job 最终正文，提交回执的统计行与 jobId 不被裁；
-//   ⑤ 无 task 数据（空批次 / 超上限批次）不发射事件、不注册 job；
+//   ⑤ 无 task 数据（空批次）不发射事件、不注册 job；超过旧上限的 6 任务批次不再按数量拒绝，
+//      全部提交、各自注册 job、照常发射 events；
 //   ⑥ onBatchEvents 抛错不干扰提交、后台执行与结算。
 // 用法：node test/batch-events.ts（node >= 24 类型剥离）
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
@@ -370,14 +371,35 @@ function hasSubmitTiming(entry: any): boolean {
   check("空批次不发射 events（无 task 数据）", emptyRun.envelopeCount === 0);
   check("空批次返回文本不含「## task 时间线」", !emptyRun.text.includes(TIMELINE_HEADER));
 
+  // 单批硬上限已取消（缺省 maxParallelBatch=Number.POSITIVE_INFINITY）：6 任务不再按数量拒绝，
+  // 全部提交、各自注册独立 job 并真实派发（旧口径「超过上限 → 不注册 job / 不发射 events」已失效）。
   const overRun = await runBatch({
     tasks: Array.from({ length: 6 }, (_v, i) => ({ id: "over-" + i, skill: "co-fixer", prompt: "任务 " + i })),
-    respond: () => COMPLETED("不该被调用"),
+    respond: n => COMPLETED("超旧上限批次结果-" + n),
   });
-  check("超上限批次返回分批提示", overRun.text.includes("超过上限"));
-  check("超上限批次不注册 job、不 spawn", overRun.jobs.length === 0 && overRun.spawns === 0);
-  check("超上限批次不发射 events", overRun.envelopeCount === 0);
-  check("超上限批次不含「## task 时间线」", !overRun.text.includes(TIMELINE_HEADER));
+  check("超过旧上限（6 任务）不再被拒：回执为提交结果而非分批提示",
+    overRun.text.includes("后台提交结果") && overRun.text.includes("本次调用不等待结果")
+    && !overRun.text.includes("超过上限"));
+  check("6 个任务全部提交：各注册 1 个独立 job、全部 spawn（6 个 job / 6 次派发）",
+    overRun.jobs.length === 6 && overRun.spawns === 6);
+  check("6 个任务全部 status=submitted 且各自带 jobId",
+    (overRun.envelope?.results ?? []).length === 6
+    && (overRun.envelope?.results ?? []).every((r: any) =>
+      r.status === "submitted" && typeof r.jobId === "string" && overRun.jobs.some(j => j.jobId === r.jobId)));
+  check("提交回执统计行完整（并发 6 个子代理 / 已提交 6/6）",
+    overRun.text.includes("并发 6 个子代理") && overRun.text.includes("已提交 6/6 个独立后台 job")
+    && overRun.jobs.every(j => overRun.text.includes(String(j.jobId))));
+  check("6 任务批次照常发射 events（1 次，逐 task queued→submitted）",
+    overRun.envelopeCount === 1
+    && (() => {
+      const byTask = eventsByTask(overRun.envelope?.events ?? []);
+      return Object.keys(byTask).length === 6
+        && Object.values(byTask).every(list => JSON.stringify(phasesOf(list)) === JSON.stringify(["queued", "submitted"]));
+    })());
+  check("6 任务批次结算全部 completed 且正文来自各自子代理",
+    overRun.outcomes.length === 6 && overRun.outcomes.every(o => o.status === "completed"
+      && String(o.result ?? "").includes("超旧上限批次结果-")));
+  check("超旧上限批次不含「## task 时间线」", !overRun.text.includes(TIMELINE_HEADER));
 
   // 反向对照：正常批次必有提交回执/job/事件，结算后结果可达（避免上面的断言空转）
   const controlRun = await runBatch({

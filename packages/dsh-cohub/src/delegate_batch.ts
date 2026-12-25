@@ -285,9 +285,6 @@ export interface DelegateBatchEnvelope {
   events?: BatchEvent[];
 }
 
-/** 批量委派最大任务数（硬上限，防止意外超量并行压垮系统） */
-const MAX_BATCH_SIZE = 20;
-
 /**
  * 每个 task 最多保留的事件条数。
  * 事件会进上下文，必须硬限：超出**静默丢弃**（pushBatchEvent 返回 false），绝不抛错——
@@ -365,9 +362,7 @@ export function createDelegateBatchTool(
   function resolveRuntimeConfig() {
     const settingsNow = getSettings ? (getSettings() ?? {}) : {};
     const scheduleCfg = settingsNow.schedule ?? config.schedule;
-    // maxParallelBatch：从 settings 读取（默认 5，与 ScheduleConfig schema 缺省一致），与硬上限 MAX_BATCH_SIZE 取小值；
-    // 保留 MAX_BATCH_SIZE 作为绝对安全上限（防止配置错误导致超量并行）。
-    const rawMaxParallel = Math.max(1, scheduleCfg?.maxParallelBatch ?? 5);
+    // 单批并行数量不设上限，每批规模由依赖拓扑与写冲突决定：不解析/夹紧批大小，也不按任务数量拒绝；
     // P1-3（子代理结果预算）：settings 优先，config 兜底；缺省值即生效
     const budget = resolveResultBudget(settingsNow.resultBudget ?? config.resultBudget);
     // P1-1（子代理工具表裁剪）：默认开启；settings 未提供时回落 config
@@ -388,7 +383,6 @@ export function createDelegateBatchTool(
     // 后台委派固定，无 delegateBackground 配置可读（残留配置键不再读取）。
     return {
       wallClockBudgetMs: Math.max(0, scheduleCfg?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS),
-      maxParallelBatch: Math.min(rawMaxParallel, MAX_BATCH_SIZE),
       budget,
       toolFilterEnabled,
       presetEnabled,
@@ -2107,7 +2101,7 @@ export function createDelegateBatchTool(
   return defineTool({
     name: "delegate_batch",
     description: "并发执行多个子代理任务：一次调用并行派发 N 个无依赖任务，每项各自注册为一个独立后台 job 并立即返回各自 jobId。"
-      + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批默认 5（上限 20），不重试。"
+      + "直接传每项的 skill 和 prompt，无需先加载队员技能。单批任务数不设上限（缺省即不限制），不重试。"
       + "固定后台、不提供前台内联模式（schema 无 background 参数；旧参数或绕过 schema 传入均忽略并固定后台）。"
       + "回执以完成通知为主：默认等宿主完成通知，先在本地做其它独立工作、只剩等待就正常结束本轮；通知已内联完整正文时直接使用，不要重复读取；"
       + "缺正文时再按该任务返回的 jobId 用 job_output({ job_id }) 非阻塞读一次；被裁剪的受管任务凭 jobId 用 delegate_control({ action: \"result\", jobId }) 非阻塞读取已完成结果，并按 nextOffset 分页续读（UTF-8 字节，offset/limit）；禁止定时轮询 / 反复 job_output / job_list / 睡眠空转；"
@@ -2119,7 +2113,7 @@ export function createDelegateBatchTool(
       tasks: {
         type: "array",
         required: true,
-        description: "任务列表（≤maxParallelBatch）。每项仅接受 4 个字段：id(可选) / skill(必填) / prompt(必填) / scope(可选，任务粒度声明)；出现其它字段会被参数校验拒绝。",
+        description: "任务列表（不设数量上限）。每项仅接受 4 个字段：id(可选) / skill(必填) / prompt(必填) / scope(可选，任务粒度声明)；出现其它字段会被参数校验拒绝。",
         items: {
           type: "object",
           additionalProperties: false,
@@ -2189,7 +2183,7 @@ export function createDelegateBatchTool(
         throw new Error("[cohub context-gate] " + budgetAdmission.reason);
       }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
-      const { wallClockBudgetMs, maxParallelBatch, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables } = resolveRuntimeConfig();
+      const { wallClockBudgetMs, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词
       // 全部经这一份名单，与 delegate 单发路径同一条解析链。每批重建 → customRoles 热改即生效。
       // 角色表来自上面这一次 resolveRuntimeConfig（读 currentSettings() 的 volatile 快照），
@@ -2203,10 +2197,6 @@ export function createDelegateBatchTool(
 
       if (tasks.length === 0) {
         return "delegate_batch: 无任务";
-      }
-
-      if (tasks.length > maxParallelBatch) {
-        return `delegate_batch: 任务数 ${tasks.length} 超过上限 ${maxParallelBatch}，请分批执行。`;
       }
 
       // 团队限员的输入：**当前会话的 Agent 预设 id**（预设取不到 → ""，按「不限制」处理）。

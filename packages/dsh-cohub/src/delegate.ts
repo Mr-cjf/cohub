@@ -3399,7 +3399,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       }
       const { retry, stall, schedule, budget, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
-      ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch=" + (schedule?.maxParallelBatch ?? 5)
+      ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch="
+        + (Number.isFinite(schedule?.maxParallelBatch) ? schedule?.maxParallelBatch : "不限")
         + " wallMs=" + (schedule?.wallClockBudgetMs ?? WALL_CLOCK_BUDGET_MS));
 
       // ① 按 skill 名在**统一技能快照**（内置 ∪ config.customRoles）里匹配 + 查找路由配置。

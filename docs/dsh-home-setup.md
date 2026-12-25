@@ -466,7 +466,7 @@ node -e "const r=require(process.env.USERPROFILE+'/.dsh/.cohub-preset-install.js
       wallClockBudgetMs: 600000
 ```
 
-> `provider` / `model` 引用的是前面 `llm-pi-ai` 里定义的 provider（`guiyi` / `guiyi1` / `tokenproto` / `minimax-cn`）。**换机器重建时这些 provider 及其 apiKeyEnv 也得一起搬**，否则技能路由全部解析失败、回落到父模型。`schedule` 里也可以显式写 `maxParallelBatch`（本机未写，用插件缺省 3）。
+> `provider` / `model` 引用的是前面 `llm-pi-ai` 里定义的 provider（`guiyi` / `guiyi1` / `tokenproto` / `minimax-cn`）。**换机器重建时这些 provider 及其 apiKeyEnv 也得一起搬**，否则技能路由全部解析失败、回落到父模型。单批并行数量不设上限，每批规模由依赖拓扑与写冲突决定。
 
 ### 6.2 其余关键条目（逐字；以下三条各自独立，原文件中互不相邻）
 

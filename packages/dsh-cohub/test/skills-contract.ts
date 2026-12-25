@@ -14,6 +14,7 @@ const orchestrator = read("orchestrator");
 const planner = read("planner");
 const fixer = read("fixer");
 const oracle = read("oracle");
+const teamLead = read("co-team-lead");
 
 let pass = 0;
 let fail = 0;
@@ -54,7 +55,52 @@ check("专责代码审查指向 co-oracle", planner.includes("co-oracle 代码�
 check("专责 UI 审查指向 co-designer", planner.includes("co-designer UI 审查"));
 check("并行判据：可独立验收且无实依赖/写冲突", planner.includes("可独立执行验收") && planner.includes("无实依赖/写冲突"));
 check("并行判据：不按文件数/复杂度拆任务", planner.includes("不按文件数"));
-check("写冲突串行、独立只读可并行", planner.includes("同文件写冲突必须串行") && planner.includes("独立只读同文件可并行"));
+check("写冲突先按职责分文件/调整写入归属再决定串行、独立只读同文件可并行", planner.includes("同文件多写先视为冲突，决定串行前须检查能否按职责分文件或调整写入归属") && planner.includes("独立只读同文件可并行"));
+
+// ---- 用例 2b：并行委派七条条款（orchestrator / planner / team-lead） ----
+group("用例 2b：并行委派七条条款（orchestrator / planner / team-lead）");
+// 期望短语逐条手写，不从提示词正文、条款标题或生成物提取；逐角色独立断言，失败时同时给出角色名与缺失短语。
+const parallelClausePhrases = [
+  ["① 排程估算", "排程估算"],
+  ["① 不排批次", "不排批次"],
+  ["② 保护目的", "保护目的"],
+  ["② 已知可行手段", "已知可行手段"],
+  ["③ 按职责分文件", "按职责分文件"],
+  ["③ 调整写入归属", "调整写入归属"],
+  ["④ 移出关键路径", "移出关键路径"],
+  ["④ 隔离共享资源", "隔离共享资源"],
+  ["⑤ 预计失效数", "预计失效数"],
+  ["⑤ 最小改动推演", "最小改动推演"],
+  ["⑥ 写入目标", "一个写入目标"],
+  ["⑥ 只读结论", "一个只读结论"],
+  ["⑥ 回评估再拆", "回评估能否再拆"],
+  ["⑦ 预估耗时", "预估耗时"],
+  ["⑦ 15 分钟", "15 分钟"],
+  ["⑦ 串行波次", "串行波次"],
+] as const;
+const parallelRoles = [
+  { role: "orchestrator", source: orchestrator },
+  { role: "planner", source: planner },
+  { role: "teamLead", source: teamLead },
+];
+for (const { role, source } of parallelRoles) {
+  for (const [clause, phrase] of parallelClausePhrases) {
+    check(`${role} 含短语「${phrase}」（${clause}）`, source.includes(phrase));
+  }
+}
+// 负向守卫：orchestrator 与 teamLead 不得出现「默认串行」
+check("负向守卫：orchestrator 不得含「默认串行」", !orchestrator.includes("默认串行"));
+check("负向守卫：teamLead 不得含「默认串行」", !teamLead.includes("默认串行"));
+// 负向守卫补齐：planner 同样不得出现「默认串行」
+check("负向守卫：planner 不得含「默认串行」", !planner.includes("默认串行"));
+// 负向守卫扩到三个角色：其余四条禁用串（12 个 / 13 个 / 13 选 1 / 内置默认角色名单）均不得出现；
+// 禁用串为手写字面量，不从 .md 或生成物提取。
+const otherBannedPhrases = ["12 个", "13 个", "13 选 1", "内置默认角色名单"] as const;
+for (const { role, source } of parallelRoles) {
+  for (const phrase of otherBannedPhrases) {
+    check(`负向守卫：${role} 不得含「${phrase}」`, !source.includes(phrase));
+  }
+}
 
 // ---- 用例 3：fixer 委派范围纪律 ----
 group("用例 3：fixer 委派范围纪律");

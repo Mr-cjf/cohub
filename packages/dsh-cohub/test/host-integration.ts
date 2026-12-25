@@ -184,7 +184,8 @@ async function registerParentAgent(root: any, id: string) {
     // 同时确认 cordis 4.1.0 的 config 语义：普通入口拿到的是已解析数组（不是 .get() 引用）
     && Array.isArray(rawCfg?.skills) && typeof (rawCfg?.skills as any)?.get === "undefined"
     && rawCfg.skills.length === 1 && rawCfg.skills[0].name === "co-fixer");
-  check("初始 schedule 默认 batch=5", cfg?.schedule?.get?.()?.maxParallelBatch === 5);
+  // 缺省 maxParallelBatch 已改为 Number.POSITIVE_INFINITY；此处读的是 cordis.yml 显式写的 5，不是缺省值。
+  check("初始 schedule 显式配置 batch=5（来自 cordis.yml，非缺省值）", cfg?.schedule?.get?.()?.maxParallelBatch === 5);
 
   // 真实 entry.update({config})：Loader._commitVolatile 提交 volatile-only 变更（官方实际 API）
   await entry.update({ config: {
