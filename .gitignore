@@ -34,3 +34,7 @@ graphify-out/
 
 # 本地验证证据产物（E2E 报告、会话记录等，不入库）
 /artifacts/
+
+# 本机无关目录（用户数据，仅忽略不删除）
+/.local/
+/System.Diagnostics.Process (node)/
