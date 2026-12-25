@@ -18,6 +18,8 @@ const orchestrator = () => read("skills/co-orchestrator/SKILL.md");
 const cohub = () => read("skills/cohub/SKILL.md");
 const fixer = () => read("skills/co-fixer/SKILL.md");
 const readme = () => read("README.md");
+const implementationPlan = () => read("docs/efficiency-implementation-plan.md");
+const reliablePlan = () => read("docs/reliable-orchestrator-plan.md");
 
 test("默认策略：全部角色默认 none，不按角色默认附材料", () => {
   const cg = contextGuard();
@@ -89,10 +91,13 @@ test("任务状态、回传字段与状态机保留完整", () => {
   assert.match(eff, /pending \/ running \/ implemented \/ completed \/ failed \/ blocked \/ cancelled/);
 });
 
-test("fork 规则与宿主边界保留：none ≠ fork_turns=none", () => {
+test("fork 规则与宿主边界保留：ContextGuard none 不等于宿主 fork 控制", () => {
   const eff = efficiency();
   assert.match(eff, /ContextGuard 的 `none` 与宿主 `fork_turns=none` 无关/);
-  assert.match(eff, /`fork_turns=all` 继承原模型与推理设置/);
+  // 新的原生能力优先序：fork_turns none → fork_context false → 无 fork direct；不再固定假定 fork_turns=all
+  assert.match(eff, /优先使用 `fork_turns: "none"`/);
+  assert.match(eff, /其次 `fork_context: false`/);
+  assert.match(eff, /未配置有效覆盖时保持原生继承/);
   assert.match(eff, /fork_turns=none/);
   assert.match(eff, /绝不修改主会话模型或 `ultra` 设置/);
   assert.match(eff, /插件不承诺宿主不继承历史/);
@@ -121,4 +126,22 @@ test("README 说明默认 none 行为与宿主边界", () => {
   assert.match(r, /不按角色默认附加历史文件、决策、错误或依赖摘要/);
   assert.match(r, /不等于 `fork_turns=none`/);
   assert.match(r, /`ultra` 设置保持不变/);
+});
+test("历史方案顶部标注 1.9.0 现行 fork 规则与链接，不改写历史正文", () => {
+  const history = [
+    ["efficiency-implementation-plan", implementationPlan()],
+    ["reliable-orchestrator-plan", reliablePlan()],
+  ];
+  for (const [name, text] of history) {
+    const head = text.split(/\r?\n/).slice(0, 12).join("\n");
+    assert.match(head, /历史/, `${name} 顶部应标明历史上下文`);
+    assert.match(head, /1\.9\.0/, `${name} 顶部应标注现行 1.9.0 规则`);
+    assert.match(head, /\.\.\/skills\/cohub\/references\/efficiency\.md/, `${name} 顶部应链接现行效率规范`);
+    assert.match(head, /\.\.\/skills\/cohub\/references\/subagent-models\.md/, `${name} 顶部应链接子代理模型配置参考`);
+    assert.match(head, /fork_turns:\s*"none"/);
+    assert.match(head, /fork_context:\s*false/);
+    assert.match(head, /\bdirect\b/);
+  }
+  assert.match(implementationPlan(), /只有工具允许 `fork_turns=none` 时才可传入精简上下文/);
+  assert.match(reliablePlan(), /显式覆盖只在支持的 `none` 路径提交/);
 });

@@ -3,7 +3,18 @@
   "$id": "https://example.com/cohub.schema.json",
   "title": "CoHub config",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "配置文件引用的 JSON Schema。"
+    },
+    "title": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
     "graphify": {
       "type": "object",
       "description": "Graphify 代码图（MCP 只读查询通道 + 显式维护 CLI 的共享配置）",
@@ -85,23 +96,49 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "defaults": { "$ref": "#/$defs/subagentSettings" },
+        "defaults": {
+          "$ref": "#/$defs/subagentSettings"
+        },
         "roles": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "co-orchestrator": { "$ref": "#/$defs/subagentSettings" },
-            "co-planner": { "$ref": "#/$defs/subagentSettings" },
-            "co-oracle": { "$ref": "#/$defs/subagentSettings" },
-            "co-librarian": { "$ref": "#/$defs/subagentSettings" },
-            "co-explorer": { "$ref": "#/$defs/subagentSettings" },
-            "co-designer": { "$ref": "#/$defs/subagentSettings" },
-            "co-fixer": { "$ref": "#/$defs/subagentSettings" },
-            "co-observer": { "$ref": "#/$defs/subagentSettings" },
-            "co-council": { "$ref": "#/$defs/subagentSettings" },
-            "co-rule-user": { "$ref": "#/$defs/subagentSettings" },
-            "co-rule-project": { "$ref": "#/$defs/subagentSettings" },
-            "co-rule-app": { "$ref": "#/$defs/subagentSettings" }
+            "co-orchestrator": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-planner": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-oracle": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-librarian": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-explorer": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-designer": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-fixer": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-observer": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-council": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-rule-user": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-rule-project": {
+              "$ref": "#/$defs/subagentSettings"
+            },
+            "co-rule-app": {
+              "$ref": "#/$defs/subagentSettings"
+            }
           }
         }
       }
@@ -113,13 +150,22 @@
       "additionalProperties": false,
       "properties": {
         "model": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
-          "description": "模型标识；null 或省略时继承。"
+          "pattern": "^\\S(?:.*\\S)?$",
+          "description": "模型标识；null 或省略时继承。不得为空白或带首尾空白。"
         },
         "reasoning_effort": {
-          "enum": [null, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-          "description": "推理强度；null 或省略时继承。实际支持值由运行时能力校验。"
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "pattern": "^\\S(?:.*\\S)?$",
+          "description": "推理强度；null 或省略时继承。实际支持值由运行时模型能力校验，可包含 persistent 等新档位。"
         }
       }
     },

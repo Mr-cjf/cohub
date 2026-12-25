@@ -1,5 +1,18 @@
 # 变更记录
 
+## [1.9.0] - 2026-12-25
+
+### 新增
+
+- **Codex 子代理派发与审计链路**：新增 `cohub-agents` MCP（`cohub_prepare_agent` / `cohub_audit_agent`）以及 `scripts/agent-capabilities.mjs`、`scripts/agent-audit.mjs`、`scripts/dispatch-agent.mjs`。JS 宿主可逐次准备、原生 `spawn` 并回读线程审计；无脚本加载能力的宿主按技能逐步调用真实工具。
+- **全局唯一子代理配置**：默认读取 `${CODEX_HOME:-~/.codex}/oh-my-codex-cohub/config.json`，仅由 `COHUB_CONFIG` 覆盖该全局文件；`--config` 仅用于独立 CLI 诊断，不读取项目配置或旧配置，也不修改主会话。
+- **原生能力门禁与计划时效**：原生 spawn 优先使用 `fork_turns: "none"`，其次 `fork_context: false`，仅在明确支持无 fork 的直接覆盖时传模型/推理强度，不混用参数；队列补位与重试在实际发送前重读配置并重新探测，不复用旧计划，能力或配置错误明确阻断。
+
+### 验证
+
+- `scripts/validate.mjs` 增加 `cohub-agents` 注册、环境变量白名单与派发脚本打包检查；示例配置解析改用显式隔离层，不再读取用户、旧版或项目配置。
+- `test/plugin.test.mjs` 覆盖 Agents MCP 初始化/工具发现、派发 helper 公开入口与 validate 全局隔离。
+
 ## [1.8.4] - 2026-11-30
 
 ### 修复

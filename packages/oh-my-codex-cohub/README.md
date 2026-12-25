@@ -1,6 +1,6 @@
 # oh-my-codex-cohub
 
-[CoHub monorepo](https://github.com/Mr-cjf/cohub) 的 Codex 原生插件：主编排技能 `cohub`、12 个中文代理技能、3 个 Git 工作流技能和 Council MCP 服务。源码以本目录为准，安装缓存由 Codex 管理。
+[CoHub monorepo](https://github.com/Mr-cjf/cohub) 的 Codex 原生插件：主编排技能 `cohub`、12 个中文代理技能、3 个 Git 工作流技能，以及 Council、Graphify 与 `cohub-agents` MCP 服务。源码以本目录为准，安装缓存由 Codex 管理。
 
 ## 安装
 
@@ -21,7 +21,9 @@ codex plugin marketplace add .
 codex plugin add oh-my-codex-cohub@cohub
 ```
 
-marketplace 位于仓库根 `.agents/plugins/marketplace.json`，插件源指向 `./packages/oh-my-codex-cohub`。安装完成后新开会话；桌面端若未发现新 marketplace，重启应用。源码或技能补齐后不会自动更新已安装副本，需重新运行 `npm run install:codex` 并在新会话加载新版本。安装脚本随后自动补 Graphify 标准 MCP 注册（只转发配置文件路径，不设 `cwd` / 静态 workspace，见下文「Graphify 代码图（MCP）」）。用户配置文件无需重新安装；每次派发子代理时都会读取最新配置。
+marketplace 位于仓库根 `.agents/plugins/marketplace.json`，插件源指向 `./packages/oh-my-codex-cohub`。安装完成后新开会话；桌面端若未发现新 marketplace，重启应用。源码或技能补齐后不会自动更新已安装副本，需重新运行 `npm run install:codex` 并在新会话加载新版本。安装脚本随后自动调用已有 `scripts/install-graphify-mcp.mjs` 补齐 Graphify 独立用户级 MCP（仅用于旧升级兼容，已有正确条目时幂等跳过；只转发配置路径，不设 `cwd` / 静态 workspace，见下文「Graphify 代码图（MCP）」）。用户配置文件无需重新安装；每次派发子代理时都会读取最新配置。
+
+安装后在新会话检查真实工具发现：`ALL_TOOLS`（以及 `mcpServerStatus/list` / MCP 状态）应包含 `mcp__cohub_agents__cohub_prepare_agent`、`mcp__cohub_agents__cohub_audit_agent`，且会话提供 `list_agent_models` 与 `multi_agent_v1__spawn_agent` / `spawn_agent`。本版本实测 `cohub-agents` 原生注册可用；声明注册不等同于当前会话实际可用。若未加载或缺失，先重装并以新会话复验，不要手写项目路径或重复注册同名 MCP；仍未可用时停止显式派发并提示用户。Graphify 是独立用户级项，仅旧升级未补齐时运行已有 `node scripts/install-graphify-mcp.mjs` 即可，不阻塞代理派发。
 
 ## 默认编排入口
 
@@ -54,19 +56,19 @@ codex plugin remove oh-my-codex-cohub@personal
 
 主编排采用「理解 → 收集 → 规范分析 → 制定方案 → 调度执行 → 验证」，包含 ContextGuard 上下文包、任务看板和文件冲突纪律。
 
-上下文默认策略：所有角色 ContextGuard 默认 `none`——委派只携带完整任务指令（目标只表达一次、必要输入、真实约束、验收），不按角色默认附加历史文件、决策、错误或依赖摘要；任务明确选择 `relevant`/`summary` 时才附加相应材料（数量与字符软预算见[效率规范](skills/cohub/references/efficiency.md)）。`none` 不表示零任务信息，也不等于 `fork_turns=none`：宿主 fork 分支、模型/推理覆盖限制和主会话 `ultra` 设置保持不变。
+上下文默认策略：所有角色 ContextGuard 默认 `none`——委派只携带完整任务指令（目标只表达一次、必要输入、真实约束、验收），不按角色默认附加历史文件、决策、错误或依赖摘要；任务明确选择 `relevant`/`summary` 时才附加相应材料（数量与字符软预算见[效率规范](skills/cohub/references/efficiency.md)）。`none` 不表示零任务信息，也不等于 `fork_turns=none` 或 `fork_context=false`：宿主 fork 控制、模型/推理覆盖限制由原生 spawn 能力决定，模型选择只影响子代理，主会话 `ultra` 设置保持不变。
 
 ## 批量操作
 
 普通任务只执行必要的理解、收集、规则分析、规划、执行和验证步骤；复杂任务可采用完整流程。Codex 版的规划、调度和执行技能共享[效率规范](skills/cohub/references/efficiency.md)与[批量操作规范](skills/cohub/references/batch-execution.md)：
 
 - **文件**：集中搜索和读取，关联文件合并为一次补丁，同文件写入串行，保留用户及其他代理改动。
-- **代理**：就绪队列准备、原生调用连续发送、容量补位及实际派发验收遵循[效率规范](skills/cohub/references/efficiency.md)的 `dispatch_prepare` / `dispatch_send` 契约。插件不设并发数上限，但单包内容体量受[批量操作规范](skills/cohub/references/batch-execution.md)的「单包容量上限」约束（诉求 ≤3、模块域 ≤2，禁跨模块合成判定），超限拆包同批并行；实际启动间隔由宿主决定。
+- **代理**：每次实际派发走 `prepare → spawn → audit`（`cohub_prepare_agent` → 真实原生 spawn → `cohub_audit_agent`），活跃队列、原生调用连续发送、容量补位与失败记账遵循[效率规范](skills/cohub/references/efficiency.md)的 `dispatch_prepare` / `dispatch_send` 契约。队列只缓存任务意图；补位、重试或配置变化后，发送前重新读取唯一全局配置并重新探测能力，绝不复用旧计划；能力或配置错误明确阻断，不可静默降级。插件不设并发数上限，但单包内容体量受[批量操作规范](skills/cohub/references/batch-execution.md)的「单包容量上限」约束（诉求 ≤3、模块域 ≤2，禁跨模块合成判定），超限拆包同批并行；实际启动间隔由宿主决定。
 - **命令**：独立命令一轮并行调用，有依赖或共享生成目录、锁文件、测试状态时串行；逐项记录结果及运行会话。
 - **验证**：执行批次可标记 `implementation-only`，整批写入结束后由指定负责人统一构建及测试，验证前保持 `implemented` 状态。
 - **失败**：仅阻断失败项的下游，独立任务可继续；确认旧执行已结束并修复原因后，重跑受影响的任务和检查。
 
-这些是调度与执行指令，使用当前会话实际提供的 Codex 工具，不额外注册批量执行 MCP 工具。
+这些是调度与执行指令，使用当前会话实际提供的 Codex 原生工具与 `cohub-agents` MCP（仅 prepare/audit），不额外注册批量执行或宿主调度工具。不直接加载脚本的宿主按[子代理模型配置参考](skills/cohub/references/subagent-models.md)逐步调用真实原生工具，`scripts/dispatch-agent.mjs` 不是插件自动拦截器，也不宣称强制劫持宿主 spawn。
 
 ### 日志摘要与检查证据
 
@@ -115,7 +117,7 @@ node scripts/check-evidence.mjs check --spec ../.task/check.json --evidence ../.
 | co-rule-project | 项目 `AGENTS.md` 及 `.rules/*.md` |
 | co-rule-app | `.codex/rules/*.md` |
 
-这些角色是技能指令，由主代理使用当前环境提供的子代理工具委派。
+这些角色是技能指令，由主代理使用当前环境提供的真实原生工具委派。每次派发走 `cohub_prepare_agent` → 原生 spawn → `cohub_audit_agent`；不直接加载脚本的宿主按[子代理模型配置参考](skills/cohub/references/subagent-models.md)逐步调用真实工具。
 
 ## 工作流技能
 
@@ -129,13 +131,18 @@ node scripts/check-evidence.mjs check --spec ../.task/check.json --evidence ../.
 
 三个工作流与代理角色遵循相同行为纪律：总结只读、无固定分支或硬编码 remote、不 `git add .`、不 amend/force push、不绕过 hooks、授权分别确认。仓库根 `.opencode/skills/` 提供同套工作流的 OpenCode 技能入口（`git-commit` / `git-commit-release` / `branch-summary`）。
 
-旧版 `agents` 配置不生效；`subagents` 可按字段为子代理提供模型和推理强度参数，再交给 Codex 原生工具派发。批量解析 CLI 只输出结果，不自行启动子代理；实际派发仍由原生工具依据其参数支持情况执行。显式模型或强度需要从当前会话工具能力中校验，模型不可用时会报错，不会静默降级。
+旧版 `agents` 配置不生效；`subagents` 可按字段为子代理提供模型和推理强度参数，再交给 Codex 原生工具派发。显式模型或强度必须依据当前会话探测到的能力校验，模型不可用或配置无效时必须明确阻断，不可静默降级。
 
 ### 子代理模型配置
 
-配置按字段合并，优先级从高到低为：本次委派覆盖 > 项目 `.codex/cohub.json` > `COHUB_CONFIG` 或 CLI `--config` 指定文件 > 用户 `~/.codex/oh-my-codex-cohub/config.json` > 旧版 `~/.config/oh-my-codex-cohub/config.json` > Codex 原生继承。`COHUB_CONFIG` 和 `--config` 是同一优先级；如果显式指定的文件不存在或无效，会报错，不会回退。旧路径仅在较高层没有覆盖对应字段时参与合并。
+子代理配置只影响子代理，不改变主会话，使用唯一全局 JSON 文件：
 
-每层先合并 `subagents.defaults`，再由 `subagents.roles.<co-role>` 的同名字段覆盖。字段缺失会继续采用较低层的值；字段设为 `null` 会清除该字段的 CoHub 覆盖并回到原生继承。只配置一两个角色即可，`defaults` 和 `roles` 也都可省略。示例：
+- 默认路径：`${CODEX_HOME:-~/.codex}/oh-my-codex-cohub/config.json`。
+- `COHUB_CONFIG` 必须使用绝对路径指定唯一的全局配置文件，相对路径会被拒绝。
+- 设置 `CODEX_HOME` 时也必须使用绝对路径，相对路径会被拒绝。
+- 不使用项目文件或旧配置；`--config` 仅用于独立 CLI 诊断（`scripts/resolve-agents.mjs`），常规 `cohub_prepare_agent` 与派发不读取其他配置。
+
+配置仅读取 `subagents.defaults` 与 `subagents.roles.<co-role>` 中的 `model`、`reasoning_effort` 字段；先合并同层 `defaults`，再由同层角色字段覆盖。字段缺失保持已有值，字段设为 `null` 清除该字段的 CoHub 覆盖并回到原生继承。旧版 `agents` 字段不执行、不映射。只配置一两个角色即可，`defaults` 和 `roles` 也都可省略。以下仅为结构模板，不是模型推荐：
 
 ```json
 {
@@ -148,39 +155,28 @@ node scripts/check-evidence.mjs check --spec ../.task/check.json --evidence ../.
 }
 ```
 
-`model` 与 `reasoning_effort` 可分别省略或设为 `null` 以继承。支持的推理强度以当前工具为准；resolver 根据当前工具提供的模型和能力校验，发现无效或不支持的显式设置时会报错。CLI 用法：
+可用模型与推理强度必须来自当前会话的 `list_agent_models({})` 原始输出和真实 spawn 工具描述/`inputSchema`，不提供静态模型映射或推荐，也不假定所有模型使用同一个最高档。配置无效、角色未知或模型/强度不可用时必须明确阻断，不可静默降级。正常派发无需手写 `runtime-caps.json`，下面命令仅用于独立 CLI 诊断（`runtime-caps.json` 也只用于该场景）。配置示例见 [`config/cohub.example.json`](config/cohub.example.json) 和 [`config/subagents.example.json`](config/subagents.example.json)：
 
 ```bash
 npm run resolve:agents -- --roles co-explorer,co-oracle --cwd . --capabilities runtime-caps.json
 ```
 
-解析结果中的 `spawnArgs` 供原生子代理工具使用。CLI 不执行任务或启动子代理。配置示例见 [`config/cohub.example.json`](config/cohub.example.json) 和 [`config/subagents.example.json`](config/subagents.example.json)。
+### 子代理派发（prepare → spawn → audit）
 
-### 部署映射示例（CC Switch 聚合模式）
+派发前检查当前 `ALL_TOOLS`（以及 `mcpServerStatus/list` / MCP 状态）：必须具备 `list_agent_models`、`multi_agent_v1__spawn_agent` 或 `spawn_agent`、`mcp__cohub_agents__cohub_prepare_agent`、`mcp__cohub_agents__cohub_audit_agent`。本版本实测 `cohub-agents` 原生注册可用，但声明注册不等同于当前会话实际可用；未加载或缺失时停止显式派发并提示用户检查插件/MCP 状态，不要手写项目路径或重复注册同名 MCP，也不得把不声称已委派的等价安全路径误报为成功。
 
-以下为用户级实际部署映射，仅作参考；示例配置遵守 `null`/继承约定，不内联具体模型。每个模型一律使用其自身支持的最高档推理强度（`ultra` 或 `max`），不存在跨模型统一的最高档。
+`.mcp.json` 注册 `cohub-agents` 服务（`node ./mcp/agents_server.mjs`，白名单转发 `COHUB_CONFIG`、`CODEX_HOME`），暴露两个真实工具：
 
-| 角色 | model | effort |
-|------|-------|--------|
-| co-orchestrator | gpt-6.1-sol | ultra |
-| co-planner | gpt-6-astra | ultra |
-| co-oracle | gpt-6-astra | ultra |
-| co-librarian | gpt-6-luna | max |
-| co-explorer | gpt-6-luna | max |
-| co-designer | gpt-6-luna | max |
-| co-fixer | gpt-6-luna | max |
-| co-observer | gpt-6-luna | max |
-| co-council | gpt-6-astra | ultra |
-| co-rule-user | ccs-minimax/MiniMax-M3.1-Flash | max |
-| co-rule-project | ccs-minimax/MiniMax-M3 | ultra |
-| co-rule-app | ccs-minimax/MiniMax-M3 | ultra |
+- `cohub_prepare_agent({role, modelList, spawnTool, inherited?})`：每次调用都会读取唯一全局配置。`modelList` 为 `list_agent_models({})` 的原始列表文本/结构；`spawnTool` 为真实 `ALL_TOOLS` 中 spawn 工具的 `{name, description?, inputSchema?}`，可同时提供 `description` 与 `inputSchema`，以 `inputSchema` 为准；`inherited?` 为当前继承值。返回 `{plan, configPath, configPresent, warnings}`；`plan` 含 `role`、可选的 `model`/`reasoning_effort`、`spawnArgs`、`source` 与可选 `fieldSources`。默认全局配置不存在时返回 `configPresent: false` 并保持原生继承（带 `warnings`）；显式 `COHUB_CONFIG` 缺失、配置无效、角色未知或模型/强度不受支持时返回错误并阻断。
+- `cohub_audit_agent({taskId, plan, configPath, receipt?, thread?, inherited?, failed?})`：只传筛选后的 `receipt={agent_id, model?, reasoning_effort?}` 与 `thread={id, model?, reasoningEffort?}`，`inherited?` 为顶层可选可信继承基线，不粘贴完整回执、线程、prompt 或日志；宿主线程用 `mcp__codex_app__read_thread({threadId, includeTurns:false, includeOutputs:false})` 读取后只筛选上述字段。返回包含 `requested`、`actual`、`status`、`agentId`、`evidence`（以及可选的 `note`）。`status` 为 `confirmed` / `unverified` / `mismatch` / `failed`：`confirmed` 表示观测实际值与请求匹配，`unverified` 表示实际值未知、无法读取或纯继承缺少可信 `inherited` 基线（未知不是启动失败），`failed` 表示启动失败或缺少有效 `agent_id`，`mismatch` 表示观测值/计划冲突或与请求不符；启动后 audit 失败时保留 `agentId` 并记 `unverified`，已启动未核验不重派。
 
-注意事项：
+原生 spawn 参数规则：原样提交 `plan.spawnArgs` 与完整任务消息；优先使用 `fork_turns: "none"`，其次支持 `fork_context: false`，两者都不支持时仅当工具明确声明无 fork 的 `direct` 模式才直接传 `model`/`reasoning_effort`；不混用 fork 参数，仅所选无 fork 模式支持时才传模型/推理参数，未配置有效覆盖时保持原生继承。`plan` 与 `spawnArgs` 是请求值，不是已确认的实际值；只有回执或线程观测匹配后才记为 `confirmed`。
 
-- `ccs-minimax/` 前缀由 CC Switch 聚合模式生成，`ccs-minimax` 这个 key 与供应商永久绑定。
-- MiniMax 不支持 search tool、无 `apply_patch_tool_type`；`ccs-minimax/MiniMax-M3` 缺 `medium` 档。
-- 跨供应商 subagent 若出现 `Encrypted function output content could not be decrypted`，需启用 Classic sub-agent tools 并确认 `multi_agent_v2` 未开启。
-- catalog 由 CC Switch 生成，手工修改会被覆盖；模型列表变更后需重启 Codex。
+队列只缓存任务意图；补位、重试或配置变化后，在实际发送前重新读取唯一全局配置并重新探测能力，绝不复用旧计划。能力或配置错误明确阻断该项，不可静默降级；工具未加载时停止显式派发并提示用户，或使用不声称已委派的等价安全路径。纯继承缺少可信 `inherited` 基线、启动后 audit 失败均记 `unverified`，保留 `agentId`，已启动未核验不重派。插件不宣称强制劫持宿主 spawn，也不替代宿主的调度与等待。
+
+不直接加载脚本的 Codex 会话无需动态 import，可在 `functions.exec` 中按[子代理模型配置参考](skills/cohub/references/subagent-models.md)的唯一 JS 示例，通过 `ALL_TOOLS` 调用真实工具完成 `list_agent_models({})` → `cohub_prepare_agent` → 原生 spawn → `mcp__codex_app__read_thread` → `cohub_audit_agent`；禁止 `eval`、动态 `import`、自动执行外部脚本，也不读取、打印或转发用户原始配置。`scripts/dispatch-agent.mjs` 的 `dispatchAgent({taskId, role, message}, {tools, ALL_TOOLS, inherited?})` 仅面向支持直接加载 JS 的宿主，不是插件自动拦截器，也不宣称强制劫持。
+
+`resume_agent` 与 `send_input` 不是新 spawn，不能附加新模型；重派、恢复与 `mismatch` 处置遵循[效率规范](skills/cohub/references/efficiency.md)，不能以复用旧 thread 跳过新的 `prepare → spawn → audit`，已在运行的任务不热切换。
 
 ## Council 配置
 
@@ -227,17 +223,19 @@ npm test
 npm run install:local
 ```
 
-`build` 校验清单版本、16 个技能（1 入口 + 12 角色 + 3 工作流）、资源路径、repo marketplace 和 MCP 环境变量。测试通过本地 HTTP 模拟服务验证 MCP 握手、工具发现、Council 汇总及配置迁移，不调用外部模型、不需要真实密钥。
+`build` 校验清单版本、16 个技能（1 入口 + 12 角色 + 3 工作流）、资源路径、repo marketplace 和 MCP 环境变量。测试通过隔离目录与本地模拟服务验证 MCP 握手、工具发现、Council 汇总、子代理准备/审计与配置隔离，不调用外部模型、不需要真实密钥。
 
 ```text
 .codex-plugin/plugin.json   Codex 兼容清单
-.mcp.json                  Council MCP 注册
+.mcp.json                  Council / Graphify / cohub-agents MCP 注册
 package.json               独立版本及开发命令
 skills/                    主编排 + 12 个代理技能 + 3 个工作流技能
-mcp/council_server.mjs      零依赖 Node.js MCP 实现
+mcp/council_server.mjs     Council 零依赖 Node.js MCP 实现
+mcp/graphify_server.mjs    Graphify 只读 MCP 实现
+mcp/agents_server.mjs      子代理 prepare/audit MCP 实现
 config/                    配置示例与 JSON Schema
-scripts/                   校验、安装、初始化
-test/                      隔离的 MCP 集成测试
+scripts/                   校验、安装、初始化、诊断与派发辅助
+test/                      隔离的 MCP 与契约测试
 assets/logo.png            插件图标
 ```
 
@@ -282,7 +280,7 @@ sha256；`npm run build` 会做 **drift 检测**（源改了没重新生成即�
 插件包根，该 cwd 会被精确判等过滤，不会当成用户工程。全部候选都不可用时 **fail closed**：工具明确报
 「无法确定可信工程根」并提示配置 `COHUB_GRAPHIFY_WORKSPACE`，不会乱扫、也不会把插件目录当成项目根。
 
-### 真实 Codex 0.172.0 实测结论（2026-11-29，隔离 CODEX_HOME + 本地 stub provider）
+### Codex MCP 实测：0.172.0 历史记录与 1.9.0 当前核验
 
 用 `codex-cli 0.172.0`（`codex-mcp-client` 0.172.0）在**两个不同最小 TS 项目**上启动 MCP 子进程，stdio tee 记录到：
 
@@ -292,10 +290,11 @@ sha256；`npm run build` 会做 **drift 检测**（源改了没重新生成即�
 | 子进程启动 cwd | `proj-a` / `proj-b` 各自的会话 workdir | 宿主**继承项目 cwd**；两个项目分别解析出各自的根（`source=startup-cwd`），模型无法传 `project_path` |
 | `cohub_graph_status` 返回值 | `project=<该项目绝对路径> source=startup-cwd` | 自动适配在「cwd 继承项目根」这条通道上成立 |
 | 插件安装形态 | `%CODEX_HOME%\plugins\cache\cohub\oh-my-codex-cohub\1.8.0`，`.mcp.json` 原样复制（相对 args + `cwd:"."`） | 插件缓存路径含 `plugins\cache\`，被 `isPluginCachePath` 判定为**非用户工程** |
-| 插件 MCP 是否被 0.172.0 exec 会话加载 | `mcp_server_count=0`、`mcp_servers=""`（`codex mcp list` 亦为 “No MCP servers configured”） | **插件内置 `.mcp.json` 通道未加载**（同轮 curated plugin sync 报 403 / 文件名过长），因此不能当作“默认自动”路径宣传 |
+| 插件 MCP 是否被 0.172.0 exec 会话加载 | `mcp_server_count=0`、`mcp_servers=""`（`codex mcp list` 亦为 “No MCP servers configured”） | 0.172.0 当时未在该 exec 会话加载插件内置 `.mcp.json`（同轮 curated plugin sync 报 403 / 文件名过长）；当前 1.9.0 已另经 `mcpServerStatus/list` 核验 `cohub-agents` 原生注册，不复用这条旧结论 |
 
-**安装器自动补标准 MCP（本机可靠通道）**：`npm run install:local` 在 `codex plugin add` 之后自动调用
-`scripts/install-graphify-mcp.mjs`，按真实安装缓存补一条**标准用户级 MCP**：
+当前 1.9.0 预演已通过 `mcpServerStatus/list` 确认 `cohub-agents` 原生注册，并暴露 `cohub_prepare_agent` 与 `cohub_audit_agent`；声明注册仍不等同于每个会话实际可用，新会话必须按上文检查 `ALL_TOOLS`。下表保留 0.172.0 历史观测。
+
+**Graphify 独立用户级 MCP（旧升级兼容）**：已有 `scripts/install-graphify-mcp.mjs` 会在 `npm run install:local` 安装后自动调用，按真实安装缓存幂等补齐该用户级条目：
 `codex mcp add cohub-graphify -- node <CODEX_HOME>/plugins/cache/<marketplace>/oh-my-codex-cohub/<version>/mcp/graphify_server.mjs`。
 不设 `cwd`、不设静态 workspace：会话启动时宿主以**项目根**为 cwd 拉起子进程（实测两个不同项目各自解析出各自的根）。
 
@@ -308,13 +307,10 @@ sha256；`npm run build` 会做 **drift 检测**（源改了没重新生成即�
 - **幂等与归属**：已指向当前版本 → 跳过（不发任何命令）；仍指向旧版本 → 判为本包自有，`mcp remove` 后重加；
   同名但不像本 server → 判为用户自定义，**拒绝覆盖**并非零退出；其它 MCP 条目（含 `cohub-council`）一律不动。
 - **CLI 视图是合并视图**（实测）：用户级条目与插件声明同名时，`codex mcp get/list` 返回用户级那条。
-  因此统一用**同名** `cohub-graphify` 注册——只有一份条目生效；插件 `.mcp.json` 保留给未来客户端，
-  即便将来被加载，它的 `cwd:"."` 落在安装缓存内仍会被 fail closed，不会双开建图。
+  因此统一用**同名** `cohub-graphify` 注册——只有一份条目生效；`.mcp.json` 仍保留声明，Graphify 在该声明下 `cwd:"."` 落在安装缓存内会被 fail closed，不会双开建图。
 - **失败诊断**：缓存里没有对应版本、`CODEX_HOME` 不可写（沙箱 / LowIL 拒绝写）、`add` 后复核不一致，
   都以非零退出并给出下一步；不谎称已注册。`--check` 只诊断不写。
-- 宿主差异（**记录事实，不是默认不可用**）：0.172.0 的 `initialize` 不含 `capabilities.roots`；
-  插件内置 `.mcp.json` 在该环境实测未被 exec 会话加载。`${CLAUDE_PLUGIN_ROOT}` 一类变量展开仍未实测，
-  代码与文档都不依赖它。
+- 宿主差异（**记录事实，不是默认不可用**）：0.172.0 的 `initialize` 不含 `capabilities.roots`，当时该 exec 会话也未加载插件内置 `.mcp.json`；1.9.0 已另经 `mcpServerStatus/list` 核验 `cohub-agents` 原生注册。`${CLAUDE_PLUGIN_ROOT}` 一类变量展开仍未实测，代码与文档都不依赖它。
 - 兜底：若工具列表里没有 `cohub_graph_query`（未注册 / 注册失败），工具 fail closed 并点名缺失；
   先 `node scripts/install-graphify-mcp.mjs --check` 看诊断，期间用 `grep` + `read` 照常工作。
 

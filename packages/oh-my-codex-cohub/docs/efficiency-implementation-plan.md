@@ -1,5 +1,7 @@
 # CoHub Codex 效率优化实施记录
 
+> 历史方案（1.4.0 设计上下文，正文保持历史记录不改写）。1.9.0 现行规则见[效率规范](../skills/cohub/references/efficiency.md)与[子代理模型配置参考](../skills/cohub/references/subagent-models.md)：原生 spawn 优先 `fork_turns: "none"`，其次 `fork_context: false`，两者都不支持且工具明确声明无 fork 的 `direct` 模式才直接传模型/推理参数。
+
 日期：2026-10-14  
 状态：1.4.0 已实现并安装。V1 通过：build、包测试 27/27、技能校验 13/13、16 个 Markdown 文件的 25 个本地链接及 diff 检查均通过。V2 复核通过，包含 Maven 类级 `Time elapsed` 行、`surefire:`/`failsafe:` 简写头和中断模块统计。真实宿主验收报告：[efficiency-forward-1.4.0](../../../.tmp/efficiency-forward-1.4.0/report.json)，验证了 A/B 同文件串行、C 依赖 A、D 独立、E 失败仅阻断 F；观察到 2 个并发子任务（含协调者共 4 个线程槽），不证明可超过 3 并发或性能提升。`oh-my-codex-cohub@cohub` 已安装并启用，版本 1.4.0，来源为本仓库；缓存位于 `C:\Users\14023\.codex\plugins\cache\cohub\oh-my-codex-cohub\1.4.0`。
 

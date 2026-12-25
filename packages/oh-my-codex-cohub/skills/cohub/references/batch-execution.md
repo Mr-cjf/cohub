@@ -44,7 +44,9 @@
 
 - 规划时为每项任务列出依赖、可读路径、独占写入范围、产出、验收标准和验证负责人；共享目录或生成输出只有明确互不覆盖时才可并行分配。
 - 委派附所用 `SKILL.md` 的绝对路径，并保留原技能指令、前置结论、写入归属和统一验证约定。只派相关角色；紧密相关的小任务可合并，但合并须满足上文单包容量上限与聚合条件，超限即拆包同批并行。
-- 就绪队列、模型参数批量解析、原生 spawn 连续发送、宿主容量、等待与失败记账统一遵循[效率规范](efficiency.md)的 `dispatch_prepare` / `dispatch_send` 契约。
+- 每次实际派发都走 `prepare → spawn → audit`：`cohub_prepare_agent` → 真实原生 spawn → `cohub_audit_agent`；不直接加载脚本的宿主按[子代理模型配置参考](subagent-models.md)逐步调用真实原生工具，`scripts/dispatch-agent.mjs` 不是插件自动拦截器。
+- 就绪队列只缓存任务意图；补位、重试或配置变化在实际发送前重新读取唯一全局配置并重新探测能力，绝不复用旧计划；能力或配置错误明确阻断，不可静默降级。宿主容量、等待与失败记账统一遵循[效率规范](efficiency.md)的 `dispatch_prepare` / `dispatch_send` 契约。
+- `resume_agent`/`send_input` 不是新 spawn，不能附加新模型；执行新任务或重派必须重新走新的 `prepare → spawn`，不能以复用 thread 跳过。必要恢复先核对线程与当前计划；审计为 `mismatch` 时停止新增工作，按实际完成情况收回独占写权后再重新委派，不得盲重放；已在运行的任务不热切换。
 
 ## 批量执行命令
 

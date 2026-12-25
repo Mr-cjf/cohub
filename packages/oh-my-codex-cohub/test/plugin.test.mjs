@@ -12,12 +12,12 @@ import { packageRoot, validate, COHUB_SKILLS, COHUB_WORKFLOWS } from "../scripts
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), "cohub-codex-test-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  return { home, env: { ...process.env, HOME: home, USERPROFILE: home,
+  return { home, env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: "",
     COHUB_CONFIG: "", COHUB_API_KEY: "", DEEPSEEK_API_KEY: "", OPENAI_API_KEY: "", MINIMAX_API_KEY: "" } };
 }
 
-function client(t, env) {
-  const child = spawn(process.execPath, [resolve(packageRoot, "mcp/council_server.mjs")], {
+function client(t, env, serverFile = "mcp/council_server.mjs") {
+  const child = spawn(process.execPath, [resolve(packageRoot, serverFile)], {
     cwd: tmpdir(), env, stdio: ["pipe", "pipe", "pipe"],
   });
   let id = 0;
@@ -218,6 +218,50 @@ test("MCP initializes and discovers both tools outside the plugin cwd", async (t
   assert.deepEqual(response.result.serverInfo, { name: "cohub-council", version: pkg.version });
   const list = await rpc("tools/list");
   assert.deepEqual(list.result.tools.map((tool) => tool.name), ["council_session", "council_presets"]);
+});
+
+test("cohub-agents MCP initializes and discovers prepare/audit tools outside the plugin cwd", async (t) => {
+  const { env } = fixture(t);
+  const rpc = client(t, env, "mcp/agents_server.mjs");
+  const response = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+  const pkg = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
+  assert.deepEqual(response.result.serverInfo, { name: "cohub-agents", version: pkg.version });
+  const list = await rpc("tools/list");
+  assert.deepEqual(list.result.tools.map((tool) => tool.name), ["cohub_prepare_agent", "cohub_audit_agent"]);
+});
+
+test("agent dispatch helpers are packaged with their public entry points", async () => {
+  const capabilities = await import("../scripts/agent-capabilities.mjs");
+  const audit = await import("../scripts/agent-audit.mjs");
+  const dispatch = await import("../scripts/dispatch-agent.mjs");
+  assert.equal(typeof capabilities.discoverCapabilities, "function");
+  assert.equal(typeof capabilities.normalizeCapabilities, "function");
+  assert.equal(typeof audit.auditAgent, "function");
+  assert.equal(typeof dispatch.dispatchAgent, "function");
+});
+
+test("validate example checks do not read user, legacy, or project configuration", (t) => {
+  const { home, env } = fixture(t);
+  const codexHome = join(home, "isolated-codex-home");
+  const project = mkdtempSync(join(tmpdir(), "cohub-codex-project-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const polluted = [
+    join(codexHome, "oh-my-codex-cohub", "config.json"),
+    join(codexHome, ".config", "oh-my-codex-cohub", "config.json"),
+    join(home, ".config", "oh-my-codex-cohub", "config.json"),
+    join(project, ".codex", "cohub.json"),
+  ];
+  for (const file of polluted) {
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, "{ invalid configuration that must not be read");
+  }
+  const result = spawnSync(process.execPath, [resolve(packageRoot, "scripts/validate.mjs")], {
+    cwd: project,
+    env: { ...env, CODEX_HOME: codexHome },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /Validated oh-my-codex-cohub@/);
 });
 
 test("Council consults configured models and gives their replies to the chair", async (t) => {

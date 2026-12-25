@@ -116,7 +116,9 @@ export function validate() {
   for (const role of roles) {
     assert.equal(schema.properties.subagents.properties.roles.properties[role].$ref, "#/$defs/subagentSettings");
   }
-  assert.deepEqual(resolveAgents(["co-explorer", "co-oracle"], { config: example }).map(({ role }) => role), ["co-explorer", "co-oracle"]);
+  // 示例解析显式提供单一层，确保 validate 不读取宿主的 user/legacy/project 配置。
+  const exampleLayers = [{ source: "example", config: example }];
+  assert.deepEqual(resolveAgents(["co-explorer", "co-oracle"], { layers: exampleLayers }).map(({ role }) => role), ["co-explorer", "co-oracle"]);
   assert.ok(example.council.presets[example.council.default_preset]);
   for (const provider of Object.values(example.council.providers)) {
     assert.ok(server.env_vars.includes(provider.api_key_env), `MCP must forward ${provider.api_key_env}`);
@@ -145,6 +147,19 @@ export function validate() {
   // 权限分层是进程边界：MCP 不得暴露建图工具（否则等于给只读角色开写路径）。
   const graphServer = readFileSync(resolve(packageRoot, "mcp/graphify_server.mjs"), "utf8");
   assert.ok(!/cohub_graph_refresh/.test(graphServer), "Graphify MCP 只能是只读 query/status");
+  // ---- Agents MCP（子代理准备/审计通道 + JS 宿主派发 helper）----
+  const agents = mcp.mcpServers["cohub-agents"];
+  assert.ok(agents, ".mcp.json 必须注册 cohub-agents");
+  assert.equal(agents.command, "node");
+  assert.equal(agents.cwd, ".");
+  assert.deepEqual(agents.args, ["./mcp/agents_server.mjs"]);
+  localPath(packageRoot, agents.args[0]);
+  for (const key of ["COHUB_CONFIG", "CODEX_HOME"]) {
+    assert.ok(agents.env_vars.includes(key), "Agents MCP 必须白名单 " + key);
+  }
+  for (const script of ["agent-capabilities.mjs", "agent-audit.mjs", "dispatch-agent.mjs"]) {
+    localPath(packageRoot, "./scripts/" + script);
+  }
   for (const role of ["co-explorer", "co-fixer", "co-oracle", "co-designer", "co-planner", "co-council"]) {
     const source = readFileSync(resolve(skillsRoot, role, "SKILL.md"), "utf8");
     assert.match(source, /references\/graphify\.md/, role + " 必须引用 Graphify 公共短规则");
@@ -173,7 +188,7 @@ export function validate() {
   }
 
   const scope = mode.repo ? "repo acceptance" : "standalone package acceptance";
-  console.log(`Validated ${pkg.name}@${pkg.version} (${scope}): ${COHUB_SKILLS.length} skills (1 entry + ${COHUB_ROLES.length} roles + ${COHUB_WORKFLOWS.length} workflows) and Council MCP + Graphify MCP`);
+  console.log(`Validated ${pkg.name}@${pkg.version} (${scope}): ${COHUB_SKILLS.length} skills (1 entry + ${COHUB_ROLES.length} roles + ${COHUB_WORKFLOWS.length} workflows) and Agents MCP + Council MCP + Graphify MCP`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) validate();
