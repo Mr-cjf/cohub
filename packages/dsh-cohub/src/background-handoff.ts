@@ -2189,6 +2189,12 @@ export function createBackgroundHandoffHub(options: CreateHandoffHubOptions = {}
       return { ok: false, reused: false, reason: "invalid-phase", record: snapshot(rec) };
     }
     const basis: HandoffClosedBy = force ? "forced" : completed ? "completed" : "unresponsive";
+    // 裁决类型在收口时不能丢：主代理裁决 continue / redirect / guide（非 stop）后，旧轮收口可能是
+    // 「已接手重派（takeover 已绑定）」或「裁决已写入但重派尚未绑定」；证据行按裁决区分。
+    // 只有 verdict=stop（或无 verdict 的强制停止 / 无响应强停）才写「主代理明确裁决最终停止」。
+    // closedBy 枚举本身不变（仍为 forced / completed / unresponsive）。
+    const handedOff = isHandedOffClose(rec, basis);
+    const verdictPendingTakeover = basis === "forced" && rec.verdict !== undefined && rec.verdict !== "stop" && !handedOff;
     if (rec.phase !== "closing") {
       if (basis === "unresponsive" && !rec.unresponsive) {
         rec.unresponsive = true;
@@ -2206,7 +2212,11 @@ export function createBackgroundHandoffHub(options: CreateHandoffHubOptions = {}
         ...(rec.lastProgressAt === undefined ? {} : { lastProgressAt: rec.lastProgressAt }),
         sceneReadStatus: rec.scene.readStatus,
         note: basis === "forced"
-          ? "主代理明确裁决最终停止（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
+          ? handedOff
+            ? "主代理裁决 " + String(rec.verdict) + " 并已接手重派（新任务 " + String(rec.takeover?.newTaskId ?? "-") + "）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
+            : verdictPendingTakeover
+              ? "主代理已裁决 " + String(rec.verdict) + "，但接手重派尚未绑定；按最终停止收口（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
+              : "主代理明确裁决最终停止（force）；非无响应判定。缺回复=" + (rec.reportMissing ? "是" : "否")
           : basis === "completed"
             ? "已收到完整五项交接（已完成交接）；非无响应判定、非强制停止。缺回复=" + (rec.reportMissing ? "是" : "否")
             : "无响应窗口 " + windowMs + "ms 到期：投递=已送达，进度=" + rec.progressCount + " 次，截止点=" + String(rec.deadlineAt ?? "-") + "，缺回复=" + (rec.reportMissing ? "是" : "否"),
@@ -2344,6 +2354,22 @@ const HANDOFF_STAGE_HINTS: Readonly<Record<BackgroundHandoffNoticeStage, string>
   closed: "已最终停止：强停前已固化证据；缺项以证据为准，不再补问。",
 });
 
+/** 「已交接给新任务（旧轮收口）」终态标签（仅用于裁决 continue/redirect/guide 且 takeover 已绑定的收口）。 */
+const HANDOFF_HANDED_OFF_STAGE_LABEL = "已交接给新任务（旧轮收口）";
+
+/**
+ * 收口归类：主代理裁决 continue / redirect / guide（非 stop）且已接手重派（takeover 已绑定）→
+ * 「已交接给新任务（旧轮收口）」，不是最终停止。closedBy 枚举本身不变（仍为 forced / completed / unresponsive）。
+ */
+function isHandedOffClose(rec: Pick<HandoffRecord, "verdict" | "takeover">, closedBy: HandoffClosedBy | undefined): boolean {
+  return closedBy === "forced" && rec.verdict !== undefined && rec.verdict !== "stop" && rec.takeover?.state === "bound";
+}
+
+/** 「已交接给新任务（旧轮收口）」终态摘要的尾注（仅 handedOff 收口使用；其余收口沿用 HANDOFF_STAGE_HINTS）。 */
+function handedOffHint(rec: Pick<HandoffRecord, "verdict" | "takeover">): string {
+  return "主代理裁决 " + String(rec.verdict) + " 并已接手重派（新任务 " + String(rec.takeover?.newTaskId ?? "-") + "）：旧轮已收口，缺项以证据为准，不再补问。";
+}
+
 const DELIVERY_LABELS: Readonly<Record<HandoffDeliveryStatus, string>> = Object.freeze({
   pending: "待确认",
   delivered: "已送达",
@@ -2412,7 +2438,8 @@ export function resolveHandoffSummaryBytes(value: unknown): number {
 export function buildHandoffSummary(record: HandoffRecord, options: BuildHandoffSummaryOptions = {}): string {
   const maxBytes = resolveHandoffSummaryBytes(options.maxBytes);
   const stage = options.stage ?? "reporting";
-  const stageLabel = stage === "reporting" ? "收尾中" : stage === "delivery-failed" ? "交接受阻" : stage === "suspended" ? "已挂起待裁决" : "已最终停止";
+  const handedOff = stage === "closed" && isHandedOffClose(record, record.closedBy);
+  const stageLabel = handedOff ? HANDOFF_HANDED_OFF_STAGE_LABEL : stage === "reporting" ? "收尾中" : stage === "delivery-failed" ? "交接受阻" : stage === "suspended" ? "已挂起待裁决" : "已最终停止";
   const rec = record;
   const scene = rec.scene;
   // 终态摘要（终态阶段 + 预算 ≤ 终态 1800 字节）：只保留交接五项 + 缺项标注 + 关键证据，去掉最近工具/文件/命令/正文等次要现场，把字节让给五项。
@@ -2426,7 +2453,7 @@ export function buildHandoffSummary(record: HandoffRecord, options: BuildHandoff
   ];
   const footerLines: string[] = [
     "—— 说明 ——",
-    HANDOFF_STAGE_HINTS[stage],
+    handedOff ? handedOffHint(record) : HANDOFF_STAGE_HINTS[stage],
     "交接=子代理自报；现场=观察推断（文件未落盘核验，仅相对路径与状态）；摘要按 " + maxBytes + " 字节预算逐项留位截断。",
   ];
 
@@ -2584,6 +2611,7 @@ export function handoffEventToNoticeInput(
   const budget = resolveHandoffSummaryBytes(options.summaryBytes);
   const bodyBudget = Math.max(256, budget - HANDOFF_NOTICE_RESERVE_BYTES);
   const summary = buildHandoffSummary(rec, { maxBytes: bodyBudget, stage });
+  const handedOff = stage === "closed" && isHandedOffClose(rec, rec.closedBy);
   return {
     stage,
     ownerSessionId,
@@ -2599,6 +2627,7 @@ export function handoffEventToNoticeInput(
     phase: rec.phase,
     reportMissing: rec.reportMissing,
     stopConfirmed: rec.stopConfirmed,
+    ...(handedOff ? { handedOff: true } : {}),
     summary,
     summaryBytes: budget,
     at: event.at,

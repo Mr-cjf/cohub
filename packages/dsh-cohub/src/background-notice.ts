@@ -376,6 +376,9 @@ const HANDOFF_NOTICE_STAGE_LABELS: Readonly<Record<BackgroundHandoffNoticeStage,
   closed: "已最终停止",
 });
 
+/** 终态收口归类为「已接手重派」时的标题标签（仅展示用；stage 枚举与去重键不变，仍为 "closed"）。 */
+const HANDOFF_NOTICE_HANDED_OFF_LABEL = "已交接给新任务（旧轮收口）";
+
 /** UTF-8 字节长度（不依赖 Buffer，浏览器/Node 同口径）。 */
 export function utf8ByteLength(text: string): number {
   let bytes = 0;
@@ -440,6 +443,8 @@ export interface BackgroundHandoffNotice {
   readonly phase: string;
   readonly reportMissing: boolean;
   readonly stopConfirmed?: boolean;
+  /** 收口归类（仅 stage="closed" 且主代理裁决 continue/redirect/guide 并已接手重派时为 true）：旧轮已收口、新任务接手，不是最终停止。仅影响标题展示。 */
+  readonly handedOff?: boolean;
   /** 已按字节预算生成的摘要正文（不含通知头尾）。 */
   readonly summary: string;
   /** 本条通知正文（含头尾）的 UTF-8 字节预算。 */
@@ -463,6 +468,8 @@ export interface BackgroundHandoffNoticeInput {
   readonly phase: string;
   readonly reportMissing?: boolean;
   readonly stopConfirmed?: boolean;
+  /** 收口归类（见 BackgroundHandoffNotice.handedOff）：仅 handedOff 收口为 true；其余缺省。 */
+  readonly handedOff?: boolean;
   readonly summary: string;
   readonly summaryBytes?: number;
   readonly at?: number;
@@ -480,7 +487,9 @@ export function backgroundHandoffNoticeKey(
 
 /** 渲染一条私有交接通知的完整正文（头 + 摘要 + 尾注），并保证不超过 `notice.summaryBytes` 字节。 */
 export function formatBackgroundHandoffNotice(notice: BackgroundHandoffNotice): string {
-  const stageLabel = HANDOFF_NOTICE_STAGE_LABELS[notice.stage] ?? notice.stage;
+  const stageLabel = notice.stage === "closed" && notice.handedOff === true
+    ? HANDOFF_NOTICE_HANDED_OFF_LABEL
+    : HANDOFF_NOTICE_STAGE_LABELS[notice.stage] ?? notice.stage;
   const header = "[cohub 交接通知 · " + stageLabel + "] 交接号 " + notice.handoffId
     + " · 轮次 " + String(notice.round) + " · 原因 " + String(notice.reason ?? "unknown") + "\n"
     + "taskId=" + (notice.taskId ?? "-") + " · jobId=" + (notice.jobId ?? "-")
@@ -838,6 +847,7 @@ export function createBackgroundHandoffNotifier(
       phase: input.phase,
       reportMissing: input.reportMissing === true,
       ...(input.stopConfirmed === undefined ? {} : { stopConfirmed: input.stopConfirmed }),
+      ...(input.handedOff === true ? { handedOff: true } : {}),
       summary: input.summary,
       summaryBytes: budget,
       at: typeof input.at === "number" && Number.isFinite(input.at) ? input.at : clock(),
