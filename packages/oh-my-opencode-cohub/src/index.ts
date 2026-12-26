@@ -519,22 +519,24 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
   /**
    * 从 tool.execute.after 的 output 对象中提取子会话 session ID。
    * output 形态（SDK 1.17.15）：{ title, output, metadata }。
+   * v2 原生 subagent 的 metadata 为 { sessionID, status }（大写 ID）。
    * 红线：非 ses_ 前缀的值绝不当作 childID（防止把任意文本/别名误绑定为子会话）。
    */
   function extractChildSessionId(output: unknown): string | undefined {
     if (!output || typeof output !== 'object') return undefined;
     const o = output as Record<string, unknown>;
-    // metadata 中可能包含 sessionId / taskId（仅接受 ses_ 前缀的真实子会话 ID）
+    // metadata 中可能包含 sessionID（v2 subagent）/ sessionId / taskId（仅接受 ses_ 前缀的真实子会话 ID）
     const meta = o.metadata as Record<string, unknown> | undefined;
-    if (meta) {
-      for (const key of ['sessionId', 'taskId', 'task_id', 'id']) {
+    if (meta && typeof meta === 'object') {
+      for (const key of ['sessionID', 'sessionId', 'taskId', 'task_id', 'id']) {
         const v = meta[key];
         if (typeof v === 'string' && v.startsWith('ses_')) return v;
       }
     }
     // 输出文本中可能包含 session ID（如 "session id: ses_xxx"），同样要求 ses_ 前缀
     const text = typeof o.output === 'string' ? o.output : '';
-    const m = text.match(/\b(?:session|task)[_\s]?id[:\s]+(ses_\S+)/i);
+    // 限定 ID 字符集，避免 "(sessionID: ses_xxx)" 把右括号等尾标点吞进 childID
+    const m = text.match(/\b(?:session|task)[_\s]?id[:\s]+(ses_[A-Za-z0-9_-]+)/i);
     if (m) return m[1];
     return undefined;
   }
@@ -574,19 +576,27 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
       if (res.error) return 'unknown'; // 读失败：保持未知，不假成功
       const msgs = res.data;
       if (!Array.isArray(msgs) || msgs.length === 0) return 'unknown'; // 空记录：保持未知
-      // 挑最新 assistant 消息：优先 time.created 最大（明确时序），兜底取数组最后一个 assistant
-      let latest: { info?: Record<string, unknown>; parts?: Array<Record<string, unknown>> } | undefined;
+      // 挑最新 assistant 消息：优先 time.created 最大（明确时序）。
+      // 兼容 v1（{ info:{ role, time, finish, error }, parts }）与
+      // v2 ctx.session.context 返回的存储消息（{ type:'assistant', time, finish, error, content }）。
+      let latest: { info: Record<string, unknown>; parts: Array<Record<string, unknown>> } | undefined;
       let latestCreated = -1;
       for (const item of msgs) {
-        const info = item?.info as Record<string, unknown> | undefined;
-        if (!info || info.role !== 'assistant') continue;
+        if (!item || typeof item !== 'object') continue;
+        const raw = item as Record<string, unknown>;
+        const info = (raw.info && typeof raw.info === 'object' ? raw.info : raw) as Record<string, unknown>;
+        if ((info.role ?? info.type) !== 'assistant') continue;
         const t = info.time as Record<string, unknown> | undefined;
         const created = typeof t?.created === 'number' ? t.created : -1;
-        if (created > latestCreated) { latestCreated = created; latest = item; }
+        if (created > latestCreated) {
+          latestCreated = created;
+          const rawParts = Array.isArray(raw.parts) ? raw.parts : Array.isArray(raw.content) ? raw.content : [];
+          latest = { info, parts: rawParts as Array<Record<string, unknown>> };
+        }
       }
       if (!latest) return 'unknown';
 
-      const info = latest.info as Record<string, unknown>;
+      const info = latest.info;
       const time = info.time as Record<string, unknown> | undefined;
       const created = typeof time?.created === 'number' ? time.created : undefined;
       // 新鲜度边界：最新 assistant 消息创建时间早于本轮调用开始 → 旧会话历史，不作为本轮证据
@@ -595,7 +605,7 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
       // 消息级最终错误：中止/取消 → cancelled，其余最终错误 → errored
       if (info.error) return isAbortLikeError(info.error) ? 'cancelled' : 'errored';
 
-      const parts = latest.parts ?? [];
+      const parts = latest.parts;
       // 未闭合工具轮：tool state 非 completed/error（pending/running/缺失）→ 仍在执行，不终结
       const hasOpenTool = parts.some((p) => {
         if (p.type !== 'tool') return false;
@@ -647,6 +657,11 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
    */
   function classifyTaskAfter(output: unknown): { status: 'cancelled' | 'errored' | 'running' | 'unknown' } {
     if (output && typeof output === 'object') {
+      // v2 桥接保留宿主 e.status（completed/error）并写入顶层 error：显式工具失败优先于一切 running 标记。
+      // 注意：subagent 的 e.status='completed' 仅表示派发工具调用返回，绝不在此终结子代理。
+      const o = output as Record<string, unknown>;
+      if (o.status === 'error' || o.error !== undefined) return { status: 'errored' };
+      if (o.status === 'cancelled') return { status: 'cancelled' };
       const meta = (output as Record<string, unknown>).metadata as Record<string, unknown> | undefined;
       if (meta && typeof meta === 'object') {
         if (meta.status === 'cancelled' || meta.cancelled === true) return { status: 'cancelled' };
@@ -1032,25 +1047,45 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
             });
           }
         }
-        if (input.tool === 'task') {
+        if (input.tool === 'task' || input.tool === 'subagent') {
           // 在一切注入前捕获原始用户 prompt（用于后续预算兜底降级）
           const rawPrompt = typeof output.args?.prompt === 'string' ? output.args.prompt : '';
           const rawDesc = typeof output.args?.description === 'string' ? output.args.description : '';
           const basePrompt = rawPrompt || rawDesc || '';
           const args = output.args ?? {};
-          const subagentType = typeof args.subagent_type === 'string' ? args.subagent_type : '';
+          // v1 task 用 subagent_type；v2 原生 subagent 用 agent 指定队员
+          const subagentType = input.tool === 'subagent'
+            ? (typeof args.agent === 'string' ? args.agent : '')
+            : (typeof args.subagent_type === 'string' ? args.subagent_type : '');
           const description = typeof args.description === 'string' ? args.description : '';
 
           // 现有：注册任务
-          // 防御：拦截非法 task_id（非 ses_ 前缀），同时从 output.args 删除避免 OpenCode 校验失败
-          if (typeof args.task_id === 'string' && args.task_id !== '' && !args.task_id.startsWith('ses_')) {
+          // 防御：拦截 task 非法 task_id（非 ses_ 前缀）并从 output.args 删除避免 v1 校验失败；
+          // v2 subagent 的 sessionID 续作参数由宿主自行校验，不删除、不改写。
+          if (input.tool === 'task' && typeof args.task_id === 'string' && args.task_id !== '' && !args.task_id.startsWith('ses_')) {
             delete output.args.task_id;
           }
-          const alias = tracker.registerBeforeTask(input.sessionID, {
+          const reuseSessionId = input.tool === 'subagent' ? args.sessionID : output.args.task_id;
+          const validReuseId = typeof reuseSessionId === 'string' && reuseSessionId.startsWith('ses_')
+            ? reuseSessionId
+            : undefined;
+          // v2 subagent 对同一 running 子会话的 follow-up 会加入/继续当前子会话运行：
+          // 复用并改绑已有 running job 的 callID（同一 alias），不新建第二个同 child running alias，
+          // 避免多 running 共享 childID 导致 idle/finalize 歧义而永远无法收尾。
+          // 绝不把 v1 的 background/subagent_type/task_id 写回 output.args（v2 e.input 保持原生字段）。
+          const reboundAlias =
+            input.tool === 'subagent' && validReuseId && input.callID && !tracker.getJobByCall(input.sessionID, input.callID)
+              ? tracker.rebindRunningFollowUp(input.sessionID, validReuseId, input.callID)
+              : undefined;
+          const alias = reboundAlias ?? tracker.registerBeforeTask(input.sessionID, {
             description,
             subagent_type: subagentType,
-            task_id: (typeof output.args.task_id === 'string' && output.args.task_id.startsWith('ses_')) ? output.args.task_id : undefined,
-            background: typeof args.background === 'boolean' ? args.background : undefined,
+            task_id: validReuseId,
+            // OpenCode 2.x 原生 subagent 始终后台派发（即使误传 background:false 也强制后台），
+            // after completed 仅表示派发成功：仅绑定 childID 保持 running，等终态证据收尾。
+            background: input.tool === 'subagent'
+              ? true
+              : (typeof args.background === 'boolean' ? args.background : undefined),
           }, input.callID); // 按 (parentSessionID, callID) 精确关联，不再依赖共享 _lastAlias
           syncTrackerState(input.sessionID ?? '');
           tracker.pruneTerminalJobs(STALE_TASK_MS); // 清理超 30 分钟未更新的终态 job，防止 jobs Map 无限膨胀
@@ -1203,9 +1238,9 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
           }
           syncTrackerState(input.sessionID ?? '');
         }
-        if (input.tool === 'task') {
+        if (input.tool === 'task' || input.tool === 'subagent') {
           // after output 形态（SDK 1.17.15）：{ title, output, metadata }，
-          // 从 metadata / 文本中提取子会话 session ID（仅接受 ses_ 前缀）。
+          // 从 metadata（含 v2 metadata.sessionID）/ 文本中提取子会话 session ID（仅接受 ses_ 前缀）。
           const childSessionId = extractChildSessionId(output);
           const job0 = tracker.getJobByCall(input.sessionID, input.callID);
           if (!job0) {
@@ -1436,7 +1471,7 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
           // 仅对已登记的确切 part id 回退，不建立任意错误关联。
           // part.completed 不代表子会话完成（后台调用返回即 completed），交 idle+证据收尾。
           const part = props?.part as Record<string, unknown> | undefined;
-          if (!part || part.type !== 'tool' || part.tool !== 'task') return;
+          if (!part || part.type !== 'tool' || (part.tool !== 'task' && part.tool !== 'subagent')) return;
           const pstate = part.state as Record<string, unknown> | undefined;
           const pstatus = pstate?.status;
           if (pstatus !== 'error' && pstatus !== 'cancelled') return; // 仅明确失败/取消结局
@@ -1507,7 +1542,7 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
     },
 
     // 🆕 注入 Background Job Board
-    'experimental.chat.messages.transform': async (_input, output) => {
+    'experimental.chat.messages.transform': async (input, output) => {
       try {
         if (!output.messages || !Array.isArray(output.messages)) return;
 
@@ -1542,6 +1577,15 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
             sessionID = m.info?.sessionID as string | undefined;
             break;
           }
+        }
+
+        // hook 上下文显式传入的当前 sessionID 优先（v2 session.hook('context') 的 e.sessionID
+        // 不在 AI message 上，由桥接层同时放进 input.sessionID 与 info.sessionID）；
+        // 缺失时回退最后一条 user 消息自带的 info.sessionID。绝不回退 tracker 全局最近会话，
+        // 也不按 prompt 文本内容（含占位 prompt）过滤或猜测会话。
+        const hookSessionID = (input as { sessionID?: unknown } | undefined)?.sessionID;
+        if (typeof hookSessionID === 'string' && hookSessionID.length > 0) {
+          sessionID = hookSessionID;
         }
 
         if (!lastUserMsg) return;

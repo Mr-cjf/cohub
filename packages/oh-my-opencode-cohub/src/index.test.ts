@@ -1571,6 +1571,189 @@ const runs: Array<{ name: string; fn: (hooks: any, ctx: any) => Promise<void>; c
       );
     },
   },
+  {
+    name: 'v2 subagent 委派前后：agent/sessionID 映射、metadata.sessionID 绑定与默认后台精确关联',
+    fn: async (hooks) => {
+      const subBefore = async (sessionID: string, callID: string, args: Record<string, unknown>) => {
+        const output = { args: { ...args } };
+        await hooks['tool.execute.before']({ tool: 'subagent', sessionID, callID }, output);
+        return output;
+      };
+      const subAfter = async (sessionID: string, callID: string, metadata: Record<string, unknown>, args: Record<string, unknown> = {}) => {
+        await hooks['tool.execute.after'](
+          { tool: 'subagent', sessionID, callID, args },
+          { title: '', output: 'started', metadata },
+        );
+      };
+
+      // v2 subagent 原生参数是 agent/description/prompt，无 subagent_type、无 background（宿主始终后台）
+      await subBefore('ses_v2_pa', 'call-a', { agent: 'co-explorer', description: '探索A', prompt: '查A' });
+      await subBefore('ses_v2_pa', 'call-b', { agent: 'co-fixer', description: '修复B', prompt: '改B' });
+      await subBefore('ses_v2_pb', 'call-c', { agent: 'co-oracle', description: '评审C', prompt: '审C' });
+
+      const beforeText = joinedText((await transformFor(hooks, 'ses_v2_pa')).messages[0].parts);
+      assert.ok(beforeText.includes('Background Job Board'), 'before 后应出现 Board');
+      assert.ok(beforeText.includes('co-explorer') && beforeText.includes('co-fixer'), 'Board 应含 agent 字段指定的队员');
+      assert.ok(beforeText.includes('pending'), '尚未 after 绑定子会话时应显示 pending');
+      assert.ok(!beforeText.includes('co-oracle'), '父会话隔离：A 不应看到 B 的任务');
+
+      // 乱序 after(call-b) 只绑定 call-b 的 childID；metadata.sessionID（大写 D）+ status:'running' 保持后台 running
+      await subAfter('ses_v2_pa', 'call-b', { sessionID: 'ses_child_b', status: 'running' });
+      const midA = joinedText((await transformFor(hooks, 'ses_v2_pa')).messages[0].parts);
+      assert.ok(midA.includes('ses_child_b'), 'metadata.sessionID 应绑定到子会话');
+      assert.ok(midA.includes('pending'), 'call-a 尚未 after，不应被 call-b 的 after 误绑定');
+      assert.ok(midA.includes('Active / Unreconciled'), '原生 subagent 默认后台：after 不假完成');
+      const midB = joinedText((await transformFor(hooks, 'ses_v2_pb')).messages[0].parts);
+      assert.ok(!midB.includes('ses_child_b'), '父会话隔离：B 不应看到 A 的子会话');
+
+      // 非 ses_ 前缀的 metadata.sessionID 绝不当作子会话绑定
+      await subAfter('ses_v2_pa', 'call-a', { sessionID: 'not_a_session', status: 'running' });
+      const rejectText = joinedText((await transformFor(hooks, 'ses_v2_pa')).messages[0].parts);
+      assert.ok(!rejectText.includes('not_a_session'), '非 ses_ 前缀的 metadata.sessionID 必须拒绝');
+      assert.ok(rejectText.includes('pending'), '非法 childID 被拒绝后 call-a 保持未绑定 pending');
+
+      // v2 subagent 续作参数 sessionID：before 预绑定（仅 ses_ 前缀），权限/队长调用不受干扰
+      await subBefore('ses_v2_pb', 'call-reuse', { agent: 'co-oracle', description: '续作', prompt: '继续', sessionID: 'ses_v2_reuse_child' });
+      const reuseText = joinedText((await transformFor(hooks, 'ses_v2_pb')).messages[0].parts);
+      assert.ok(reuseText.includes('ses_v2_reuse_child'), 'v2 subagent args.sessionID 续作应在 before 预绑定');
+    },
+  },
+  {
+    name: 'v2 subagent 收尾与看板：hook 上下文 sessionID 隔离、v2 消息形状 idle 完成核验与显式 error 终态',
+    fn: async (hooks, ctx) => {
+      const subBefore = async (sessionID: string, callID: string, agent: string) => {
+        await hooks['tool.execute.before'](
+          { tool: 'subagent', sessionID, callID },
+          { args: { agent, description: '委派' + callID, prompt: '执行' } },
+        );
+      };
+      await subBefore('ses_v2_pA', 'cA', 'co-explorer');
+      await subBefore('ses_v2_pB', 'cB', 'co-fixer');
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_v2_pA', callID: 'cA', args: { agent: 'co-explorer' } },
+        { title: '', output: 'started', metadata: { sessionID: 'ses_v2_cA', status: 'running' } },
+      );
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_v2_pB', callID: 'cB', args: { agent: 'co-fixer' } },
+        { title: '', output: 'started', metadata: { sessionID: 'ses_v2_cB', status: 'running' } },
+      );
+
+      // 显式 hook 上下文 sessionID：消息 info 不带 sessionID、user 文本为占位空白时也不按内容过滤，仍按当前会话注入
+      const outA = { messages: [{ info: { role: 'user' }, parts: [{ type: 'text', text: ' ' }] }] };
+      await hooks['experimental.chat.messages.transform']({ sessionID: 'ses_v2_pA' }, outA);
+      const textA = joinedText(outA.messages[0].parts);
+      assert.ok(textA.includes('Background Job Board') && textA.includes('ses_v2_cA'), 'hook 上下文 sessionID 应驱动 A 的 Board 注入');
+      assert.ok(!textA.includes('ses_v2_cB'), 'A 的 Board 不得混入 B 的子会话');
+
+      const outB = { messages: [{ info: { role: 'user' }, parts: [{ type: 'text', text: 'B 会话' }] }] };
+      await hooks['experimental.chat.messages.transform']({ sessionID: 'ses_v2_pB' }, outB);
+      const textB = joinedText(outB.messages[0].parts);
+      assert.ok(textB.includes('ses_v2_cB') && !textB.includes('ses_v2_cA'), 'B 只看到自己的子会话');
+
+      // 既无 hook sessionID 又无消息 info.sessionID：不猜会话、不注入最近会话的 Board
+      const outNone = { messages: [{ info: { role: 'user' }, parts: [{ type: 'text', text: '未知会话' }] }] };
+      await hooks['experimental.chat.messages.transform']({}, outNone);
+      assert.ok(!joinedText(outNone.messages[0].parts).includes('Background Job Board'), '缺失 sessionID 不得泄漏最近会话 Board');
+
+      // v2 ctx.session.context 存储消息形状：{ type:'assistant', time, finish, content }（非 v1 info/parts）
+      const now = Date.now();
+      ctx.setMessages([{
+        type: 'assistant',
+        time: { created: now, completed: now },
+        finish: 'stop',
+        content: [{ type: 'text', text: '已完成' }],
+      }]);
+      await emitEvent(hooks, 'session.idle', 'ses_v2_cA');
+      const doneA = joinedText((await transformFor(hooks, 'ses_v2_pA')).messages[0].parts);
+      assert.ok(!doneA.includes('Active / Unreconciled'), 'v2 消息形状终态证据应完成 A 的活动任务');
+      assert.ok(doneA.includes('复用') && doneA.includes('ses_v2_cA'), 'A 完成后应展示可复用子会话');
+      const stillB = joinedText((await transformFor(hooks, 'ses_v2_pB')).messages[0].parts);
+      assert.ok(stillB.includes('Active / Unreconciled') && stillB.includes('ses_v2_cB'), 'A 收尾不得误终结 B 的任务');
+
+      // 显式工具错误（v2 status='error' 桥接为顶层 error）落 errored：不假成功、不可复用
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_v2_pB', callID: 'cB', args: { agent: 'co-fixer' } },
+        { title: '', output: '', metadata: {}, error: 'Subagent denied' },
+      );
+      const errB = joinedText((await transformFor(hooks, 'ses_v2_pB')).messages[0].parts);
+      assert.ok(!errB.includes('Active / Unreconciled'), '显式 error after 应收尾活动任务');
+      assert.ok(!errB.includes('ses_v2_cB'), 'errored 子会话不可复用、不应出现在复用列表');
+    },
+  },
+  {
+    name: 'v2 subagent 同 child follow-up 合并单 alias、强制后台、不误绑父 sessionID',
+    fn: async (hooks, ctx) => {
+      const activeLines = async (parent: string, needle: string) =>
+        joinedText((await transformFor(hooks, parent)).messages[0].parts)
+          .split('\\n')
+          .filter((l) => l.includes(needle) && l.includes('alias='));
+
+      // 即使误传 background:false，原生 subagent 也始终按后台处理；after 无子 sessionID 时不得拿父 input.sessionID 顶替
+      await hooks['tool.execute.before'](
+        { tool: 'subagent', sessionID: 'ses_fu_p', callID: 'fu-c0' },
+        { args: { agent: 'co-explorer', description: '首轮', prompt: 'p0', background: false } },
+      );
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_fu_p', callID: 'fu-c0', args: { agent: 'co-explorer' } },
+        { title: '', output: 'started without id', metadata: { status: 'running' } },
+      );
+      const unbound = await activeLines('ses_fu_p', 'alias=');
+      assert.strictEqual(unbound.length, 1, '初始应恰有 1 个活动任务');
+      assert.ok(unbound[0].includes('/ running / pending /'), '无子 sessionID 时保持 pending，不得绑定父 sessionID');
+      assert.ok(!unbound[0].includes('ses_fu_p /') && !unbound[0].endsWith('ses_fu_p'), '父 sessionID 不能作为子 sessionId');
+
+      // 第二个已绑定子会话的 subagent，随后对同一 running child 连续两次 follow-up
+      await hooks['tool.execute.before'](
+        { tool: 'subagent', sessionID: 'ses_fu_p', callID: 'fu-c1' },
+        { args: { agent: 'co-fixer', description: '修复', prompt: 'fix' } },
+      );
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_fu_p', callID: 'fu-c1', args: { agent: 'co-fixer' } },
+        { title: '', output: 'started', metadata: { sessionID: 'ses_fu_child', status: 'running' } },
+      );
+      const beforeFu = await activeLines('ses_fu_p', 'ses_fu_child');
+      assert.strictEqual(beforeFu.length, 1);
+      const aliasMatch = beforeFu[0].match(/alias=([^\\s]+)/);
+      assert.ok(aliasMatch);
+      const alias = aliasMatch[1];
+
+      for (const callID of ['fu-c2', 'fu-c3']) {
+        await hooks['tool.execute.before'](
+          { tool: 'subagent', sessionID: 'ses_fu_p', callID },
+          { args: { agent: 'co-fixer', description: '追问', prompt: '继续', sessionID: 'ses_fu_child' } },
+        );
+        await hooks['tool.execute.after'](
+          { tool: 'subagent', sessionID: 'ses_fu_p', callID, args: { agent: 'co-fixer', sessionID: 'ses_fu_child' } },
+          { title: '', output: 'joined', metadata: { sessionID: 'ses_fu_child', status: 'running' } },
+        );
+        const afterFu = await activeLines('ses_fu_p', 'ses_fu_child');
+        assert.strictEqual(afterFu.length, 1, '同 child 多次 follow-up 后仍只能有 1 个 running 条目，不能多 alias 歧义');
+        assert.ok(afterFu[0].includes('alias=' + alias), 'follow-up 复用原 alias，不新增无法配对的别名');
+      }
+
+      // 改绑后旧 callID 的迟到 after 走未知 callID no-op，不破坏当前任务
+      await hooks['tool.execute.after'](
+        { tool: 'subagent', sessionID: 'ses_fu_p', callID: 'fu-c1', args: { agent: 'co-fixer' } },
+        { title: '', output: 'late', metadata: { sessionID: 'ses_wrong_child', status: 'running' } },
+      );
+      const afterLate = await activeLines('ses_fu_p', 'ses_fu_child');
+      assert.strictEqual(afterLate.length, 1);
+      assert.ok(!afterLate[0].includes('ses_wrong_child'));
+
+      // 新追问轮次终态证据 + idle：唯一活动归属使 idle 能直接收尾，不再 ambiguous 卡死
+      await sleepMs(5);
+      const now = Date.now();
+      ctx.setMessages([{ type: 'assistant', time: { created: now, completed: now }, finish: 'stop', content: [{ type: 'text', text: 'done' }] }]);
+      await emitEvent(hooks, 'session.idle', 'ses_fu_child');
+      const closed = await activeLines('ses_fu_p', 'ses_fu_child');
+      assert.strictEqual(closed.length, 0, 'follow-up 后 idle 应正常收尾唯一活动任务');
+      const board = joinedText((await transformFor(hooks, 'ses_fu_p')).messages[0].parts);
+      assert.ok(
+        board.includes('ses_fu_child') && (board.includes('Reusable Sessions') || board.includes('复用:')),
+        '收尾后 ses_fu_child 进入可复用展示: ' + board,
+      );
+    },
+  },
 ];
 
 async function main() {
@@ -1653,6 +1836,9 @@ const CASES = [
   'build-lock：同一 worktree 第二 session 并发 build 抛 BuildLockError（传播不被吞）',
   'build-lock：非构建命令（bun test）不创建锁',
   'build-lock：tool.execute.after 同 session/callID 释放锁',
+  'v2 subagent 委派前后：agent/sessionID 映射、metadata.sessionID 绑定与默认后台精确关联',
+  'v2 subagent 收尾与看板：hook 上下文 sessionID 隔离、v2 消息形状 idle 完成核验与显式 error 终态',
+  'v2 subagent 同 child follow-up 合并单 alias、强制后台、不误绑父 sessionID',
 ];
 
 /**
