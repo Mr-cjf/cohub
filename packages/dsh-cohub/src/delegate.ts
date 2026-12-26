@@ -3568,8 +3568,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         throw new Error(depthRejection);
       }
 
-      // 委派准入闸门（250K 上下文预算，用户本轮授权）：低于 cap 放行；≥ cap 且未降下来直接拒绝；
-      // 绝不在工具调用里强压 busy 父 agent —— 压缩只发生在 pre-step 自动流程 / 手动确认弹窗。
+      // 委派准入闸门（上下文预算）：低于 cap 放行；≥ cap 直接拒绝。
+      // 本插件不做任何自动压缩，也不强压 busy 父 agent —— 超限只引导手动整理（/compact、新建会话）。
       // 预算真值源：工具配置透传的**原始 volatile 引用**（index.ts 装配），每次 execute 重读——
       // 设置页热改 cap 下一次准入即生效；enabled=false（用户整体关闭）→ 用无上界放行，不误挡。
       const budgetCfg = budgetFromConfig(config);

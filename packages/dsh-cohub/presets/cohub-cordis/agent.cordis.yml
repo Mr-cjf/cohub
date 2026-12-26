@@ -168,17 +168,15 @@
     # 内层把全文落盘、外层再裁一次并覆盖 notice 里的 locator —— 原文将不可恢复。
     # 收紧每轮阈值只能在 host 层改 spill-policy 的 maxInlineTokens。
     #
-    # 此处可做的安全收紧：把自动压缩提前，让 tool-result-pruner 更早清理长结果。
-    # thresholdRatio: 0.5（默认 0.8）；auto 默认 true（config.auto ?? true），
-    # retainRatio 默认 0.16 < 0.5，可通过 validateRatioRetention 校验；
+    # 自动压缩已停用：`auto: false` 让 compaction-basic 不注册任何自动触发
+    # （步骤压力 / 模型切换 / 上下文溢出恢复）。压缩引擎与 command-compact 仍保留，
+    # 手动 `/compact`（compactNow）照常可用。
     # 顶层 config 走 BASIC_COMPACT_CONFIG_KEYS 白名单，未知键会抛 unknown key，
-    # 使整个 preset 挂载失败；但 headroomTokens 是合法键（0.2.1 Config 的第 2 个键，
-    # 默认 65536），不是未知键。
-    # 合法键以 asar 内 0.2.1-rc.2 的 Config 为准；
-    # ~/.dsh/profiles/node_modules 是 DSH Desktop 0.1.5，不可作为依据。
+    # 使整个 preset 挂载失败；`auto` 是已证实的合法键（宿主 config.auto ?? true）。
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
+        auto: false
         thresholdRatio: 0.5
 
     - id: command-compact

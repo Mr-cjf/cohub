@@ -108,7 +108,7 @@ v1 Hooks 共计 **21 个属性**：18 个函数式 hook + 3 个对象槽。
 | 原生委派 | 1.x `task`，2.x `subagent` | 从实际注册的 `subagent` 派生队员名单。禁止委派给自己、另一位主代理或外部代理 |
 | 任务控制 | `close_job` | 仅主代理可取消指定任务。带扩展委派的构建还须保留已注册的 `delegate`、`delegate_status`、`delegate_cancel` |
 | 交互与待办 | `question`、`todowrite` | 由宿主提供。缺少待办工具时用消息记录进度 |
-| 当前会话压缩 | `acp_status`、`compress` | 由 ACP 提供。主代理可自行查范围和提交摘要。子会话有独立历史，不得代压主会话 |
+| 当前会话压缩 | `acp_status`、`compress` | 由 ACP 提供。仅当用户明确请求压缩当前会话时，主代理才可调用 `compress`，必要时先用 `acp_status` 查范围。子会话有独立历史，不得代压主会话 |
 
 - 以 `src/orchestrator-task-scope.ts` 的 `CAPTAIN_SUPPORT_TOOLS` 为辅助工具清单，原生委派单独按队员授权。先通配拒绝，再按精确名称放行。交互、待办与压缩保留用户的 `deny`、`ask` 和旧版 `tools` 禁用配置。未安装 ACP 时不得注入假工具或报告已压缩。
 - 文件读写、代码搜索、命令、网页查询、Code Mode 的 `execute` 和未列出的插件或 MCP 工具均须委派。禁止按 `acp_*`、`*compress*` 或插件前缀放行。`council_session` 仅限 `co-council`。主代理规则不得覆盖队员的权限。

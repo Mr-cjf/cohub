@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 **v0.20.1**（主动取消同样先交接再停，owner 释放立即停）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.21.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -15,15 +15,15 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
 
-## 会话内上下文整理确认（可选，默认停用）
+## 手动整理会话上下文
 
-> 本节描述 `nativeTakeover.compactConfirm: true` 时的恢复行为。该键默认 `false`：会话标题栏不显示 CoHub 的「上下文整理」入口，由宿主原生 `/compact` 与自动压缩策略接管。服务端命令始终注册，但每次 `read` / `act` 调用时现读该开关，未严格为 `true` 时拒绝且不压缩、不触碰状态机；客户端入口按 `configForms` 快照动态挂载 / 卸载。若只修改了 profile 文件，仍需重载 CoHub 插件行并刷新页面，让新配置到达客户端与服务端。
+**v0.21.0 升级（破坏性变更）**。CoHub 移除了步骤边界的自动预算压缩及外部 provider 压缩提示词的自动注入，旧 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置已失效，可以删除。随包六个预设均将 `compaction-basic` 的 `auto` 设为 `false`。
 
-启用后，会话标题栏的「上下文整理」可随时重开专用弹窗。服务端返回 `offer` 时，同一会话同一 epoch 仅自动提示一次，claim/dismiss 由服务端持久化；切换会话不会中断任务。弹窗只显示最近一次真实压力 tokens（含缓存命中）和已配置阈值，未知数值隐去，不显示百分比或固定 272K。此提示与宿主原生 auto 压缩策略独立。
+升级后，CoHub 加载时会迁移当前 profile 的旧 CoHub 预设声明，只修改对应的 `auto` 字段，并在有改动时备份 `cordis.patch.yml`。由于宿主先加载 profile 配置，写盘迁移完成后需重新加载 profile，随后新建会话使用更新后的预设。开启 `installPresets` 时，安装程序也会更新由 CoHub 管理的预设目录副本。
 
-原生 provider 的「压缩并继续」走 CoHub RPC 的真实压缩动作；Billion Context 的「请求 Billion Context 压缩」先准备并预览短请求，再提示「会增加一次模型调用，是否发送」。第二次点击「填入当前会话草稿」前重读并核验源会话、nonce、epoch、provider 指纹和 idle；切换会话或配置后旧请求失效。当前 SDK 的 `SessionInput.submit(mode?, source?)` 返回 `void`，无法可靠确认提交，因此使用 `conversation.input.requestDraftInitialization(binding, { prompt, whenDraftExists: "keep" })`，仅 `applied` 标记已填稿，由用户自行发送；已有草稿保留，失败保留请求，取消不调用模型。界面不会把待发送请求或模型文字回复标成已发送、已压缩；压缩结果须以实际 compress 工具结果或 ACP 状态核验。不可用 provider 禁止压缩并显示原因。
+长会话需要整理时，在当前会话输入并执行宿主的 `/compact`。如果遇到委派预算拦截，整理后可重试委派，也可以带上工作目标、进度和下一步在新会话接续。[委派准入配置](#委派上下文预算)可调整阈值。
 
-「生成交接后新会话」仍先展示已完成交接稿，供预览、复制，第二次点击才创建会话并填入草稿。无可信稿件时可手动填写和复制。新会话保留源工作目录与源会话，预设由宿主默认策略决定。
+可通过 `nativeTakeover.compactConfirm: true` 启用会话标题栏的「上下文整理」入口。打开后可查看最近一次报告的上下文压力（含缓存命中）和已配置的阈值，并按当前 provider 支持的方式手动处理。也可以选择「生成交接后新会话」，先预览或填写交接稿，再确认创建新会话并带入草稿。开关配置与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关)。
 
 ## 快速开始
 
@@ -31,7 +31,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 `engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 这一个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> **配套发布**：本版 `dsh-cohub@0.18.1` 与 `dsh-cohub-office@0.1.1` 配套支持 DSH `0.4.0-alpha.1`；使用 alpha.1 时两包需同时升级到上述版本，仅升级其中一包不构成完整适配。此前已发布的 `dsh-cohub@0.18.0` 不包含该适配。
+> 同时使用办公室插件和 DSH `0.4.0-alpha.1` 时，请搭配 `dsh-cohub-office@0.1.1`。内核从 `dsh-cohub@0.18.1` 起支持该宿主版本。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -344,11 +344,15 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 完整字段含义与缺省见 [`cordis.patch.yml`](cordis.patch.yml) 顶部注释块。
 
+### 委派上下文预算
+
+在 profile 的 `cordis.patch.yml` 中，于 `cohub.config` 下配置 `delegationContextBudget`。`enabled` 默认 `true`，`capTokens` 默认 `250000`。测得当前会话输入达到或超过上限时，CoHub 拦截委派并提示手动处理。输入规模未知时放行。将 `enabled` 设为 `false` 可关闭此项准入检查。
+
 ### 后台控制面与原生接管开关
 
 `delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 公开只支持 `tasks`，每个合法 task 各自后台提交，不受配置控制；旧 `background` 参数（含 `false`）被忽略，不再有前台内联模式。原 `delegateBackground` / `delegateControl` 配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
 
-本节的开关只剩 `nativeTakeover` 三键，默认值均为 `false`，即由 DSH 原生能力接管（原生提醒、原生 `/compact` 与自动压缩、原生 jobs 结果视图），**不是**恢复 CoHub 0.14 的旧行为；只有显式设为 `true` 才恢复对应的 CoHub 旧入口。不配置与采用下列默认配置等价：
+`nativeTakeover` 的三个键默认均为 `false`，使用 DSH 原生提醒、手动 `/compact` 与 jobs 结果视图。将某一键显式设为 `true` 可启用对应的 CoHub 入口。默认配置如下。
 
 ```yaml
 - id: cohub
@@ -358,7 +362,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
     # 显式置 true 才恢复 cohub 旧入口（严格 === true，字符串 "true" / 1 不算）。
     nativeTakeover:
       todoReminder: false     # true = 恢复 cohub 自有提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒）
-      compactConfirm: false   # true = 恢复 cohub 上下文整理入口（确认按钮 / 压力建议 / 交接草稿）
+      compactConfirm: false   # true = 启用 CoHub 会话标题栏的上下文整理入口
       jobOutputView: false    # true = 恢复 cohub job_output 自定义结果视图（不遮蔽原生 jobs 展示）
 ```
 
@@ -371,7 +375,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 | 键 | 默认 | 恢复后的行为 | 何时读取 / 如何生效 |
 | --- | --- | --- | --- |
 | `todoReminder` | `false` | 恢复 CoHub 的 `todo-nudge` 委派返回提醒与 `todo-gate` 收尾闸门；`false` 由原生提醒接管 | 服务端在每次 turn-stopping 与派发返回时经 `resolveNativeTakeover` 现读；宿主推送新 volatile 值后，下一次事件即生效，无需重载插件 |
-| `compactConfirm` | `false` | 恢复 CoHub 上下文整理入口（标题栏按钮 / 压力建议 / 交接草稿）；`false` 由原生 `/compact` 与自动压缩接管 | 服务端命令始终注册，每次 `read` / `act` 调用时经 `resolveNativeTakeover` 现读 volatile 值，未严格为 `true` 时拒绝（不触碰状态机、不触发压缩）；客户端订阅 `configForms` 快照，就绪且键值为严格 `true` 时自动挂载 / 卸载标题栏入口。宿主推送新 volatile 值后，下一次调用与下一次快照即按新值生效，无需因服务端未注册而重载；若只改 profile 文件，仍需重载 CoHub 插件行并刷新页面让新配置到达客户端与服务端 |
+| `compactConfirm` | `false` | 启用 CoHub 会话标题栏的「上下文整理」，可查看压力、手动整理或准备交接稿 | 服务端每次调用都读取当前开关。客户端在收到 `configForms` 就绪快照且键值为 `true` 时显示标题栏入口 |
 | `jobOutputView` | `false` | 恢复 CoHub 的 `job_output` 自定义 Markdown 结果视图（摘要 / 变更 / 验证 / 显示原文）；`false` 使用原生 jobs 展示 | 纯客户端开关：客户端订阅 `configForms` 快照，配置就绪或键值变化时自动挂载 / 卸载对应入口，无需重启插件本身；快照未就绪、`unavailable` 或键值非严格 `true` 都按停用。若只改了 profile 文件，仍需重载 CoHub 插件行并刷新页面让新配置到达客户端 |
 
 三个键在 CoHub 设置页与官方表单中均不渲染；请在 profile 的 `cordis.patch.yml`（或等价的 volatile 配置源）的 `cohub.config.nativeTakeover` 下显式配置，模板与逐项说明见本包 [`cordis.patch.yml`](./cordis.patch.yml)。
@@ -651,7 +655,7 @@ src/
   shared/               主/客户端共享常量
   client/index.js       客户端模块（设置页「CoHub 代理」section 注册：团队 / 角色双 tab）
 presets/
-  co-orchestrator/          内置 agent preset（纯调度编排，委派工具面补全 + compaction）
+  co-orchestrator/          内置 agent preset（纯调度编排与委派工具面）
   cohub-cordis/             内置 agent preset（创造模式 + 中文身份 + 自包含组合创作技能）
   cohub-subagent-readonly/  子代理只读 preset（工具面硬隔离）
   cohub-subagent-write/     子代理可写 preset（工具面硬隔离）

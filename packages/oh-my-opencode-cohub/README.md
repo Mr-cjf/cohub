@@ -4,7 +4,7 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 [![GitHub](https://img.shields.io/badge/GitHub-Mr--cjf%2Fcohub-blue?logo=github)](https://github.com/Mr-cjf/cohub)
 
-> 本文对应 v1.26.1
+> 本文对应 v1.26.2
 
 ## 特性
 
@@ -47,10 +47,10 @@ OpenCode 中文智能体编排插件 CoHub——纯调度模式、全中文提�
 
 ```bash
 # OpenCode 2.3+
-opencode plugin add oh-my-opencode-cohub@1.26.1
+opencode plugin add oh-my-opencode-cohub@1.26.2
 
 # OpenCode 1.x
-opencode plugin oh-my-opencode-cohub@1.26.1 --global --force
+opencode plugin oh-my-opencode-cohub@1.26.2 --global --force
 ```
 
 如果之前使用本地目录加载 CoHub，请确保配置中只保留一条 CoHub 引用，避免重复注册。安装后重启 OpenCode 加载新版本。插件的模型配置保存在 `~/.config/opencode/oh-my-opencode-cohub.json`。
@@ -353,7 +353,7 @@ bunx oh-my-opencode-cohub install
 
 `co-orchestrator` 和 `co-orchestrator-gpt` 只能向插件注册的 11 位队员委派任务。排查问题时，主代理可以请 `co-observer` 分析截图、请 `co-explorer` 查代码，再根据结果决定后续步骤。主代理可以使用宿主提供的 `question`、`todowrite` 和插件的 `close_job`。
 
-安装 ACP 且用户允许时，主代理可用 `acp_status` 查看本会话的可压缩范围，直接调用 `compress` 提交摘要。子代理有独立会话，无法代压主会话。
+仅当用户明确请求压缩当前会话且 ACP 工具可用、权限允许时，主代理才会调用 `compress`，必要时先用 `acp_status` 查看可压缩范围。子代理有独立会话，无法代压主会话。
 
 | 宿主 | 原生委派工具 | 指定队员 | 继续子会话 |
 |---|---|---|---|

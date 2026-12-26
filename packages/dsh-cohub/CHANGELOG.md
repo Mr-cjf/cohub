@@ -2,6 +2,17 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.21.0] - 2026-12-27
+
+### 移除
+
+- **破坏性变更**。移除 CoHub 在 `agent/pre-step` 的自动预算压缩及外部 provider 压缩提示词的自动注入。旧 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置已失效。
+
+### 变更
+
+- 六个随包预设均将 `compaction-basic` 的 `auto` 设为 `false`。CoHub 加载时迁移当前 profile 中的旧 CoHub 预设声明，有改动时仅修改对应的 `auto` 字段并备份原 `cordis.patch.yml`。写盘迁移后需重新加载 profile，再新建会话使用更新后的预设。开启 `installPresets` 时也会更新由 CoHub 管理的预设目录副本。
+- `delegationContextBudget.enabled` 和 `capTokens` 继续控制委派准入，后台任务的步骤边界暂停与恢复仍可用。需要整理长会话时，手动运行宿主的 `/compact`，或交接到新会话后继续工作。
+
 ## [0.20.1] - 2026-12-25
 
 本版修复主动取消直接强停与取消结算误判问题：主动取消同样先交接再停，owner 释放保持立即停。

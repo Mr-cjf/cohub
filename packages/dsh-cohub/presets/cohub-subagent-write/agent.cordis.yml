@@ -76,6 +76,8 @@
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
+        # 关闭全部自动触发（步骤压力 / 模型切换 / 上下文溢出恢复）；手动 /compact 仍可用
+        auto: false
         thresholdRatio: 0.5
 
     - id: command-compact

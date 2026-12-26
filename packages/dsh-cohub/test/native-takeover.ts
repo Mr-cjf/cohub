@@ -103,11 +103,11 @@ check("compactConfirm：服务端始终安装，enabled 回调在每次调用现
 check("currentSettings 透传 nativeTakeover 给 delegate / delegate_batch", () => {
   assert.ok(indexSrc.includes("nativeTakeover: resolveNativeTakeover(config.nativeTakeover),"));
 });
-check("上下文预算守卫保留：tokenMeter 仅告警不阻断 + registerDelegationBudgetGate 仍在", () => {
+check("上下文预算守卫保留：tokenMeter 仅告警不阻断；自动压缩链已移除（不再挂 pre-step 预算闸门）", () => {
   assert.ok(indexSrc.includes("cb.messageTokens <= guard.warnMessageTokens"));
-  assert.ok(indexSrc.includes("registerDelegationBudgetGate(ctx, {"));
-  assert.ok(indexSrc.includes('"cohub.contextBudget()"'));
   assert.ok(indexSrc.includes("[cohub budget] 上下文告警"));
+  assert.equal(indexSrc.includes("registerDelegationBudgetGate"), false, "自动压缩 pre-step 闸门必须已移除");
+  assert.equal(indexSrc.includes('"cohub.contextBudget()"'), false, "contextBudget effect 必须已移除");
 });
 check("原生自动压缩不被阻碍：index 代码不订阅 compaction 事件 / 不挂钩 preCompact 做确认", () => {
   const codeOnly = indexSrc.split("\n").filter((line) => !/^\s*\/\//.test(line)).join("\n");

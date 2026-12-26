@@ -5559,8 +5559,7 @@ window.__ModuleLoader__.load({
     function apply(ctx, integrations) {
       // 批4 入口瘦身：先读 cohub 配置作用域（与设置页模型路由同一份 configForms scope），再决定是否注册
       // 两个 cohub 自有入口（均默认停用，交给原生能力接管）：
-      //   · compactConfirm → 上下文整理确认按钮 / 压力建议 / 交接草稿（原生 /compact 与自动压缩接管；
-      //                      服务端 Remote 服务同样默认不挂，见 src/index.ts）；
+      //   · compactConfirm → 上下文整理确认按钮 / 压力建议 / 交接草稿（默认使用原生 /compact）；
       //   · jobOutputView  → job_output 自定义结果卡（原生 jobs 展示与完成通知接管，不遮蔽原生 job_output 视图）。
       // 恢复方式：在 cohub 配置里显式置 nativeTakeover.compactConfirm / .jobOutputView = true 后重载插件与页面。
       // 批6 H1：快照是异步就绪的（loading → ready），交给 installNativeTakeoverEntries 订阅后重评估。

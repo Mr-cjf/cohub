@@ -42,9 +42,10 @@ await test('交接未成功不开新会话，真实稿预览复制后第二次�
   f.answer = { kind: 'ok', requiresGeneration: true }; await f.c.act('handoff'); await f.c.create(); assert(!f.calls.some(x => x[0] === 'create')); assert(f.c.store.getSnapshot().manual);
   f.answer = { kind: 'ok', text: '真实服务端交接稿（测试数据）' }; await f.c.act('handoff'); assert(!f.calls.some(x => x[0] === 'create')); await f.c.copy(); assert.equal(f.calls.at(-1)[0], 'copy'); await f.c.create(); assert.deepEqual(f.calls.at(-1), ['create', 'a', '真实服务端交接稿（测试数据）']);
 });
-await test('render 真实组件函数不依赖 React hooks，未知值隐藏，暂不默认 focus', async () => {
+await test('render 保留手动整理选项和压力数据，移除自动压缩说明', async () => {
   const h = { Fragment: 'fragment', createElement: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }) };
   const f = fixture(); await f.c.refresh(); const tree = renderCompactConfirmation(h, 'modal', f.c.store.getSnapshot(), f.c); const text = JSON.stringify(tree); assert(text.includes('95,000')); assert(text.includes('100,000 tokens')); assert(!text.includes('95%')); assert(text.includes('data-modal-autofocus')); assert(text.includes('缓存'));
+  assert(text.includes('压缩并继续')); assert(text.includes('生成交接后新会话')); assert(!text.includes('自动压缩'));
   f.data = { ...f.data, pressureTokens: null, thresholdTokens: null }; await f.c.refresh(); const unknown = JSON.stringify(renderCompactConfirmation(h, 'modal', f.c.store.getSnapshot(), f.c)); assert(!unknown.includes('"className":"cohub-compact-meter"')); assert(!unknown.includes('272'));
 });
 await test('bridge 无草稿能力拒绝创建，绝不清空源会话草稿', async () => {

@@ -29,7 +29,7 @@ describe('主代理纯调度禁止条款（完整保留）', () => {
       for (const tool of ['question', 'todowrite', 'close_job', 'acp_status', 'compress']) {
         expect(prompt).toContain('`' + tool + '`');
       }
-      expect(prompt).toContain('直接调用 `compress`');
+      expect(prompt).toContain('仅当用户明确请求压缩本会话且工具可用时，主代理才可直接调用 `compress`');
       expect(prompt).not.toContain('所有工具操作必须委派');
       expect(prompt).toContain('OpenCode 2.x 调用 `subagent`，用 `agent`');
       expect(prompt).toContain('OpenCode 1.x 调用 `task`，用 `subagent_type`');

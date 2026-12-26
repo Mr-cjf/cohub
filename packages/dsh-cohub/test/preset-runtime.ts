@@ -7,12 +7,10 @@
 //   ④ dispose → 全部 unregister（插件卸载不留登记）。
 // 另覆盖：YAML → 对象 的一致性（plugins 条数 / Shell 行 / !!js 求值 / persona 块标量）。
 //
-// 用法：bun run build && node test/preset-runtime.ts（node >= 24）
+// 用法：node test/preset-runtime.ts（node >= 24）
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-// lib/ 是 bun 产物（无 .d.ts），在产物边界按 any 使用；类型正确性由 bun run typecheck:src 覆盖
-import * as libBuild from "../lib/index.js";
-const {
+import {
   registerCohubPresets,
   unregisterCohubPresets,
   loadCohubPresetDefs,
@@ -22,7 +20,7 @@ const {
   assertCustomSkillDirs,
   COHUB_PRESETS_DIR,
   TEAM_OWNED_PRESET_IDS,
-}: any = libBuild;
+} from "../src/preset-runtime.ts";
 
 let pass = 0;
 let fail = 0;
@@ -136,6 +134,20 @@ check("group 行解析出 config 子序列", Array.isArray(compaction?.config) &
 const persona = cordis.plugins.find((line: any) => line.id === "persona");
 check("块标量 |- 保留了多行正文", typeof persona?.config?.prefix === "string" && persona.config.prefix.split("\n").length > 5);
 check("块标量正文里的 # 未被当注释剥掉", persona.config.prefix.includes("#"));
+
+// ── 自动压缩已停用：六个随包 preset 的 compaction-basic 必须显式 auto: false，
+//    同时保留隔离组与 command-compact（手动 /compact 仍可用）──
+for (const id of [...TEAM_OWNED_PRESETS, ...TIER_PRESETS]) {
+  const rows: any[] = parseMiniYaml(readFileSync(join(COHUB_PRESETS_DIR, id, "agent.cordis.yml"), "utf8")) as any[];
+  const group = rows.find((line: any) => line?.id === "compaction");
+  const children: any[] = Array.isArray(group?.config) ? group.config : [];
+  const basic = children.find((line: any) => line?.id === "compaction-basic");
+  const command = children.find((line: any) => line?.id === "command-compact");
+  check(`${id}：compaction-basic.auto === false`, basic?.name === "@deepseek-ai/dsh-compaction-basic" && basic?.config?.auto === false);
+  check(`${id}：保留 compaction 隔离组与 command-compact`,
+    group?.name === "cordis:group" && group?.group === true && group?.isolate?.compaction === true
+    && command?.name === "@deepseek-ai/dsh-command-compact");
+}
 
 // ── customSkillDirs：`!!js "fileURLToPath(new URL('skills/', baseUrl))"` 必须求值成字符串绝对路径 ──
 // 旧行为：序列项里的 `node:url` 冒号让整行被误切成映射 → customSkillDirs[0] 是对象 →

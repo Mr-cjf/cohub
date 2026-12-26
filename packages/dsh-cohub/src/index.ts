@@ -12,7 +12,7 @@ import type { Volatile } from "@deepseek-ai/cosmokit";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dshHomePath } from "@deepseek-ai/dsh-home-paths";
-import { installShippedPresets } from "./preset-install";
+import { installShippedPresets, migrateProfilePatchAutoCompaction, resolveProfilePatchPath } from "./preset-install";
 import { registerCohubPresets, unregisterCohubPresets } from "./preset-runtime";
 import { syncTeamPresets, unregisterTeamPresets } from "./team-presets.ts";
 import { CHINESE_LANGUAGE_INSTRUCTION } from "./chinese";
@@ -55,7 +55,7 @@ import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
-import { DEFAULT_DELEGATION_CONTEXT_CAP, DEFAULT_MAX_MODEL_REQUESTS, registerDelegationBudgetGate, resolveDelegationContextBudget } from "./delegation-context-budget.ts";
+import { DEFAULT_DELEGATION_CONTEXT_CAP } from "./delegation-context-budget.ts";
 import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   DEFAULT_BATCH_TASK_CHARS,
@@ -434,17 +434,15 @@ const GraphifyConfig = z.object({
 export const name = "cohub";
 export const inject = ["systemPrompt", "skills", "tools", "sessionProjections", "llm", "subagents"];
 
-/** 250K 自动上下文预算 + 委派准入的配置（用户本轮显式授权；缺省即 250000）。 */
+/** 委派准入闸门的上下文预算配置（缺省即 250000）。只做 spawn 前的准入判断，不含任何自动压缩。 */
 const DelegationContextBudgetConfig = z.object({
   enabled: z.boolean().default(true),
   capTokens: z.number().default(DEFAULT_DELEGATION_CONTEXT_CAP),
-  autoCompact: z.boolean().default(true),
-  maxModelRequests: z.number().default(DEFAULT_MAX_MODEL_REQUESTS),
 });
 
 /** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管；只有严格布尔 true 才恢复）。
  *  - todoReminder：恢复 cohub 的待办提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒），默认停用避免与原生提醒双提醒；
- *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认停用由原生 /compact 与自动压缩接管；
+ *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认使用原生 /compact；
  *  - jobOutputView：恢复 cohub 的 job_output 自定义结果视图，默认停用不遮蔽原生 jobs 展示与完成通知。
  *  字段虽为 volatile，但读取时机不同（不要照抄「设置页可改、每次现读」的一概而论）：
  *  - todoReminder：服务端在每次 turn-stopping / 派发返回时现读 volatile 值；宿主推送新配置后下一次事件即生效，无需重载；
@@ -525,9 +523,10 @@ export const Config = z.object({
    *  该字段仅作旧配置兼容，不再参与派发判定。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。
    *  「该 id 必须存在于 teams」的检查在运行时（schema 只能表达 string）。 */
-  /** 250K 自动上下文预算（用户本轮授权）：父会话当前输入（含 cached / 投影）≥ cap 时 pre-step 自动压缩，
-   *  委派前统一准入（delegate_batch 单任务、批发、前台、后台共用一个 assert）。
-   *  enabled=false 整体关闭自动检查；autoCompact=false 只保留准入闸门。volatile：设置页可改、热生效。 */
+  /** 委派准入闸门：父会话当前输入（含 cached / 投影）≥ cap 时拒绝 spawn 子代理
+   *  （delegate_batch 单任务、批发、前台、后台共用一个 assert），超限只引导**手动**整理。
+   *  enabled=false 整体关闭闸门。volatile：设置页可改、热生效。
+   *  旧配置遗留的 autoCompact / maxModelRequests 键被忽略（自动压缩业务已移除）。 */
   delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
   /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
   nativeTakeover: volatileSchema(NativeTakeoverSettingsSchema),
@@ -539,7 +538,7 @@ export { ScheduleConfig, ResultBudgetConfig, CustomRole, RoleOverride, Team, Coh
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
-export { applyPresetPatchDeclarations, buildPresetPatchDeclarations, resolveProfilePatchPath } from "./preset-install";
+export { applyPresetPatchDeclarations, buildPresetPatchDeclarations, resolveProfilePatchPath, migrateProfilePatchAutoCompaction, disableAutoCompactionInText } from "./preset-install";
 // 测试与维护入口：档位 preset 的运行时注册（正解）/ 卸载 / 定义读取 / YAML 子集解析
 export {
   COHUB_PRESETS_DIR,
@@ -763,6 +762,24 @@ export function apply(ctx: any, config: any) {
       // 防御：安装是可选增强，任何异常都不得拖垮插件挂载
       ctx.logger?.warn?.("cohub: agent preset 安装失败（忽略）", error);
     }
+  }
+
+  // ③b 旧安装的自动压缩迁移（与 installPresets 无关：profile 里的旧 preset 声明由宿主先行加载，
+  //    运行时注册覆盖不掉，必须就地关掉自动压缩）。只改 CoHub 自己随包的 preset 声明块里
+  //    `compaction-basic` 一行的 `auto`，不动任何其它插件行；写盘前留备份，失败只告警。
+  try {
+    const patchPath = ctx.get?.("profileContext")?.patchPath ?? resolveProfilePatchPath(dshHomePath());
+    if (patchPath !== null) {
+      const migrated = migrateProfilePatchAutoCompaction(patchPath, SHIPPED_PRESETS_DIR, ctx.logger);
+      if (migrated.changed.length > 0) {
+        ctx.logger?.info?.(
+          "cohub: 已关闭旧 preset 声明里的自动压缩（compaction-basic.auto=false）：" + migrated.changed.join(", ")
+            + (migrated.backup ? "；备份 " + migrated.backup : ""),
+        );
+      }
+    }
+  } catch (error) {
+    ctx.logger?.warn?.("cohub: 迁移旧 preset 声明的自动压缩失败（忽略）", error);
   }
 
 // ④ delegate_batch 工具（核心，0.16.0 起唯一派发入口）：按 skill 名路由到配置的 provider/model 并委派专职代理（单任务用 tasks 单元素）
@@ -1005,9 +1022,9 @@ export function apply(ctx: any, config: any) {
     // 漏传会让同一角色在不同调用之间得到两份不同的有效权限。
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
-    // 250K 预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
+    // 委派准入预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
     // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
-    // 缺这一行时 capTokensFromConfig 只能 fallback 250000（pre-step 用完整 config 却看不到同一值）。
+    // 缺这一行时 capTokensFromConfig 只能 fallback 250000。
     delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
     observer: lifecycle.observer,
@@ -1117,19 +1134,6 @@ export function apply(ctx: any, config: any) {
   ctx.effect(() => registerTodoGate(ctx, {
     enabled: () => resolveNativeTakeover(config.nativeTakeover).todoReminder,
   }), "cohub.todoGate()");
-  // ⑫ 250K 自动上下文预算（用户本轮授权）：pre-step 自动检查 → native 走真实 compactIfNeeded；
-  //    外部 ACP provider 追加一次正常模型输入（状态 requested，实测下降才解除）；
-  //    委派准入闸门在 delegate / delegate_batch 内部，不在这里强压 busy 父 agent。
-  //    注册**始终进行**（不能因挂载时的 enabled/autoCompact 就跳过注册）：否则设置页后续打开该功能
-  //    也永远不会生效。handler 每次 pre-step 都经 readBudget 读当前 volatile 快照——
-  //    enabled / cap / autoCompact / maxModelRequests 热改立即同步，且与 delegate 准入同一真值源。
-  ctx.effect(() => {
-    return registerDelegationBudgetGate(ctx, {
-      readBudget: () => resolveDelegationContextBudget(readVolatile(config.delegationContextBudget)),
-      logger: ctx.logger,
-    });
-  }, "cohub.contextBudget()");
-
   // ⑩b 主代理工具面兜底（lead-guard.ts）：preset 的硬隔离只覆盖「preset 自己挂的行」，
   //     若部署在 host 层挂了 tool-fs / tool-pwsh，或主代理收敛到带全套执行行的默认组合，
   //     纯调度主代理就会**继承**到 read / write / edit / grep / glob / shell —— persona 那句
@@ -1173,17 +1177,15 @@ export function apply(ctx: any, config: any) {
   }
 
   // ⑪ 上下文压缩确认（DSH 专用，宿主侧最小接线）：只读真实压力 + 宿主已配阈值产生建议，
-  //    观测 compaction/* → 旧建议失效；不拦截原生 auto、不建 model request、
-  //    compact 走真实 ctx.compaction.compactNow。同一 effect 内注册真实 Typert Remote 服务
+  //    观测 compaction/* 使旧建议失效。手动确认后走宿主 compactNow 或准备模型请求草稿。
+  //    同一 effect 内注册真实 Typert Remote 服务
   //    （CompactConfirmRemoteService：服务键/命名空间 cohub.compactConfirm，wire 端点
   //    cohub.compactConfirm/read 与 cohub.compactConfirm/act，owner 门禁在服务方法内）；
   //    effect 的 dispose 收尾，服务随插件卸载一同释放。
-  //    批4 入口瘦身：cohub 的确认按钮 / 压力建议 / 交接草稿默认停用（原生 /compact 与自动压缩接管，
+  //    批4 入口瘦身：cohub 的确认按钮 / 压力建议 / 交接草稿默认停用（默认使用原生 /compact，
   //    客户端不挂 header 入口）。服务端命令始终注册，但每次 read/act 调用时现读
   //    nativeTakeover.compactConfirm，未严格为 true 时拒绝且不触碰状态机；显式恢复后客户端按
   //    configForms 快照动态挂载，服务端下一次调用即放行，无需因服务端未注册而重载。
-  //    上下文预算守卫（⑫ cohub.contextBudget()）与 token 告警（⑥）
-  //    与原生自动压缩均不受影响、始终保留。
   ctx.effect(() => {
     const installed = installCompactConfirmation(ctx, {
       enabled: () => resolveNativeTakeover(config.nativeTakeover).compactConfirm,

@@ -200,6 +200,49 @@ check("⑤ 唯一 profile 时自动取用", resolveProfilePatchPath(homeDir, {})
 mkdirSync(join(homeDir, "profiles", "second"), { recursive: true });
 check("⑤ 多个 profile 且未指定 → null（不猜）", resolveProfilePatchPath(homeDir, {}) === null);
 
+// ---- 场景 10：自动压缩迁移（与版本无关；只改 compaction-basic.auto；不动无关 preset） ----
+console.log("===== 场景 10：自动压缩迁移 =====");
+const sandbox3 = join(import.meta.dirname, "..", ".tmp", "preset-auto-fixture");
+const shipped3 = join(sandbox3, "shipped");
+const userRoot3 = join(sandbox3, "user", ".agent-presets");
+rmSync(sandbox3, { recursive: true, force: true });
+const legacyRows = [
+  "- id: compaction",
+  "  name: cordis:group",
+  "  group: true",
+  "  config:",
+  "    - id: compaction-basic",
+  "      name: '@deepseek-ai/dsh-compaction-basic'",
+  "      config:",
+  "        thresholdRatio: 0.5",
+  "",
+  "    - id: command-compact",
+  "      name: '@deepseek-ai/dsh-command-compact'",
+  "",
+].join("\n");
+mkdirSync(join(shipped3, "cohub-subagent-write"), { recursive: true });
+writeFileSync(join(shipped3, "cohub-subagent-write", "preset.yml"), "name: W\n", "utf8");
+writeFileSync(join(shipped3, "cohub-subagent-write", "agent.cordis.yml"), legacyRows, "utf8");
+// 用户自建 preset（不在包内）：绝不能被改
+mkdirSync(join(userRoot3, "my-own"), { recursive: true });
+writeFileSync(join(userRoot3, "my-own", "agent.cordis.yml"), legacyRows, "utf8");
+
+let r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
+check("首次安装即迁移（autoDisabled 命中）", r10.autoDisabled?.includes("cohub-subagent-write") === true);
+const installedText = read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"));
+check("已安装 preset 的 compaction-basic 被加上 auto: false", /auto: false\n\s*thresholdRatio: 0\.5/.test(installedText));
+check("command-compact 行未被改动", installedText.includes("name: '@deepseek-ai/dsh-command-compact'"));
+check("用户自建 preset 不被触碰", read(join(userRoot3, "my-own", "agent.cordis.yml")) === legacyRows);
+
+// 同版本再次加载（版本未变 → 升级路径直接 continue）：迁移仍必须生效
+writeFileSync(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"), legacyRows, "utf8");
+r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
+check("同版本再次加载仍会迁移（与版本号无关）", r10.autoDisabled?.includes("cohub-subagent-write") === true);
+check("迁移后含 auto: false", read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("auto: false"));
+r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
+check("迁移幂等（第二次不再命中、不写盘）", (r10.autoDisabled ?? []).length === 0);
+rmSync(sandbox3, { recursive: true, force: true });
+
 rmSync(sandbox, { recursive: true, force: true });
 
 console.log("");

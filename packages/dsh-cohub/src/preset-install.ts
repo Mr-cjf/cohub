@@ -13,8 +13,8 @@
 //   - 当前哈希 ≠ 台账哈希 → 用户改过这个文件 → 跳过并告警（保留用户版本）
 //   - 当前哈希 = 台账哈希（或文件缺失）→ 未被改动 → 用包内新版本覆盖
 // 首次安装（无台账）直接全量复制；台账损坏或读写失败一律静默降级为「仅新增」的旧行为。
-import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, type Dirent } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type Dirent } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 /** 安装台账文件名（位于 preset root 的上一级，避免被 roster 扫描为 preset） */
@@ -22,6 +22,11 @@ const INSTALL_RECORD_NAME = ".cohub-preset-install.json";
 
 /** 安装台账版本号 */
 const INSTALL_RECORD_VERSION = 1;
+const PRESET_COMPOSITION = "agent.cordis.yml";
+
+function hashContent(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
 
 /**
  * 合法 preset id 白名单：小写字母 / 数字 / 连字符，且必须以字母或数字开头。
@@ -62,6 +67,8 @@ export interface PresetInstallResult {
   skipped: string[];
   /** 因不再随包发布而被移除的 preset id（孤儿清理） */
   removed: string[];
+  /** 本次被就地关闭自动压缩（compaction-basic.auto=false）的 preset id */
+  autoDisabled?: string[];
   /** 台账损坏 / 读写失败等降级原因（有值表示台账不可用） */
   degraded?: string;
 }
@@ -74,9 +81,7 @@ export function hashTree(dir: string): Record<string, string> {
       const full = join(current, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile()) {
-        out[relative(dir, full).split("\\").join("/")] = createHash("sha256")
-          .update(readFileSync(full))
-          .digest("hex");
+        out[relative(dir, full).split("\\").join("/")] = hashContent(readFileSync(full));
       }
     }
   };
@@ -162,10 +167,12 @@ function adoptExistingPreset(id: string, src: string, dst: string, version: stri
     }
     // 字节不同：若规范化后相同，也算未改动（按当前哈希记入基线）
     try {
-      const same = sameContent(
-        readFileSync(join(src, ...rel.split("/")), "utf8"),
-        readFileSync(join(dst, ...rel.split("/")), "utf8"),
-      );
+      const shippedText = readFileSync(join(src, ...rel.split("/")), "utf8");
+      const installedText = readFileSync(join(dst, ...rel.split("/")), "utf8");
+      const same = sameContent(shippedText, installedText) || (rel === PRESET_COMPOSITION && sameContent(
+        disableAutoCompactionInText(shippedText).text,
+        disableAutoCompactionInText(installedText).text,
+      ));
       if (same) {
         imported[rel] = currentHash;
         matching += 1;
@@ -256,9 +263,10 @@ export function installShippedPresets(
     return result; // 没带 presets（本地源码开发）——静默跳过
   }
 
-  let record = readRecord(userRoot, logger);
   /** 本次包内实际提供的 preset id 集合（用于识别需要清理的孤儿目录） */
   const entryIds = new Set(entries.filter((e) => e.isDirectory()).map((e) => e.name));
+
+  let record = readRecord(userRoot, logger);
   if (record === null) {
     // 无台账：可能是首次安装，也可能是老版本升级上来（旧实现不写台账）。
     // 统一走「仅新增」语义：已存在的目录不动，保证不踩用户或旧版内容。
@@ -305,6 +313,7 @@ export function installShippedPresets(
         logger?.warn?.(`cohub: 移除废弃 agent preset ${id} 失败`, error);
       }
     }
+    result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
     writeRecordSafe(userRoot, record, logger);
     return result;
   }
@@ -350,8 +359,8 @@ export function installShippedPresets(
       for (const [rel, hash] of Object.entries(srcHashes)) {
         const current = currentHashes[rel];
         const recorded = known.files[rel];
-        // 用户改过（当前哈希与台账不符，且文件确实存在）→ 跳过
-        if (current !== undefined && recorded !== undefined && current !== recorded) {
+        // 自定义组合可能只通过其他文件认领，台账没有它的基线。保护这类组合的本地内容。
+        if (current !== undefined && current !== recorded && (recorded !== undefined || rel === PRESET_COMPOSITION)) {
           result.skipped.push(id + "/" + rel);
           logger?.warn?.(
             `cohub: preset "${id}" 的 ${rel} 已被本地修改，升级时跳过（保留你的版本；如需跟随上游请手动删除该文件所在 preset 目录）`,
@@ -398,8 +407,235 @@ export function installShippedPresets(
     }
   }
 
+  result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
   writeRecordSafe(userRoot, record, logger);
   return result;
+}
+
+// 旧版写入的是块序列。按直接子项定位，避免把 persona 的块标量、相邻插件
+// 或嵌套 modelPolicies 里的字段当成 compaction-basic 的配置。
+interface LineRange {
+  start: number;
+  end: number;
+}
+
+interface YamlField extends LineRange {
+  line: number;
+  indent: number;
+  value: string;
+}
+
+function indentOf(line: string): number {
+  return line.length - line.trimStart().length;
+}
+
+function childRanges(lines: string[], { start, end }: LineRange, indent?: number): LineRange[] {
+  const children: LineRange[] = [];
+  for (let i = start; i < end; i++) {
+    const content = lines[i]!.trimStart();
+    if (!content.trim() || content.startsWith("#")) continue;
+    const depth = indentOf(lines[i]!);
+    indent ??= depth;
+    if (depth > indent) continue;
+    if (depth < indent) return [];
+    const previous = children.at(-1);
+    if (previous) previous.end = i;
+    children.push({ start: i, end });
+  }
+  return children;
+}
+
+function findField(lines: string[], row: LineRange, key: string, sequenceItem = true): YamlField | undefined {
+  const field = new RegExp(`^(?:${key}|"${key}"|'${key}') *:(.*)$`);
+  const first = lines[row.start]!.trimStart();
+  const list = sequenceItem ? /^- +/.exec(first) : null;
+  if (sequenceItem && !list) return undefined;
+  const mapIndent = list ? indentOf(lines[row.start]!) + list[0].length : undefined;
+  const children = childRanges(lines, { start: list ? row.start + 1 : row.start, end: row.end }, mapIndent);
+  if (list) children.unshift({ start: row.start, end: children[0]?.start ?? row.end });
+  for (const child of children) {
+    const isListHead = !!list && child.start === row.start;
+    const raw = lines[child.start]!;
+    const indent = isListHead ? mapIndent! : indentOf(raw);
+    if (mapIndent !== undefined && indent !== mapIndent) continue;
+    const text = raw.slice(indent).trimEnd();
+    const match = field.exec(text);
+    if (match) return { line: child.start, start: child.start + 1, end: child.end, indent, value: match[1]!.trim() };
+  }
+  return undefined;
+}
+
+function scalar(field: YamlField | undefined): string | undefined {
+  return field?.value.replace(/\s+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2");
+}
+
+function isBlock(field: YamlField | undefined): field is YamlField {
+  return field !== undefined && (field.value === "" || field.value.startsWith("#"));
+}
+
+const COMPACTION_BASIC_NAME = "@deepseek-ai/dsh-compaction-basic";
+const OLD_AUTO_VALUE = /^(?:true|null|~)?$/i;
+
+/** 仅识别旧组合会写出的单行平面配置。未知语法保持原样。 */
+function rewriteFlowConfig(line: string): string {
+  const flow = /^(.*?\{)(.*)(\}[ \t]*(?:#.*)?\r?)$/.exec(line);
+  if (!flow) return line;
+  const body = flow[2]!;
+  const fields: Array<{ start: number; end: number }> = [];
+  const stack: string[] = [];
+  let quote: string | undefined;
+  let fieldStart = 0;
+  for (let i = 0; i < body.length; i++) {
+    const char = body[i]!;
+    if (quote) {
+      if (quote === '"' && char === "\\") i++;
+      else if (quote === "'" && char === "'" && body[i + 1] === "'") i++;
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === '"' || char === "'") quote = char;
+    else if (char === "[" || char === "{") stack.push(char === "[" ? "]" : "}");
+    else if (char === "]" || char === "}") {
+      if (stack.pop() !== char) return line;
+    } else if (char === "#" || (char === "," && stack.length === 0)) {
+      if (char === "#") return line;
+      fields.push({ start: fieldStart, end: i });
+      fieldStart = i + 1;
+    }
+  }
+  if (quote || stack.length > 0) return line;
+  if (body.slice(fieldStart).trim() !== "") fields.push({ start: fieldStart, end: body.length });
+  let auto: { start: number; end: number } | undefined;
+  for (const field of fields) {
+    const text = body.slice(field.start, field.end);
+    const match = /^([ \t]*)([\w-]+|'[\w-]+'|"[\w-]+")[ \t]*:[ \t]*/.exec(text);
+    if (!match) return line;
+    const valueStart = field.start + match[0].length;
+    const value = body.slice(valueStart, field.end).trim();
+    if (value.startsWith('"')) {
+      if (!/^"(?:\\.|[^"\\])*"$/.test(value)) return line;
+    } else if (value.startsWith("'")) {
+      if (!/^'(?:''|[^'])*'$/.test(value)) return line;
+    } else if (value.startsWith("[") || value.startsWith("{")) {
+      const nested: string[] = [];
+      let nestedQuote: string | undefined;
+      let balanced = false;
+      for (let i = 0; i < value.length; i++) {
+        const char = value[i]!;
+        if (nestedQuote) {
+          if (nestedQuote === '"' && char === "\\") i++;
+          else if (nestedQuote === "'" && char === "'" && value[i + 1] === "'") i++;
+          else if (char === nestedQuote) nestedQuote = undefined;
+          continue;
+        }
+        if (char === '"' || char === "'") nestedQuote = char;
+        else if (char === "[" || char === "{") nested.push(char === "[" ? "]" : "}");
+        else if (char === "]" || char === "}") {
+          if (nested.pop() !== char) return line;
+          if (nested.length === 0) {
+            if (value.slice(i + 1).trim() !== "") return line;
+            balanced = true;
+            break;
+          }
+        } else if (char === "#") return line;
+      }
+      if (!balanced || nestedQuote) return line;
+    } else if (!/^[^,\[\]{}'"#]*$/.test(value)) return line;
+    if (!/^(['"]?)auto\1$/.test(match[2]!)) continue;
+    if (auto || !OLD_AUTO_VALUE.test(value)) return line;
+    auto = { start: valueStart, end: valueStart + value.length };
+  }
+  if (auto) return flow[1] + body.slice(0, auto.start) + "false" + body.slice(auto.end) + flow[3];
+  const trimmed = body.trimEnd();
+  const separator = trimmed === "" ? " " : trimmed.endsWith(",") ? " " : ", ";
+  return flow[1] + trimmed + separator + "auto: false" + (body.slice(trimmed.length) || " ") + flow[3];
+}
+
+function setManualCompaction(lines: string[], rows: LineRange): boolean {
+  const group = childRanges(lines, rows).find((row) =>
+    scalar(findField(lines, row, "id")) === "compaction"
+    && scalar(findField(lines, row, "name")) === "cordis:group"
+    && scalar(findField(lines, row, "group")) === "true");
+  if (!group) return false;
+  const plugins = findField(lines, group, "config");
+  if (!isBlock(plugins)) return false;
+  const engine = childRanges(lines, plugins).find((row) =>
+    scalar(findField(lines, row, "id")) === "compaction-basic"
+    && scalar(findField(lines, row, "name")) === COMPACTION_BASIC_NAME);
+  if (!engine) return false;
+  const config = findField(lines, engine, "config");
+  const name = findField(lines, engine, "name")!;
+  const eol = lines[(config ?? name).line]!.endsWith("\r") ? "\r" : "";
+  if (!config) {
+    lines.splice(name.line + 1, 0, `${" ".repeat(name.indent)}config:${eol}`, `${" ".repeat(name.indent + 2)}auto: false${eol}`);
+    return true;
+  }
+  if (!isBlock(config)) {
+    const original = lines[config.line]!;
+    const patched = rewriteFlowConfig(original);
+    if (patched === original) return false;
+    lines[config.line] = patched;
+    return true;
+  }
+  const auto = config.start < config.end ? findField(lines, config, "auto", false) : undefined;
+  if (auto) {
+    if (!OLD_AUTO_VALUE.test(scalar(auto) ?? "") || childRanges(lines, auto).length > 0) return false;
+    const line = lines[auto.line]!;
+    lines[auto.line] = line.replace(/(:[ \t]*)(?:true|null|~)?(?=[ \t]*(?:#|\r?$))/i, (_, prefix) =>
+      `${prefix.trimEnd() === prefix ? prefix + " " : prefix}false${auto.value.startsWith("#") ? " " : ""}`);
+    return lines[auto.line] !== line;
+  }
+  const children = childRanges(lines, config);
+  const first = children[0];
+  if (first && !/^(?:[\w-]+|"[\w-]+"|'[\w-]+') *:/.test(lines[first.start]!.trimStart())) return false;
+  const indent = first ? indentOf(lines[first.start]!) : config.indent + 2;
+  // 紧跟 config: header 插入，避免块标量正文（如 message: | 下缩进的 # 字面量）
+  // 影响插入位置，也保证后续再次迁移时插入点稳定（幂等）。
+  lines.splice(config.start, 0, `${" ".repeat(indent)}auto: false${eol}`);
+  return true;
+}
+
+/** 仅改 CoHub 编排中的自动压缩开关，保留已写入的其它配置和注释。 */
+export function disableAutoCompactionInText(text: string): { text: string; changed: boolean } {
+  const lines = text.split("\n");
+  const changed = setManualCompaction(lines, { start: 0, end: lines.length });
+  return { text: changed ? lines.join("\n") : text, changed };
+}
+
+function writeMigration(file: string, original: string, next: string): void {
+  const mode = lstatSync(file).mode & 0o777;
+  const temporary = `${file}.cohub-${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, next, { encoding: "utf8", mode, flag: "wx" });
+    chmodSync(temporary, mode);
+    if (readFileSync(file, "utf8") !== original) throw new Error("preset configuration changed during migration");
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+/** 每次安装检查都执行，迁移本身不受台账版本号影响。 */
+function migrateInstalledPresetAutoCompaction(userRoot: string, record: InstallRecord, logger?: any): string[] {
+  const changed: string[] = [];
+  for (const [id, entry] of Object.entries(record.presets)) {
+    const dir = join(userRoot, id);
+    const file = join(dir, PRESET_COMPOSITION);
+    try {
+      if (!existsSync(file) || !lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) continue;
+      const original = readFileSync(file, "utf8");
+      const patched = disableAutoCompactionInText(original);
+      if (!patched.changed) continue;
+      const tracked = entry.files[PRESET_COMPOSITION] === hashContent(original);
+      writeMigration(file, original, patched.text);
+      // 维护未自定义文件的基线。已自定义文件仍沿用旧基线。
+      if (tracked) entry.files[PRESET_COMPOSITION] = hashContent(patched.text);
+      changed.push(id);
+    } catch (error) {
+      logger?.warn?.(`cohub: 关闭 preset "${id}" 的自动压缩失败（下次启动会重试）`, error);
+    }
+  }
+  return changed;
 }
 
 /** 仅用于测试/维护：删除台账（下次安装回到「仅新增」语义） */
@@ -656,4 +892,92 @@ export function resolveProfilePatchPath(
     /* profiles 目录不存在：返回 null */
   }
   return null;
+}
+
+export interface ProfilePatchAutoCompactionResult {
+  /** 目标 patch 文件 */
+  patchPath: string;
+  /** 本次被关闭自动压缩的 preset id（只含 CoHub 随包 preset） */
+  changed: string[];
+  /** 写盘前生成的备份文件（仅在实际写盘时产生） */
+  backup?: string;
+  /** 降级原因（文件不存在 / 读失败 / 落盘失败） */
+  degraded?: string;
+}
+
+/**
+ * 旧安装 profile 的自动压缩迁移：把 `cordis.patch.yml` 里 **CoHub 随包 preset** 的
+ * `- insert:` 声明块中的 `compaction-basic` 行加上 `auto: false`。
+ *
+ * 为什么需要：0.13.12 之前写入的 preset 声明由宿主 Loader 先行加载，运行时注册覆盖不掉；
+ * `applyPresetPatchDeclarations` 对已存在且内容不同的声明一律保留用户版本（冲突告警），
+ * 因此旧声明里的自动压缩会一直生效。这里只做**最小**改动（那一行的 `auto` 键），
+ * 不重排、不改其它插件行、不碰非 CoHub preset 的声明块。
+ *
+ * 幂等：已是 `auto: false` 时不写盘、不产生备份。
+ */
+export function migrateProfilePatchAutoCompaction(
+  patchPath: string,
+  shippedDir: string,
+  logger?: any,
+): ProfilePatchAutoCompactionResult {
+  const result: ProfilePatchAutoCompactionResult = { patchPath, changed: [] };
+
+  let ids: Set<string>;
+  try {
+    ids = new Set(readdirSync(shippedDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && isSafePresetId(entry.name))
+      .map((entry) => entry.name)
+      .filter((id) => existsSync(join(shippedDir, id, PRESET_COMPOSITION))));
+  } catch {
+    result.degraded = "shipped presets dir unreadable";
+    return result;
+  }
+
+  let original: string;
+  try {
+    if (!lstatSync(patchPath).isFile()) {
+      result.degraded = "patch is not a regular file";
+      return result;
+    }
+    original = readFileSync(patchPath, "utf8");
+  } catch (error: any) {
+    result.degraded = error?.code === "ENOENT" ? "patch missing" : "patch unreadable";
+    return result;
+  }
+
+  const lines = original.split("\n");
+  const declarations: Array<{ id: string; plugins: LineRange }> = [];
+  for (const operation of childRanges(lines, { start: 0, end: lines.length })) {
+    const insert = findField(lines, operation, "insert");
+    if (!isBlock(insert)) continue;
+    for (const row of childRanges(lines, insert)) {
+      if (scalar(findField(lines, row, "name")) !== "@deepseek-ai/dsh-agent-preset") continue;
+      const config = findField(lines, row, "config");
+      if (!isBlock(config) || config.start >= config.end) continue;
+      const id = scalar(findField(lines, config, "id", false));
+      if (!id || !ids.has(id) || scalar(findField(lines, row, "id")) !== `preset-${id}`) continue;
+      const plugins = findField(lines, config, "plugins", false);
+      if (isBlock(plugins)) declarations.push({ id, plugins });
+    }
+  }
+  // 逆序改写，避免补行后前方声明的范围漂移。
+  const changed = new Set<string>();
+  for (const { id, plugins } of declarations.reverse()) {
+    if (setManualCompaction(lines, plugins)) changed.add(id);
+  }
+  if (changed.size === 0) return result;
+
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").replace(/Z$/, "");
+    const backup = `${patchPath}.bak-${stamp}-${randomUUID()}`;
+    copyFileSync(patchPath, backup);
+    result.backup = backup;
+    writeMigration(patchPath, original, lines.join("\n"));
+    result.changed = [...changed].reverse();
+  } catch (error) {
+    result.degraded = "patch write failed";
+    logger?.warn?.(`cohub: 写入 ${patchPath} 的自动压缩迁移失败（下次启动会重试）`, error);
+  }
+  return result;
 }

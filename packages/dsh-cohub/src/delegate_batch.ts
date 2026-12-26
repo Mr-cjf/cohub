@@ -2321,7 +2321,7 @@ export function createDelegateBatchTool(
         throw new Error(depthRejection);
       }
 
-      // 委派准入闸门（与 delegate 同一判定，250K 上下文预算）：整批拒绝而非逐条跳过 ——
+      // 委派准入闸门（与 delegate 同一判定，上下文预算）：整批拒绝而非逐条跳过 ——
       // 一批任务的上下文是同一个父会话，跳过会让调用方误判为任务失败。
       // 预算真值源：工具配置透传的**原始 volatile 引用**（index.ts 装配），每次 execute 重读——
       // 设置页热改 cap 下一次准入即生效；enabled=false（用户整体关闭）→ 用无上界放行，不误挡。

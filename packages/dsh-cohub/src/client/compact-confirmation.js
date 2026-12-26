@@ -188,8 +188,7 @@ function renderCompactConfirmation(React, Modal, state, controller) {
           button(state.pending ? "处理中…" : modelRequest ? "请求 Billion Context 压缩" : "压缩并继续", function () { void controller.act("compact"); }, disabled || unavailable, { className: "cohub-compact-primary" }),
           button("生成交接后新会话", function () { void controller.act("handoff"); }, disabled)),
         h("div", { className: "cohub-compact-options" }, button("暂不处理", function () { void controller.act("dismiss"); }, state.pending, { "data-modal-autofocus": true })),
-        state.error ? button("重新读取状态", controller.refresh, state.pending) : null,
-        h("p", { className: "cohub-compact-sub" }, "此提示独立于宿主的自动压缩策略。"))));
+        state.error ? button("重新读取状态", controller.refresh, state.pending) : null)));
 }
 
 function installCompactConfirmation(ctx, require) {

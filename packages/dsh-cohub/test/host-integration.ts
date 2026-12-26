@@ -43,6 +43,7 @@ import { Session } from "@deepseek-ai/dsh-session";
 import { normalize, resolve as resolvePath } from "node:path";
 import { makeToolRunContext, makeSessionId, makeSubagentRun, makeStubFs } from "./types/test-stubs.ts";
 import { failureAbortedText } from "../src/delegate-failure.ts";
+import { buildPresetPatchDeclarations } from "../src/preset-install.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 /**
@@ -73,10 +74,9 @@ function check(name: string, cond: boolean) {
 
 // 临时隔离环境：TestPath 父 + 测试自身 cleanup；不读真实 HOME / 用户 profile
 const tmp = mkdtempSync(join(tmpdir(), "cohub-host-"));
-const profileDir = join(tmp, "profile");
-mkdirSync(profileDir, { recursive: true });
 const home = join(tmp, "home");
-mkdirSync(home, { recursive: true });
+const profileDir = join(home, "profiles", "host-fixture");
+mkdirSync(profileDir, { recursive: true });
 writeFileSync(join(profileDir, "package.json"), JSON.stringify({ name: "host-fixture-profile" }));
 const patchPath = join(profileDir, "cordis.patch.yml");
 if (!existsSync(patchPath)) writeFileSync(patchPath, "[]\n");
@@ -92,6 +92,7 @@ writeFileSync(cordisPath, [
 ].join("\n"));
 // DSH_HOME 隔离：env-signatures 等宿主路径能力全部指向临时 home
 process.env.DSH_HOME = home;
+process.env.DSH_PROFILE = "host-fixture";
 
 // 内存 profileContext（app-boot 宿主事实的测试最小边界；dir/patchPath/home 均在临时目录）
 const profileContext = {
@@ -627,6 +628,30 @@ async function registerParentAgent(root: any, id: string) {
     check(`${preset}: persona 用 prefix（无 text: 字段）`, hasPersonaPrefix && !hasPersonaTextField);
     check(`${preset}: 不挂 tool-cordis（进程单例 realm 由官方创造模式独占）`, !hasToolCordis);
   }
+
+  const shipped = buildPresetPatchDeclarations(join(process.cwd(), "presets"))[0]!.text;
+  const unrelated = "\n- insert:\n    - id: user-compaction\n      name: '@deepseek-ai/dsh-compaction-basic'\n      config: { auto: true }\n";
+  const legacy = shipped.replace(/^( +)auto: false$/m, "$1auto: true");
+  if (legacy === shipped) throw new Error("宿主迁移夹具缺少 compaction-basic.auto 配置行");
+  writeFileSync(patchPath, legacy + unrelated);
+  const otherProfileDir = join(home, "profiles", "other-fixture");
+  mkdirSync(otherProfileDir);
+  const otherPatchPath = join(otherProfileDir, "cordis.patch.yml");
+  writeFileSync(otherPatchPath, legacy + unrelated);
+  const root = await buildHost();
+  try {
+    process.env.DSH_PROFILE = "other-fixture";
+    await mountRootInclude(root, cordisPath, [], undefined, "host");
+    await root.loader.await();
+    check("宿主启动时迁移旧 profile，installPresets:false 仍生效",
+      readFileSync(patchPath, "utf8") === shipped + unrelated && !existsSync(join(home, ".agent-presets")));
+    check("迁移优先使用宿主当前 profile，环境变量指向的其他 profile 不变",
+      readFileSync(otherPatchPath, "utf8") === legacy + unrelated);
+  } finally {
+    process.env.DSH_PROFILE = "host-fixture";
+    await root.fiber.dispose();
+    writeFileSync(patchPath, "[]\n");
+  }
 }
 
 // ── 层 7：delegate 工具 execution 运行中取消链（父 exec.signal → run.result 停止 → 结构化 cause）──
@@ -728,9 +753,9 @@ async function registerParentAgent(root: any, id: string) {
   await root.fiber.dispose();
 }
 
-// ── 层 5：250K 预算真实 apply 接线（pre-step hook 与 single/batch 准入同一真值源）──
+// ── 层 5：委派准入真实 apply 接线（只有准入；自动压缩链已整体移除，pre-step 不得再压）──
 {
-  console.log("===== 层 8：250K 预算真实 apply（hook 与准入同源 + 热更新 / disable）=====");
+  console.log("===== 层 8：委派准入真实 apply（无自动压缩 + 热更新 / disable / 遗留键）=====");
   const root = await buildHost();
   const backgroundJobs = createBackgroundJobsFixture();
   backgroundJobs.attachToHost(root);
@@ -755,7 +780,7 @@ async function registerParentAgent(root: any, id: string) {
     "    installPresets: false",
     "    councillors: []",
     "    skills: [{ name: co-fixer, provider: p1, model: m1 }]",
-    "    delegationContextBudget: { enabled: true, capTokens: 200000, autoCompact: true, maxModelRequests: 2 }",
+    "    delegationContextBudget: { enabled: true, capTokens: 200000 }",
   ].join("\n"));
   await mountRootInclude(root, budgetPath, [], undefined, "host");
   await root.loader.await();
@@ -771,12 +796,17 @@ async function registerParentAgent(root: any, id: string) {
   (agent.ctx as any).tokenMeter = {
     contextPressure: () => ({ pressureTokens: pressure.pressure, projectedTokens: pressure.projected }),
   };
-  // native 压缩 stub：provider 解析认 compactNow，自动压缩调 compactIfNeeded（两者都给）
+  // 压缩引擎 stub：CoHub 已不再自动调用任何压缩方法，这里只统计调用次数（全程应为 0）。
+  // compactNow 是手动 `/compact` 的入口；两个方法都让投影下降，便于模拟「手动整理后」的状态。
   (agent.ctx as any).compaction = {
-    compactNow() {},
+    compactNow() {
+      compactions += 1;
+      pressure.projected = 100_000;
+      return null;
+    },
     async compactIfNeeded() {
       compactions += 1;
-      pressure.projected = 100_000; // 真实语义：压缩改变 surface → 当前投影下降
+      pressure.projected = 100_000;
       return null;
     },
   };
@@ -798,53 +828,70 @@ async function registerParentAgent(root: any, id: string) {
   check("超额时未 spawn 子代理", spawnCalls.length === 0);
   check("准入拒绝发生在提交前（未注册任何后台 job）", backgroundJobs.started.length === 0);
 
-  // ② pre-step hook 读同一 cap：220000 ≥ 200000 → 触发原生压缩；且保持「先 next」结构
+  // ② 无自动压缩：pre-step 不再压、也不再注入消息（自动压缩链已整体移除）
   const hookOut = await runHook(0);
-  check("hook 与准入同 cap：触发原生压缩 1 次（cap=200000）", compactions === 1);
-  check("hook 保持既有先 next 结构（kind=enter、无注入消息）",
+  check("pre-step 不触发任何自动压缩（compactions=0）", compactions === 0);
+  check("pre-step 不拦、不注入（原样返回上游决策）",
     hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
 
-  // ③ 压缩后实测 100000：delegate_batch 放行（同一测量源 / 同一 cap；单任务 tasks 单元素）
+  // ③ 模拟用户手动 /compact（compactNow）后实测 100000：delegate_batch 放行
+  //    （同一测量源 / 同一 cap；单任务 tasks 单元素）
+  (agent.ctx as any).compaction.compactNow();
   const submitted1 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "丙" }] }, runCtx());
   const [job1] = await backgroundJobs.settleAll(submitted1);
-  check("压缩后 delegate_batch 放行（真实提交并完成后台 job，spawn 1 次）",
+  check("手动整理后 delegate_batch 放行（真实提交并完成后台 job，spawn 1 次）",
     submitted1.jobs.length === 1 && job1?.status === "completed" && spawnCalls.length === 1);
 
-  // ④ volatile 热更新 cap 200000→300000：输入 260000 时 hook 与准入同步（不压 / 不拦）
+  // ④ volatile 热更新 cap 200000→300000：输入 260000 时准入按新 cap 放行（pre-step 仍不压）
   pressure.projected = 260_000;
   pressure.pressure = 260_000;
   await entry.update({ config: {
     installPresets: false, councillors: [],
     skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
-    delegationContextBudget: { enabled: true, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
+    delegationContextBudget: { enabled: true, capTokens: 300_000 },
   } });
   check("volatile 提交后同一引用 cap=300000",
     (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get?.()?.capTokens === 300_000);
   const beforeHot = compactions;
   const hookOut2 = await runHook(1);
-  check("hot update 后 hook 用新 cap：260000 < 300000 → 不压缩", compactions === beforeHot);
+  check("hot update 后 pre-step 仍不压缩", compactions === beforeHot);
   check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
   const submitted2 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "戊" }] }, runCtx());
   const [job2] = await backgroundJobs.settleAll(submitted2);
   check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000，后台 job 完成）",
     submitted2.jobs.length === 1 && job2?.status === "completed" && spawnCalls.length === 2);
 
-  // ⑤ disable（enabled=false）：立即不 auto 也不 gate（400000 也照放行，不留旧状态误挡）
+  // ⑤ disable（enabled=false）：准入立即不拦（400000 也照放行）
   pressure.projected = 400_000;
   pressure.pressure = 400_000;
   await entry.update({ config: {
     installPresets: false, councillors: [],
     skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
-    delegationContextBudget: { enabled: false, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
+    delegationContextBudget: { enabled: false, capTokens: 300_000 },
   } });
   const beforeOff = compactions;
   const hookOut3 = await runHook(2);
-  check("disable 后 hook 不 auto（400000 也不压）", compactions === beforeOff);
+  check("disable 后 pre-step 仍不压缩", compactions === beforeOff);
   check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
   const submitted3 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "庚" }] }, runCtx());
   const [job3] = await backgroundJobs.settleAll(submitted3);
   check("disable 后 delegate_batch 准入不拦（超 cap 仍放行，后台 job 完成）",
     submitted3.jobs.length === 1 && job3?.status === "completed" && spawnCalls.length === 3);
+
+  // ⑥ 遗留自动预算键（autoCompact / maxModelRequests）：不阻止加载，准入照常按 cap 拒绝，全程无自动压缩
+  await entry.update({ config: {
+    installPresets: false, councillors: [],
+    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
+    delegationContextBudget: { enabled: true, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
+  } });
+  check("遗留自动键不影响 cap 读取",
+    (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get?.()?.capTokens === 300_000);
+  const legacyErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "辛" }] });
+  check("遗留自动键下 400000 ≥ 300000：delegate_batch 仍拒绝（不 spawn）",
+    String(legacyErr?.message ?? "").includes("context-gate") && spawnCalls.length === 3);
+  const hookOut4 = await runHook(3);
+  check("遗留自动键下 pre-step 仍不压缩、不注入",
+    compactions === beforeOff && hookOut4?.kind === "enter" && hookOut4.messages.length === 0);
   await root.fiber.dispose();
 }
 

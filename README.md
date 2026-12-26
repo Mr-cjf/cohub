@@ -11,7 +11,7 @@
 | 包路径 | 描述 | 变更历史 | 状态 |
 |--------|------|----------|------|
 | `packages/oh-my-opencode-cohub` | OpenCode 插件 | [CHANGELOG](packages/oh-my-opencode-cohub/CHANGELOG.md) | 已迁入，可构建 |
-| `packages/dsh-cohub` | DeepSeek Harness 插件 | [CHANGELOG](packages/dsh-cohub/CHANGELOG.md) | 已迁入，可构建 |
+| `packages/dsh-cohub` | DeepSeek Harness 插件。v0.21.0 移除 CoHub 自动上下文压缩，整理会话可手动执行 `/compact` | [README](packages/dsh-cohub/README.md#手动整理会话上下文) · [CHANGELOG](packages/dsh-cohub/CHANGELOG.md) | 已迁入，可构建 |
 | `packages/cohub-settings` | Codex / OpenCode 共用的本机浏览器设置页 | [README](packages/cohub-settings/README.md) | 源码随仓库交付（非 npm 包） |
 
 ## 目录结构

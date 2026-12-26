@@ -1027,7 +1027,7 @@ export class CompactConfirmRemoteService extends TypertRemoteService {
     if (enabled) return;
     throw remoteBadRequest(
       "CoHub 上下文整理入口未开启（nativeTakeover.compactConfirm 不为 true），拒绝 cohub.compactConfirm/" + method +
-      "；默认请使用原生 /compact 与自动压缩。若刚修改配置，请重载 CoHub 插件行（必要时刷新页面）后重试",
+      "。请在当前会话手动运行宿主的 /compact。若刚修改配置，请重载 CoHub 插件行（必要时刷新页面）后重试",
     );
   }
 }
