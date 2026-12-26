@@ -1,0 +1,3 @@
+name: 内部 · CoHub Cordis 执行子代理（cohub-cordis-executor）
+description: 内部工具集，供 cohub 编排自动挂载给 co-cordis 执行子代理。可读写文件、运行 Shell 并使用 Cordis 工具；不含递归委派能力。
+order: 901

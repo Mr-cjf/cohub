@@ -126,7 +126,8 @@ check("取不到 preset 身份（空串）→ unknown", classifyParentCompositio
 check("写类档位 preset（可证明有执行工具）→ exec",
   classifyParentComposition("cohub-subagent-write-shell") === "exec");
 check("rw 档位 preset → exec", classifyParentComposition("cohub-subagent-write") === "exec");
-check("cordis 档位 preset → exec", classifyParentComposition("cohub-cordis") === "exec");
+check("cohub-cordis 主调度 preset → dispatch-only", classifyParentComposition("cohub-cordis") === "dispatch-only");
+check("cordis 执行子代理 preset → exec", classifyParentComposition("cohub-cordis-executor") === "exec");
 check("未知外部 preset id（非本仓注册）→ unknown，不判 exec",
   classifyParentComposition("dsh-default-exec") === "unknown");
 check("未知外部 id 即使带团队快照也仍是 unknown",

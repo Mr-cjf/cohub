@@ -571,7 +571,7 @@ export const SUBAGENT_WRITE_PRESET = "cohub-subagent-write";
  * cordis 档位仍需独立 preset：它提供 `tool-cordis` 类工具，父组合里没有，
  * 而 restrict 只能做减法（补不出工具）→ 无法用「继承父组合 + 裁剪」实现。
  */
-export const CORDIS_PRESET = "cohub-cordis";
+export const CORDIS_PRESET = "cohub-cordis-executor";
 
 /**
  * 按 skill 名解析子代理应挂载的独立 preset id。
@@ -579,7 +579,8 @@ export const CORDIS_PRESET = "cohub-cordis";
  * **本批语义（每个档位子代理挂自己的预设）**：
  *   - 除 `co-orchestrator` 外，一律 `presetForTier(resolveTier(...))` ——
  *     ro → cohub-subagent-readonly、ro-net → cohub-subagent-readonly-net、
- *     rw → cohub-subagent-write、rw-shell → cohub-subagent-write-shell、cordis → cohub-cordis。
+ *     rw → cohub-subagent-write、rw-shell → cohub-subagent-write-shell、
+ *     cordis → cohub-cordis-executor。
  *     子代理因此拿到「专职子代理」persona 与刚好够用的工具面。
  *   - `co-orchestrator` 是委派发起方，被委派时返回 undefined：继承父组合、不裁剪、不挂 preset。
  *   - 空名 / 未知角色：resolveTier 返回 null，按 `rw-shell` 兜底（与历史「未知 skill → 写类」一致）。

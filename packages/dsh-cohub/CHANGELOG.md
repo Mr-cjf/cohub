@@ -2,6 +2,14 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.21.1] - 2026-12-27
+
+### 修复
+
+- 修复 `co-fixer` 的 `roleOverrides.tools` / `customRoles.tools` 仅配置插件 ID（如 `tool-fs`、`tool-bash`、`tool-pwsh`）时被误判为只读的问题；保留原始 ID，并按已知插件能力推导 `rw` / `rw-shell`。
+- 修复上述插件 ID 场景下工具过滤器错误拒绝 `bash`、`edit`、`write` 的回归；未知插件 ID 仍按只读处理，不因猜测而扩权。
+- Cordis 执行型子代理使用独立的 `cohub-cordis-executor` preset，避免继承纯调度预设。
+
 ## [0.21.0] - 2026-12-27
 
 ### 移除

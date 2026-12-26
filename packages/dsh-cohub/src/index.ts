@@ -744,7 +744,7 @@ export function apply(ctx: any, config: any) {
     };
   }, "cohub.teamPresets()");
 
-  // ③ 内置 agent preset（co-orchestrator / cohub-cordis / 4 个子代理档位）的**目录安装**。
+  // ③ 内置 agent preset（co-orchestrator / cohub-cordis 主调度 / 5 个子代理档位）的**目录安装**。
   //    ⚠️ preset 注册的唯一正源是 ②c 的**运行时注册**（当场可用，不需要重启）。
   //    这里的目录复制只为兼容外部工具/部署脚本对 ~/.dsh/.agent-presets/ 目录的依赖。
   //    0.13.12 起**不再写 profile patch 声明**：声明会先于运行时注册被宿主加载，

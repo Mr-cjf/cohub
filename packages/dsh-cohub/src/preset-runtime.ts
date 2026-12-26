@@ -408,10 +408,11 @@ export function materializeJsTags(
  * `dev.presetId`）：presets/co-orchestrator/ 仍是它的**工具面事实源**（团队组装照抄那排插件），
  * 但 name / description / persona 换成团队版，注册权也归团队。
  *
- * 4 个档位子代理 preset（readonly / readonly-net / write / write-shell）**由本模块注册**：
+ * 5 个档位子代理 preset（readonly / readonly-net / write / write-shell / cordis-executor）**由本模块注册**：
  * 每个档位必须挂独立预设，才能拿到「专职子代理」persona（继承父组合会让子代理继承
  * co-orchestrator 的纯调度 persona 而拒绝改文件，restrict 裁不掉 persona）。
- * `cohub-cordis` 同理（另需 tool-cordis 工具）。
+ * `cohub-cordis-executor` 同理（另需 co-cordis-plugin 工具）。原 `cohub-cordis` 保留为
+ * 带 Cordis 能力的主调度预设，不作为 co-cordis 子代理的执行预设。
  */
 export const TEAM_OWNED_PRESET_IDS: readonly string[] = ["co-orchestrator"];
 

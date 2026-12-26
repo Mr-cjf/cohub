@@ -62,6 +62,11 @@ check("preset.yml 存在", existsSync(join(realPreset, "preset.yml")));
 check("agent.cordis.yml 存在", existsSync(join(realPreset, "agent.cordis.yml")));
 check("自带 editing-cordis-compositions 技能", existsSync(join(realPreset, "skills", "editing-cordis-compositions", "SKILL.md")));
 check("自带 cordis-plugin-development 技能", existsSync(join(realPreset, "skills", "cordis-plugin-development", "SKILL.md")));
+const executorPreset = join(import.meta.dirname, "..", "presets", "cohub-cordis-executor");
+check("cohub-cordis-executor 随包存在", existsSync(executorPreset));
+check("执行 preset 有 agent.cordis.yml", existsSync(join(executorPreset, "agent.cordis.yml")));
+check("执行 preset 自带两项 Cordis 技能", existsSync(join(executorPreset, "skills", "editing-cordis-compositions", "SKILL.md"))
+  && existsSync(join(executorPreset, "skills", "cordis-plugin-development", "SKILL.md")));
 
 // 清理夹具（保留真实目录不动）
 rmSync(sandbox, { recursive: true, force: true });

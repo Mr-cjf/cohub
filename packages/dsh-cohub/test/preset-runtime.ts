@@ -1,7 +1,7 @@
 // dsh-cohub/test/preset-runtime.ts —— 档位 preset **运行时注册**单测（mock ctx，无需 LLM）
 //
 // 覆盖（对应运行时注册的四条不变式）：
-//   ① 空注册表 → 包内全部 preset 都注册（含 5 个档位）；
+//   ① 空注册表 → 包内全部 preset 都注册（含 5 个档位 + Cordis 主调度 preset）；
 //   ② 已存在同 id → 先 unregister 再 register（调用序列断言，保证幂等）；
 //   ③ 某个 register 抛错 → 其余档位仍注册完成 + 一条 warn（fail-soft）；
 //   ④ dispose → 全部 unregister（插件卸载不留登记）。
@@ -21,6 +21,7 @@ import {
   COHUB_PRESETS_DIR,
   TEAM_OWNED_PRESET_IDS,
 } from "../src/preset-runtime.ts";
+import { resolveSkillAgentPreset } from "../src/delegate.ts";
 
 let pass = 0;
 let fail = 0;
@@ -31,7 +32,7 @@ function check(name: string, cond: boolean) {
 }
 
 /**
- * 全部档位预设（4 个子代理档位 + cohub-cordis）。
+ * 全部档位预设（4 个普通子代理档位 + cohub-cordis-executor）。
  * 每个档位必须挂独立 preset：persona 只能由 preset 提供，tools.restrict 裁不掉 persona。
  */
 const TIER_PRESETS = [
@@ -39,8 +40,9 @@ const TIER_PRESETS = [
   "cohub-subagent-readonly-net",
   "cohub-subagent-write",
   "cohub-subagent-write-shell",
-  "cohub-cordis",
+  "cohub-cordis-executor",
 ];
+const PRIMARY_CORDIS_PRESET = "cohub-cordis";
 /** 由团队注册接管的 preset（不参与档位注册）：co-orchestrator —— team-presets.ts 以「开发团队」名义注册 */
 const TEAM_OWNED_PRESETS = ["co-orchestrator"];
 
@@ -101,8 +103,9 @@ function makeLogger() {
 console.log("===== 0：YAML → 对象 一致性 =====");
 const defs: any[] = loadCohubPresetDefs(COHUB_PRESETS_DIR);
 const defIds = defs.map((def) => def.id);
-check("解析出 5 个档位 preset（4 个子代理档位 + cohub-cordis）", defs.length === 5);
+check("解析出 6 个 preset（5 个子代理档位 + cohub-cordis 主调度）", defs.length === 6);
 check("5 个档位全部解析出来", TIER_PRESETS.every((id) => defIds.includes(id)));
+check("cohub-cordis 主调度 preset 仍保留", defIds.includes(PRIMARY_CORDIS_PRESET));
 check("co-orchestrator 由团队接管（不在档位列表）", !defIds.includes("co-orchestrator"));
 check("4 个档位子代理恢复注册（readonly / readonly-net / write / write-shell）",
   ["cohub-subagent-readonly", "cohub-subagent-readonly-net", "cohub-subagent-write", "cohub-subagent-write-shell"]
@@ -122,20 +125,45 @@ console.log("  样例：", JSON.stringify({ id: "cohub-subagent-write", pluginId
 check("cohub-subagent-write 的 YAML 有 10 行 plugins", writePluginsRaw.length === 10);
 check("cohub-subagent-write 含 Shell 行 tool-pwsh", writeIds.includes("tool-pwsh"));
 check("cohub-subagent-write 含 Shell 行 tool-bash", writeIds.includes("tool-bash"));
-check("cordis 档位仍带 name/description（preset.yml）",
-  typeof defs.find((def) => def.id === "cohub-cordis")?.name === "string"
-  && typeof defs.find((def) => def.id === "cohub-cordis")?.description === "string");
+check("Cordis 两个 preset 都带 name/description（preset.yml）",
+  [PRIMARY_CORDIS_PRESET, "cohub-cordis-executor"].every((id) =>
+    typeof defs.find((def) => def.id === id)?.name === "string"
+    && typeof defs.find((def) => def.id === id)?.description === "string"));
 
-// nested group / isolate / 块标量：cohub-cordis 的 compaction group 与 persona prefix
-const cordis: any = defs.find((def) => def.id === "cohub-cordis");
+// nested group / isolate / 块标量：Cordis 执行 preset 的 compaction group 与 persona prefix
+const cordis: any = defs.find((def) => def.id === "cohub-cordis-executor");
 const compaction = cordis.plugins.find((line: any) => line.id === "compaction");
 check("group 行解析出 isolate.compaction", compaction?.isolate?.compaction === true);
 check("group 行解析出 config 子序列", Array.isArray(compaction?.config) && compaction.config.length === 3);
 const persona = cordis.plugins.find((line: any) => line.id === "persona");
-check("块标量 |- 保留了多行正文", typeof persona?.config?.prefix === "string" && persona.config.prefix.split("\n").length > 5);
-check("块标量正文里的 # 未被当注释剥掉", persona.config.prefix.includes("#"));
+check("执行 persona 是简短的专职执行指令", typeof persona?.config?.prefix === "string"
+  && persona.config.prefix.includes("co-cordis 专职执行子代理")
+  && persona.config.prefix.split("\n").length >= 4);
+const primaryCordis: any = defs.find((def) => def.id === PRIMARY_CORDIS_PRESET);
+const primaryPersona: any = primaryCordis?.plugins?.find((line: any) => line.id === "persona");
+check("主调度 persona 保留长块标量与职责约束",
+  String(primaryPersona?.config?.prefix ?? "").split("\n").length > 5
+  && String(primaryPersona?.config?.prefix ?? "").includes("主调度者")
+  && String(primaryPersona?.config?.prefix ?? "").includes("绝不亲自调用任何文件/代码读写与执行工具"));
+check("主调度 persona 块标量中的 # 未被当注释剥掉", String(primaryPersona?.config?.prefix ?? "").includes("#"));
+const primaryPluginIds = new Set((primaryCordis?.plugins ?? []).map((line: any) => line.id));
+check("cohub-cordis 保留原主调度入口与工具", [
+  "delegation", "tool-goal", "tool-ask-user", "tool-jobs", "tool-web", "present", "co-cordis-plugin",
+  "skill-filesystem", "tool-skill",
+].every((id) => primaryPluginIds.has(id)));
+check("Cordis 执行 persona 不再是主调度者", !String(persona?.config?.prefix ?? "").includes("主调度者")
+  && String(persona?.config?.prefix ?? "").includes("执行子代理"));
+const executorPluginIds = new Set((cordis?.plugins ?? []).map((line: any) => line.id));
+check("Cordis 执行 preset 带专用执行工具与技能工具", [
+  "tool-fs", "tool-fs-search", "tool-bash", "tool-pwsh", "co-cordis-plugin", "skill-filesystem", "tool-skill",
+].every((id) => executorPluginIds.has(id)));
+check("Cordis 执行 preset 不带主调度入口", [
+  "delegation", "tool-workflow", "tool-goal", "tool-ask-user", "tool-jobs", "tool-web", "present",
+].every((id) => !executorPluginIds.has(id)));
+check("co-cordis 实际派发映射到执行 preset",
+  resolveSkillAgentPreset("co-cordis") === "cohub-cordis-executor");
 
-// ── 自动压缩已停用：六个随包 preset 的 compaction-basic 必须显式 auto: false，
+// ── 自动压缩已停用：七个随包 preset 的 compaction-basic 必须显式 auto: false，
 //    同时保留隔离组与 command-compact（手动 /compact 仍可用）──
 for (const id of [...TEAM_OWNED_PRESETS, ...TIER_PRESETS]) {
   const rows: any[] = parseMiniYaml(readFileSync(join(COHUB_PRESETS_DIR, id, "agent.cordis.yml"), "utf8")) as any[];
@@ -154,7 +182,7 @@ for (const id of [...TEAM_OWNED_PRESETS, ...TIER_PRESETS]) {
 // skill-filesystem 配校验失败（`$.customSkillDirs[0] expected string but got [object Object]`）。
 const skillFs = cordis.plugins.find((line: any) => line.id === "skill-filesystem");
 const customSkillDirs = skillFs?.config?.customSkillDirs;
-const presetDir = join(COHUB_PRESETS_DIR, "cohub-cordis");
+const presetDir = join(COHUB_PRESETS_DIR, "cohub-cordis-executor");
 const expectedSkillsDir = resolve(presetDir, "skills");
 console.log("  实际解析出的 customSkillDirs：", JSON.stringify(customSkillDirs));
 check(
@@ -170,6 +198,9 @@ check(
   "customSkillDirs[0] 指向真实存在的目录",
   Array.isArray(customSkillDirs) && existsSync(String(customSkillDirs[0])),
 );
+check("执行 preset 自带两项 Cordis 技能",
+  existsSync(join(expectedSkillsDir, "editing-cordis-compositions", "SKILL.md"))
+  && existsSync(join(expectedSkillsDir, "cordis-plugin-development", "SKILL.md")));
 
 // ── 无法识别的 `!!js` → warn + 丢弃，绝不产生非字符串值 ──────────────────────
 const dropLogger = makeLogger();
@@ -226,10 +257,10 @@ const pwshExpr = typeof writePluginsRaw.find((l: any) => l.id === "tool-pwsh")?.
   : undefined;
 check("!!js 表达式可被识别（bash / pwsh 都是 process.platform 比较）",
   typeof bashExpr === "string" && typeof pwshExpr === "string");
-check("!!js 已求值为布尔", typeof evaluatePlatformExpr(bashExpr) === "boolean"
-  && typeof evaluatePlatformExpr(pwshExpr) === "boolean");
+check("!!js 已求值为布尔", typeof evaluatePlatformExpr(bashExpr!) === "boolean"
+  && typeof evaluatePlatformExpr(pwshExpr!) === "boolean");
 check("win32 语义：bash 禁用 / pwsh 启用",
-  process.platform !== "win32" || (evaluatePlatformExpr(bashExpr) === true && evaluatePlatformExpr(pwshExpr) === false));
+  process.platform !== "win32" || (evaluatePlatformExpr(bashExpr!) === true && evaluatePlatformExpr(pwshExpr!) === false));
 check("evaluatePlatformExpr 支持 === / !==", evaluatePlatformExpr("process.platform === 'win32'", "win32") === true
   && evaluatePlatformExpr("process.platform !== 'win32'", "linux") === true);
 check("evaluatePlatformExpr 无法识别时返回 undefined", evaluatePlatformExpr("Date.now()") === undefined);
@@ -239,19 +270,19 @@ function deepEqual(a: any, b: any): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-// ── ① 空注册表 → 注册 5 个档位（+团队注册的 co-orchestrator 共 6） ────────────
-console.log("===== ① 空注册表 → 5 个档位注册（+团队注册的 co-orchestrator 共 6） =====");
+// ── ① 空注册表 → 注册 6 个 preset（+团队注册的 co-orchestrator 共 7） ─────────
+console.log("===== ① 空注册表 → 6 个档位/主调度注册（+团队注册的 co-orchestrator 共 7） =====");
 const r1 = makeRegistry();
 const logger1 = makeLogger();
 const ctx1 = makeCtx(r1);
 ctx1.logger = logger1;
 const result1 = await registerCohubPresets(ctx1, logger1);
-check("registered 共 5 个（4 个子代理档位 + cohub-cordis）", result1.registered.length === 5);
+check("registered 共 6 个（5 个子代理档位 + cohub-cordis 主调度）", result1.registered.length === 6);
 check("failed 为空", result1.failed.length === 0);
 check("注册的就是全部档位预设", TIER_PRESETS.every((id) => result1.registered.includes(id)));
-check("register 调用 5 次", r1.calls.filter((c) => c.startsWith("register:")).length === 5);
-check("4 个档位子代理都被 register",
-  ["cohub-subagent-readonly", "cohub-subagent-readonly-net", "cohub-subagent-write", "cohub-subagent-write-shell"]
+check("register 调用 6 次", r1.calls.filter((c) => c.startsWith("register:")).length === 6);
+check("5 个档位子代理都被 register",
+  ["cohub-subagent-readonly", "cohub-subagent-readonly-net", "cohub-subagent-write", "cohub-subagent-write-shell", "cohub-cordis-executor"]
     .every((id) => r1.calls.includes(`register:${id}`)));
 check("首轮不带任何 unregister（无旧注册）", r1.calls.every((c) => !c.startsWith("unregister:")));
 
@@ -279,14 +310,14 @@ const ctx3 = makeCtx(r3);
 ctx3.logger = logger3;
 const result3 = await registerCohubPresets(ctx3, logger3);
 check("failed 含 cohub-cordis", result3.failed.includes("cohub-cordis"));
-check("registered 为空（其余 4 个照常注册，失败 1 个）", result3.registered.length === 4);
+check("registered 含其余 5 个 preset（失败 1 个）", result3.registered.length === 5);
 check("产生了一条 warn", logger3.warns.some((line) => line.includes("cohub-cordis")));
 check("失败不抛（fail-soft）", true);
 
 // ── ④ dispose → 全部 unregister ───────────────────────────────────────────
 console.log("===== ④ 插件卸载 → 全部 unregister =====");
 const removed4 = await unregisterCohubPresets(ctx1, logger1);
-check("卸载数量 = 已注册数量（5）", removed4.length === 5);
+check("卸载数量 = 已注册数量（6）", removed4.length === 6);
 check("每个已注册 id 都被 unregister", result1.registered.every((id: string) => r1.calls.includes(`unregister:${id}`)));
 check("注册表回到空", r1.registered.size === 0);
 check("重复卸载是幂等的（第二次为空）", (await unregisterCohubPresets(ctx1, logger1)).length === 0);
@@ -328,15 +359,15 @@ const ctx6 = makeCtx(r6);
 ctx6.logger = logger6;
 check("rc.4 形状没有 get/delete", typeof (r6 as any).get === "undefined" && typeof (r6 as any).delete === "undefined");
 const result6 = await registerCohubPresets(ctx6, logger6);
-check("rc.4 注册 5 个档位", result6.registered.length === 5 && result6.failed.length === 0);
+check("rc.4 注册 6 个 preset", result6.registered.length === 6 && result6.failed.length === 0);
 const result6b = await registerCohubPresets(ctx6, logger6);
-check("rc.4 重复注册仍 5 个、无失败", result6b.registered.length === 5 && result6b.failed.length === 0);
+check("rc.4 重复注册仍 6 个、无失败", result6b.registered.length === 6 && result6b.failed.length === 0);
 check(
   "rc.4 重复注册先 await 旧 unregister 再 register",
   r6.calls.indexOf("unregister:cohub-cordis") < r6.calls.lastIndexOf("register:cohub-cordis") &&
     r6.calls.filter((c) => c === "unregister:cohub-cordis").length === 1,
 );
-check("rc.4 卸载后注册表为空", (await unregisterCohubPresets(ctx6, logger6)).length === 5 && r6.registered.size === 0);
+check("rc.4 卸载后注册表为空", (await unregisterCohubPresets(ctx6, logger6)).length === 6 && r6.registered.size === 0);
 
 // ── ⑦ 异步卸载：等待全部 async disposer 完成（disposer 返回 Promise）──────────
 console.log("===== ⑦ 异步卸载：unregisterCohubPresets 返回 Promise 并等待全部句柄 =====");
@@ -359,20 +390,20 @@ console.log("===== ⑦ 异步卸载：unregisterCohubPresets 返回 Promise 并�
   const ctx7 = makeCtx(r7);
   ctx7.logger = logger7;
   const result7 = await registerCohubPresets(ctx7, logger7);
-  check("异步场景先注册 5 个档位", result7.registered.length === 5);
+   check("异步场景先注册 6 个 preset", result7.registered.length === 6);
   const unloading = unregisterCohubPresets(ctx7, logger7);
   check("卸载返回 Promise（可被 cordis disposer 等待）", unloading instanceof Promise);
   let settledEarly = false;
   void unloading.then(() => { settledEarly = true; });
   await Promise.resolve();
-  check("异步句柄未完成前不提前返回（5 个已开始、0 个已结束、未 settle）",
-    slowCalls.filter((c) => c.startsWith("start:")).length === 5
+   check("异步句柄未完成前不提前返回（6 个已开始、0 个已结束、未 settle）",
+     slowCalls.filter((c) => c.startsWith("start:")).length === 6
     && slowCalls.filter((c) => c.startsWith("end:")).length === 0
     && !settledEarly);
   for (const release of releases.splice(0)) release();
   const removed7 = await unloading;
-  check("全部异步句柄完成后返回 5 个 id、注册表清空", removed7.length === 5
-    && slowCalls.filter((c) => c.startsWith("end:")).length === 5 && slowRegistered.size === 0);
+   check("全部异步句柄完成后返回 6 个 id、注册表清空", removed7.length === 6
+     && slowCalls.filter((c) => c.startsWith("end:")).length === 6 && slowRegistered.size === 0);
 }
 
 // ── ⑧ 异步卸载失败：单个句柄 reject 只 warn，不阻塞其余卸载、不 reject ─────────
@@ -404,7 +435,7 @@ console.log("===== ⑧ 异步卸载：单个句柄失败只 warn，不阻塞其�
     rejected = true;
   }
   check("单个 async 句柄 reject 不使卸载 reject", !rejected);
-  check("仍返回全部 5 个 id 且全部句柄都被调用", removed8.length === 5 && failureCalls.length === 5);
+   check("仍返回全部 6 个 id 且全部句柄都被调用", removed8.length === 6 && failureCalls.length === 6);
   check("失败只产生 warn（含失败 id 与原因）", logger8.warns.some((line) => line.includes("cohub-cordis") && line.includes("卸载 preset")));
 }
 

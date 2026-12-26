@@ -25,6 +25,9 @@ import {
   startSubagentRun,
 } from "../src/delegate.ts";
 import { assertKnownSkill } from "../src/delegate_batch.ts";
+import { createDelegateBatchTool } from "../src/delegate_batch.ts";
+import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 
 let pass = 0;
 let fail = 0;
@@ -96,7 +99,7 @@ const BUILTIN_NAMES: readonly string[] = COHUB_SKILLS.map((skill) => skill.name)
  */
 const EXPECTED_SUBAGENT_PRESET: Readonly<Record<string, string | undefined>> = {
   "co-orchestrator": undefined,
-  "co-cordis": "cohub-cordis",
+  "co-cordis": "cohub-cordis-executor",
 };
 const TIER_EXPECTED_PRESET: Readonly<Record<string, string>> = {
   ro: "cohub-subagent-readonly",
@@ -323,13 +326,46 @@ for (const [tier, skill] of TIER_REPS) {
     spec?.agentPreset === expected && spec?.request?.agentPreset === expected);
 }
 
-// ② co-cordis 仍挂 cohub-cordis（tool-cordis 无法由 restrict 补出）
+// ② co-cordis 挂独立执行 preset（Cordis 工具无法由 restrict 补出）
 const cordisSpawn = await spawnWith("co-cordis");
 const cordisSpec = cordisSpawn.specs[0];
-check("co-cordis 仍带 agentPreset = cohub-cordis（顶层 + request 双写）",
-  cordisSpec?.agentPreset === "cohub-cordis" && cordisSpec?.request?.agentPreset === "cohub-cordis");
+check("co-cordis 带 agentPreset = cohub-cordis-executor（顶层 + request 双写）",
+  cordisSpec?.agentPreset === "cohub-cordis-executor"
+  && cordisSpec?.request?.agentPreset === "cohub-cordis-executor");
 
-// ③ 只读两档的 deny 覆盖 write / edit / shell（裁剪是唯一权限边界）
+// ③ delegate_batch 真实准备路径也必须挂同一个执行 preset（不是只测 resolve 函数）。
+const batchSpecs: any[] = [];
+const batchCtx: any = {
+  logger: { warn: () => {}, info: () => {} },
+  subagents: {
+    async startActivation(spec: any) {
+      batchSpecs.push(spec);
+      return {
+        childId: "batch-cordis-child",
+        result: Promise.resolve({ output: [{ type: "text", text: "ok" }], stopReason: "completed" }),
+        dispose: () => {},
+      };
+    },
+  },
+};
+const batchJobs = createBackgroundJobsFixture();
+batchJobs.attachToContext(batchCtx);
+const batchTool: any = createDelegateBatchTool(batchCtx, () => [], {});
+const batchSubmitted = await batchJobs.submit(
+  batchTool,
+  { tasks: [{ id: "cordis-batch", skill: "co-cordis", prompt: "执行 Cordis 任务" }] },
+  makeToolRunContext({
+    agent: { id: "parent-batch", session: { header: makeSessionHeader({ delegationDepth: 0 }) } },
+    signal: new AbortController().signal,
+  }),
+);
+await batchJobs.settleAll(batchSubmitted);
+const batchCordisSpec = batchSpecs[0];
+check("delegate_batch co-cordis 也挂 cohub-cordis-executor（顶层 + request 双写）",
+  batchCordisSpec?.agentPreset === "cohub-cordis-executor"
+  && batchCordisSpec?.request?.agentPreset === "cohub-cordis-executor");
+
+// ④ 只读两档的 deny 覆盖 write / edit / shell（裁剪是唯一权限边界）
 for (const skill of ["co-explorer", "co-librarian"]) {
   const deny = resolveSkillToolFilter(skill, true)!.deny;
   check(skill + " 的 deny 同时含 write / edit / shell（" + SHELL_TOOL + "）",
@@ -342,7 +378,7 @@ for (const skill of ["co-designer", "co-fixer"]) {
     !deny.includes("write") && !deny.includes("edit"));
 }
 
-// ④ fail-closed：restrict 抛错 → 本次派发失败（不再放行为全量工具）
+// ⑤ fail-closed：restrict 抛错 → 本次派发失败（不再放行为全量工具）
 const { ctx: boomCtx } = makeSpawnCtx(() => { throw new Error("restrict exploded"); });
 let enforced: any;
 try {
@@ -361,7 +397,7 @@ check("派发失败的错误文案点名 fail-closed 与裁剪未施加",
   String(enforced?.message ?? "").includes("fail-closed")
   && String(enforced?.message ?? "").includes("子代理工具裁剪未能施加"));
 
-// ⑤ preset 被拒 → **fail-closed**（不得再降级为「继承父 preset」）
+// ⑥ preset 被拒 → **fail-closed**（不得再降级为「继承父 preset」）
 //
 // 旧行为（已删除）：去掉 agentPreset 重试一次。后果是父代理若是纯调度主代理
 // （co-orchestrator / lead 型团队预设），子代理会拿到一份没有 read/write/edit/shell 的

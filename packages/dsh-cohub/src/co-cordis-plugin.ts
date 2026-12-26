@@ -12,9 +12,8 @@
 // dsh-cordis-host-runner 在进程级单挂（`Host Cordis inspect provider "Service" is already registered`
 // 即重复注册的报错，会让整棵 preset 树挂载失败）。本插件只消费 cordisInspect 服务，provider 全局单挂。
 //
-// 只挂在 cohub-cordis preset 里；co-orchestrator preset 不挂。
-// co-cordis 子代理（delegate 委派）继承父 preset 的工具面，因此在 cohub-cordis
-// 会话里的子代理也能看到并调用这些工具；在 co-orchestrator 会话里的子代理则不能。
+// 只挂在 cohub-cordis 主调度与 cohub-cordis-executor 执行 preset 里；co-orchestrator preset 不挂。
+// co-cordis 子代理通过独立执行 preset 看到并调用这些工具，不再继承主调度 persona。
 
 import { defineTool, type ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { hasNativeCapability } from "./native-capabilities.ts";

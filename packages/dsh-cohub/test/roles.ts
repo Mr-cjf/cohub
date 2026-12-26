@@ -97,7 +97,7 @@ const EXPECTED_PRESET: ReadonlyArray<readonly [Tier, string]> = [
   ["ro-net", "cohub-subagent-readonly-net"],
   ["rw", "cohub-subagent-write"],
   ["rw-shell", "cohub-subagent-write-shell"],
-  ["cordis", "cohub-cordis"],
+  ["cordis", "cohub-cordis-executor"],
 ];
 for (const [tier, preset] of EXPECTED_PRESET) {
   check(`presetForTier(${tier}) = ${preset}`, presetForTier(tier) === preset);

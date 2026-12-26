@@ -34,6 +34,7 @@ const presetsDir = join(import.meta.dirname, "..", "presets");
  * 纯调度放过，正好丢掉这条断言的兜底价值。
  */
 const SCHEDULER_PRESETS = new Set<string>(["co-orchestrator"]);
+const CORDIS_EXECUTOR_PRESET = "cohub-cordis-executor";
 
 /** 按 `- id:` 行把组合文本切成顶层条目块 */
 function rowsOf(text: string): { id: string; block: string }[] {
@@ -163,6 +164,14 @@ for (const name of presetNames) {
     for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-workflow"]) {
       check(`子代理 preset 不挂 ${id}`, !byId.has(id));
     }
+  }
+
+  if (name === CORDIS_EXECUTOR_PRESET) {
+    for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-workflow", "workflow-ptc", "tool-goal", "command-goal", "tool-ask-user"]) {
+      check(`Cordis 执行 preset 不挂递归调度行 ${id}`, !byId.has(id));
+    }
+    check("Cordis 执行 preset 保留 co-cordis-plugin", byId.has("co-cordis-plugin"));
+    check("Cordis 执行 preset 保留两项技能行", byId.has("skill-filesystem") && byId.has("tool-skill"));
   }
 
   // ④ 禁止挂载 tool-cordis：它在 Host 进程级 inspect 注册表（CordisInspectRegistryService）

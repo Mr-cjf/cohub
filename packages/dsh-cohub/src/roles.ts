@@ -31,14 +31,14 @@ export const ALL_TIERS: readonly Tier[] = ["ro", "ro-net", "rw", "rw-shell", "co
  * - ro-net  cohub-subagent-readonly-net  只读 + 联网检索（librarian 这类要查官方文档的角色）
  * - rw      cohub-subagent-write         读写：write / edit，无 shell
  * - rw-shell cohub-subagent-write-shell  读写 + shell（能跑 build / test / git 的实施类）
- * - cordis  cohub-cordis                 Cordis 插件 / preset 组合专用（自带重建产物流程）
+ * - cordis  cohub-cordis-executor        Cordis 执行子代理（自带重建产物流程）
  */
 export const TIER_TO_PRESET: Readonly<Record<Tier, string>> = {
   ro: "cohub-subagent-readonly",
   "ro-net": "cohub-subagent-readonly-net",
   rw: "cohub-subagent-write",
   "rw-shell": "cohub-subagent-write-shell",
-  cordis: "cohub-cordis",
+  cordis: "cohub-cordis-executor",
 };
 
 /**
@@ -218,7 +218,30 @@ export const WRITE_CAPABLE_TOOLS: readonly string[] = [
   "pwsh",
   "create_worktree",
   "workflow",
+  // Config.roleOverrides / customRoles 保存的是插件 id（而不是插件注册出的工具名）。
+  // 兼容短 id、包内短名与完整包名；未知 id 仍保持 fail-closed，只读处理。
+  "tool-fs",
+  "dsh-tool-fs",
+  "@deepseek-ai/dsh-tool-fs",
+  "tool-bash",
+  "dsh-tool-bash",
+  "@deepseek-ai/dsh-tool-bash",
+  "tool-pwsh",
+  "dsh-tool-pwsh",
+  "@deepseek-ai/dsh-tool-pwsh",
 ];
+
+/** 显式工具集中的 shell 能力（同样兼容插件 id 与全局工具名）。 */
+const SHELL_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
+  "bash",
+  "pwsh",
+  "tool-bash",
+  "dsh-tool-bash",
+  "@deepseek-ai/dsh-tool-bash",
+  "tool-pwsh",
+  "dsh-tool-pwsh",
+  "@deepseek-ai/dsh-tool-pwsh",
+]);
 
 /** 规范化显式工具集：trim + 去空 + 去重（保持声明顺序） */
 export function normalizeToolNames(tools: readonly string[] | undefined): string[] {
@@ -245,7 +268,7 @@ export function hasWriteCapability(tools: readonly string[] | undefined): boolea
  */
 export function tierOfExplicitTools(tools: readonly string[] | undefined): Tier {
   const names = normalizeToolNames(tools);
-  if (names.includes(SHELL_TOOL) || names.includes("bash") || names.includes("pwsh")) return "rw-shell";
+  if (names.some((name) => SHELL_CAPABLE_TOOLS.has(name) || name === SHELL_TOOL)) return "rw-shell";
   return hasWriteCapability(names) ? "rw" : "ro";
 }
 
@@ -752,8 +775,10 @@ export function isDispatchOnlyPresetId(presetId: string | undefined, snapshot: D
       return resolveRoleKind(owned.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
     }
   }
-  // ① 静态主预设（内置 dev 团队复用该 id 也走这里：内置不算覆盖，默认恒纯调度）
-  if (id === PRIMARY_AGENT_ROLE) return true;
+  // ① 静态主预设（内置 dev 团队复用该 id 也走这里：内置不算覆盖，默认恒纯调度）。
+  // cohub-cordis 是带 Cordis 工具的主调度预设；执行子代理改走独立的
+  // cohub-cordis-executor，不能把主调度预设误判成可继承的执行父组合。
+  if (id === PRIMARY_AGENT_ROLE || id === "cohub-cordis") return true;
   // ② 团队预设：队长解析与运行时完全同源（用户团队优先、再内置团队、lead 回退规则一并生效）
   const team = resolveSessionTeam(snapshot, id);
   if (team === null) return false;

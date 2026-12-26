@@ -113,7 +113,7 @@ const realPresets = join(import.meta.dirname, "..", "presets");
 const realHashes = hashTree(join(realPresets, "cohub-cordis"));
 check("cohub-cordis 哈希含 agent.cordis.yml", Object.keys(realHashes).some((k) => k === "agent.cordis.yml"));
 check("cohub-cordis 哈希含嵌套技能", Object.keys(realHashes).some((k) => k.endsWith("SKILL.md")));
-check("两个内置 preset 目录都在（cohub-standard 已被 cohub-cordis 取代）", ["co-orchestrator", "cohub-cordis"].every((n) => existsSync(join(realPresets, n))));
+check("Cordis 主调度与执行 preset 都在", ["co-orchestrator", "cohub-cordis", "cohub-cordis-executor"].every((n) => existsSync(join(realPresets, n))));
 
 // ---- 场景 8：孤儿清理（包内删除 preset → 移除已安装目录；但不碰用户自建目录） ----
 console.log("===== 场景 8：孤儿清理 =====");
@@ -146,7 +146,7 @@ const homeDir = join(sandbox, "home");
 const profileRoot = join(homeDir, "profiles", "test-profile");
 const patchPath = join(profileRoot, "cordis.patch.yml");
 const decls = buildPresetPatchDeclarations(realPresets);
-check("声明可从包内 presets 目录生成（4 档位 + 2 主代理 = 6 条）", decls.length === 6);
+check("声明可从包内 presets 目录生成（5 档位 + 2 主代理 = 7 条）", decls.length === 7);
 check("每条声明都带 config.id", decls.every((d: any) => d.text.includes(`        id: ${d.id}`)));
 check("声明插件行来自 agent.cordis.yml（含 persona）", decls.every((d: any) => d.text.includes("@deepseek-ai/dsh-persona")));
 

@@ -570,7 +570,7 @@ function setManualCompaction(lines: string[], rows: LineRange): boolean {
     lines.splice(name.line + 1, 0, `${" ".repeat(name.indent)}config:${eol}`, `${" ".repeat(name.indent + 2)}auto: false${eol}`);
     return true;
   }
-  if (!isBlock(config)) {
+  if (config.value !== "" && !config.value.startsWith("#")) {
     const original = lines[config.line]!;
     const patched = rewriteFlowConfig(original);
     if (patched === original) return false;

@@ -1,0 +1,76 @@
+# cohub-cordis-executor agent preset —— co-cordis 专用执行子代理。
+#
+# 与 cohub-cordis 主调度 preset 的边界：保留 Cordis 动态工具、文件读写、搜索、Shell
+# 与随 preset 携带的两项技能；人格改为执行者，且不挂 delegation / workflow / goal 等
+# 调度入口，避免 co-cordis 子代理再次委派或因继承主调度人格拒绝执行任务。
+
+# ── 身份（执行者）─────────────────────────────────────────────────────────
+- id: persona
+  name: '@deepseek-ai/dsh-persona'
+  config:
+    prefix: |-
+      你是 cohub 编排体系的 co-cordis 专职执行子代理——只负责完成当前这一件具体任务。
+      直接使用 Cordis 工具、文件读写与 Shell 完成任务；不要调度、委派或拆分给其他代理。
+      不要调用 skill 工具加载 co-orchestrator；你的技能指令已由任务书注入。
+      事实与证据优先：结论前置，证据用 path:line 形式。
+
+# ── 文件 / 搜索 / Shell ───────────────────────────────────────────────────
+- id: tool-fs
+  name: '@deepseek-ai/dsh-tool-fs'
+
+- id: tool-fs-search
+  name: '@deepseek-ai/dsh-tool-fs-search'
+  config:
+    sampleOverCapGlobResults: false
+
+- id: tool-bash
+  name: '@deepseek-ai/dsh-tool-bash'
+  disabled: !!js process.platform === 'win32'
+
+- id: tool-pwsh
+  name: '@deepseek-ai/dsh-tool-pwsh'
+  disabled: !!js process.platform !== 'win32'
+
+# ── 任务面板 ────────────────────────────────────────────────────────────────
+- id: tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  config:
+    allowParallelInProgress: true
+
+# ── Cordis 专用动态工具 ───────────────────────────────────────────────────
+- id: co-cordis-plugin
+  name: 'dsh-cohub/co-cordis-plugin'
+
+# ── 随 preset 携带的两项技能 ───────────────────────────────────────────────
+- id: skill-filesystem
+  name: '@deepseek-ai/dsh-skill-filesystem'
+  config:
+    customSkillDirs:
+      - !!js "process.getBuiltinModule('node:url').fileURLToPath(new URL('skills/', baseUrl))"
+
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+# ── 上下文压缩：只允许手动 /compact ─────────────────────────────────────────
+- id: compaction
+  name: cordis:group
+  group: true
+  isolate:
+    compaction: true
+    toolResultPruner: true
+  config:
+    - id: compaction-basic
+      name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        auto: false
+        thresholdRatio: 0.5
+
+    - id: command-compact
+      name: '@deepseek-ai/dsh-command-compact'
+
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 8192
+        headChars: 4096
+        tailChars: 1024

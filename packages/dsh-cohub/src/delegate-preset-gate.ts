@@ -17,7 +17,7 @@ const TIER_TO_PRESET: Readonly<Record<string, string>> = {
   "ro-net": "cohub-subagent-readonly-net",
   rw: "cohub-subagent-write",
   "rw-shell": "cohub-subagent-write-shell",
-  cordis: "cohub-cordis",
+  cordis: "cohub-cordis-executor",
 };
 
 const EXECUTABLE_TIER_PRESETS: readonly string[] = [
@@ -27,7 +27,7 @@ const EXECUTABLE_TIER_PRESETS: readonly string[] = [
 ];
 
 /** 纯调度主代理 preset（继承 = 空壳子代理） */
-const DISPATCH_ONLY_PRESETS: readonly string[] = ["co-orchestrator", "co-team-lead"];
+const DISPATCH_ONLY_PRESETS: readonly string[] = ["co-orchestrator", "cohub-cordis", "co-team-lead"];
 
 export const PRESET_REJECTED =
   /PRESET_UNAVAILABLE|agent-preset\/(not-found|invalid)|Unknown agent preset|agent preset|preset revision|preset.*unavailable/i;

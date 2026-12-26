@@ -4,7 +4,7 @@
 //          src/builtin-teams.ts（内置团队：只读展示 + 复制模板）
 // 浏览器消费：纯 ESM，无 import、无 Node API；由 scripts/build-client.js 拼进 lib/client.js。
 export const ROLE_CATALOG = {
-  "generatedAt": "2026-12-25T03:04:54.826Z",
+  "generatedAt": "2026-12-26T22:25:34.577Z",
   "tiers": {
     "ro": {
       "preset": "cohub-subagent-readonly",
@@ -209,7 +209,7 @@ export const ROLE_CATALOG = {
       ]
     },
     "cordis": {
-      "preset": "cohub-cordis",
+      "preset": "cohub-cordis-executor",
       "tools": [
         {
           "plugin": "dsh-tool-fs",
@@ -220,11 +220,6 @@ export const ROLE_CATALOG = {
           "plugin": "dsh-tool-fs-search",
           "label": "文件搜索",
           "note": ""
-        },
-        {
-          "plugin": "dsh-tool-web",
-          "label": "联网抓取",
-          "note": "可联网"
         },
         {
           "plugin": "dsh-tool-bash",
@@ -247,48 +242,8 @@ export const ROLE_CATALOG = {
           "note": ""
         },
         {
-          "plugin": "dsh-tool-jobs",
-          "label": "后台任务",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-goal",
-          "label": "目标",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-ask-user",
-          "label": "追问用户",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-subagent-control",
-          "label": "dsh-tool-subagent-control",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-subagent",
-          "label": "dsh-tool-subagent",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-workflow",
-          "label": "dsh-tool-workflow",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-ralph",
-          "label": "dsh-tool-ralph",
-          "note": ""
-        },
-        {
           "plugin": "dsh-cohub/co-cordis-plugin",
           "label": "dsh-cohub/co-cordis-plugin",
-          "note": ""
-        },
-        {
-          "plugin": "dsh-tool-present",
-          "label": "dsh-tool-present",
           "note": ""
         }
       ],

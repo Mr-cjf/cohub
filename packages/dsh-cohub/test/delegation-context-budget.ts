@@ -7,7 +7,7 @@
 //   ④ 超限引导手动整理、会话交接和预算配置
 //   ⑤ 源码断言：两条自动链（runAutoBudgetCheck / registerDelegationBudgetGate）与自动状态已删除；
 //      delegate / delegate_batch 仍共用唯一准入入口；后台步骤暂停 pre-step 钩子不受影响
-//   ⑥ 六个随包 preset：compaction-basic.auto === false，隔离组与 command-compact 仍在
+//   ⑥ 七个随包 preset：compaction-basic.auto === false，隔离组与 command-compact 仍在
 //   ⑦ 遗留自动预算键不阻止 Loader 加载（真实 Config schema）
 //   ⑧ 旧安装迁移：已安装 preset 目录与 profile patch 声明都被就地关掉自动压缩，且不动无关插件
 // 用法：bun run build && node test/delegation-context-budget.ts
@@ -84,6 +84,7 @@ const PRESET_IDS = [
   "cohub-subagent-readonly-net",
   "cohub-subagent-write",
   "cohub-subagent-write-shell",
+  "cohub-cordis-executor",
 ];
 
 /** 读某个随包 preset 的 compaction 组（YAML → 对象）。 */
@@ -242,7 +243,7 @@ async function main() {
     assert.ok(indexSrc.includes("installCompactConfirmation(ctx,"), "手动上下文整理入口必须保留");
   });
 
-  await check("⑧ 六个随包 preset：auto=false，隔离组与 command-compact 仍在", () => {
+  await check("⑧ 七个随包 preset：auto=false，隔离组与 command-compact 仍在", () => {
     for (const id of PRESET_IDS) {
       const group = compactionGroupOf(id);
       const rows: any[] = group.config;
