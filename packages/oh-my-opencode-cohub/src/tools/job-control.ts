@@ -111,11 +111,18 @@ export function createCloseJobTool(
       if (job.sessionId) {
         try {
           // SDK 默认 ThrowOnError=false：HTTP 4xx/5xx 会 resolve 出 { data, error } 而非 reject，
-          // 必须显式检查 res.error 判别失败（catch 仅兜底网络层异常）
+          // 必须显式检查 res.error 判别失败（catch 仅兜底网络层异常）。
+          // OpenCode 2.x interrupt 成功响应为 { interrupted: boolean }：interrupted=false 表示未中止到
+          // 任何活动执行（失败/不属本进程），绝不能当作 abort 成功落 cancelled。
           const res = await ctx.client.session.abort({ path: { id: job.sessionId } });
-          aborted = !res.error;
-          if (res.error) {
-            appendLog('job-control', `abort session ${job.sessionId} 失败`, res.error);
+          const data = res?.data as unknown;
+          const explicitlyNotInterrupted =
+            data === false ||
+            (data !== null && typeof data === 'object' && 'interrupted' in data &&
+              (data as { interrupted?: unknown }).interrupted !== true);
+          aborted = Boolean(res) && !res?.error && !explicitlyNotInterrupted;
+          if (res?.error || explicitlyNotInterrupted) {
+            appendLog('job-control', `abort session ${job.sessionId} 失败`, res?.error);
           }
         } catch (err) {
           // 网络层 throw：不假成功

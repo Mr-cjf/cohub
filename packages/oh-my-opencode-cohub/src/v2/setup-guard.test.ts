@@ -42,7 +42,7 @@ async function checkAsync(name, fn) {
 
 /** 构造最小 v2 上下文，捕获宿主侧注册的回调 */
 function makeCtx(opts = {}) {
-  const captured = { evaluate: null, tools: [], hooks: [], asserts: [] };
+  const captured = { evaluate: null, tools: [], hooks: [], asserts: [], idle: null, context: null };
   const ctx = {
     location: { directory: os.tmpdir() },
     agent: { transform: async (fn) => { fn({ list: () => [], get: () => undefined, update: () => {}, default: () => {} }); } },
@@ -51,8 +51,14 @@ function makeCtx(opts = {}) {
       hook: async (name, fn) => { captured.tools.push({ name: 'hook:' + name, execute: fn }); },
     },
     session: {
-      hook: async (name, fn) => { captured.hooks.push(name); if (name === 'context') captured.context = fn; },
+      hook: async (name, fn) => {
+        captured.hooks.push(name);
+        if (name === 'context') captured.context = fn;
+        if (name === 'experimental.idle') captured.idle = fn;
+      },
       get: opts.get,
+      context: opts.context,
+      interrupt: opts.interrupt,
     },
     permission: opts.noPermission ? undefined : {
       hook: async (name, fn) => { if (name === 'evaluate') captured.evaluate = fn; },
@@ -280,6 +286,190 @@ await checkAsync('工具上下文身份为队长 → 拒绝并报出当前身份
   assert.match(String(err.message), /Current agent: co-orchestrator/);
 });
 
+await checkAsync('原生 subagent 经 v2 桥接全链路：sessionID 透传隔离、非 text part 不改写、idle 与 error 精确收尾', async () => {
+  const storedBySession = {};
+  const { ctx, captured } = makeCtx({
+    get: async () => ({ agent: 'co-orchestrator' }),
+    context: async (input) => storedBySession[input.sessionID] || [],
+  });
+  const cleanup = await createV2Plugin().setup(ctx);
+  try {
+    const before = captured.tools.find((t) => t.name === 'hook:execute.before').execute;
+    const after = captured.tools.find((t) => t.name === 'hook:execute.after').execute;
+    assert.equal(typeof captured.context, 'function');
+    assert.equal(typeof captured.idle, 'function');
+
+    // 1) 队长经原生 subagent 委派：权限不被误拦，v2 agent/sessionID 参数进入追踪
+    await before({
+      tool: 'subagent', sessionID: 'ses_v2A', id: 'call-A', agent: 'co-orchestrator',
+      input: { agent: 'co-explorer', description: '探索A', prompt: '查目录' },
+    });
+    // 原生 subagent 返回 running 结果：content 是 string[]，metadata 是 { sessionID, status }
+    await after({
+      tool: 'subagent', sessionID: 'ses_v2A', id: 'call-A', agent: 'co-orchestrator',
+      input: { agent: 'co-explorer' }, status: 'completed',
+      result: {
+        content: ['The subagent is working in the background'],
+        output: { sessionID: 'ses_v2ChildA', status: 'running', output: ['The subagent is working in the background'] },
+        metadata: { sessionID: 'ses_v2ChildA', status: 'running' },
+      },
+    });
+
+    // 2) context hook：e.sessionID 显式传入转换与 hook 上下文，Board 按会话隔离
+    const mediaPart = { type: 'media', mediaType: 'image/png', data: 'AAAA' };
+    const toolCallPart = { type: 'tool-call', id: 'tc-1', name: 'subagent', input: { agent: 'co-explorer' } };
+    const msgA = {
+      sessionID: 'ses_v2A', agent: 'co-orchestrator', system: [], tools: { subagent: {} },
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: '请查一下' }, mediaPart] },
+        { id: 'a1', role: 'assistant', content: [toolCallPart, { type: 'text', text: '已在后台启动' }] },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: '下一步' }] },
+      ],
+    };
+    await captured.context(msgA);
+    const lastUserText = msgA.messages[2].content.filter((p) => p.type === 'text').map((p) => p.text).join('');
+    assert.ok(lastUserText.includes('Background Job Board'), 'v2 context 注入应包含 Board，实际: ' + lastUserText);
+    assert.ok(lastUserText.includes('ses_v2ChildA') && lastUserText.includes('co-explorer'), 'Board 应含绑定的子会话 ID 与 agent');
+    assert.ok(lastUserText.includes('running'), 'after 后台派发后子代理仍应保持 running');
+
+    // 非 text part 原样保留（对象引用与位置均不变），assistant 文本不被 Board 改写
+    assert.equal(msgA.messages[0].content.length, 2);
+    assert.equal(msgA.messages[0].content[1], mediaPart, '非 text part 不应被替换或删除');
+    assert.deepEqual(mediaPart, { type: 'media', mediaType: 'image/png', data: 'AAAA' });
+    assert.equal(msgA.messages[1].content[0], toolCallPart, 'assistant tool-call part 不应被改动');
+    assert.equal(msgA.messages[1].content[1].text, '已在后台启动', '非最后一条 user 消息文本不应被改写');
+
+    // 其他会话 / 缺 sessionID 会话不泄漏 ses_v2A 的 Board
+    const msgB = { sessionID: 'ses_v2B', agent: 'build', system: [], messages: [{ id: 'ub', role: 'user', content: [{ type: 'text', text: 'B' }] }] };
+    await captured.context(msgB);
+    assert.ok(!msgB.messages[0].content[0].text.includes('ses_v2ChildA'), '不得跨会话泄漏子会话 ID');
+    const msgNoSid = { agent: 'build', system: [], messages: [{ id: 'un', role: 'user', content: [{ type: 'text', text: '无会话' }] }] };
+    await captured.context(msgNoSid);
+    assert.ok(!msgNoSid.messages[0].content[0].text.includes('Background Job Board'), '缺 e.sessionID 时不得猜测注入 Board');
+
+    // 3) v2 idle hook + ctx.session.context（存储消息 { type, content, finish, time }）核验完成收尾
+    storedBySession['ses_v2ChildA'] = [{
+      type: 'assistant',
+      time: { created: Date.now(), completed: Date.now() },
+      finish: 'stop',
+      content: [{ type: 'text', text: '探索完成' }],
+    }];
+    await captured.idle({ sessionID: 'ses_v2ChildA' });
+    const msgAfterIdle = { sessionID: 'ses_v2A', agent: 'build', system: [], messages: [{ id: 'u3', role: 'user', content: [{ type: 'text', text: '查进度' }] }] };
+    await captured.context(msgAfterIdle);
+    const afterIdleText = msgAfterIdle.messages[0].content[0].text;
+    assert.ok(!afterIdleText.includes('Active / Unreconciled'), '有终态证据的 idle 后活动列表应收尾');
+    assert.ok(afterIdleText.includes('ses_v2ChildA'), '完成后的子会话应作为可复用 session 展示');
+
+    // 4) 执行失败（v2 status='error'）不假成功：精确落 errored，不进活动也不进可复用
+    await before({
+      tool: 'subagent', sessionID: 'ses_v2B', id: 'call-err', agent: 'build',
+      input: { agent: 'co-explorer', description: '将失败', prompt: '会失败' },
+    });
+    await after({
+      tool: 'subagent', sessionID: 'ses_v2B', id: 'call-err', agent: 'build',
+      input: { agent: 'co-explorer' }, status: 'error',
+      error: { message: 'Subagent denied: co-explorer' },
+    });
+    const msgBAfterErr = { sessionID: 'ses_v2B', agent: 'build', system: [], messages: [{ id: 'ub2', role: 'user', content: [{ type: 'text', text: '再看' }] }] };
+    await captured.context(msgBAfterErr);
+    const errText = msgBAfterErr.messages[0].content[0].text;
+    assert.ok(!errText.includes('Active / Unreconciled') && !errText.includes('ses_v2Child'), 'error 收尾后 B 无活动/可复用子任务，实际: ' + errText);
+  } finally {
+    cleanup();
+  }
+});
+
+await checkAsync('审查阻断回归：input 无污染/result 不变、父子 sessionID 区分、follow-up 单 alias、close_job interrupt 失败不取消', async () => {
+  let interruptMode = 'false';
+  const { ctx, captured } = makeCtx({
+    get: async () => ({ agent: 'co-orchestrator' }),
+    interrupt: async (input) => {
+      if (interruptMode === 'reject') throw new Error('interrupt network down for ' + input.sessionID);
+      return { interrupted: interruptMode === 'true' };
+    },
+  });
+  const cleanup = await createV2Plugin().setup(ctx);
+  const deepFreeze = (v) => {
+    if (v && typeof v === 'object' && !Object.isFrozen(v)) {
+      Object.freeze(v);
+      for (const k of Object.keys(v)) deepFreeze(v[k]);
+    }
+    return v;
+  };
+  try {
+    const before = captured.tools.find((t) => t.name === 'hook:execute.before').execute;
+    const after = captured.tools.find((t) => t.name === 'hook:execute.after').execute;
+    const closeTool = captured.tools.find((t) => t.name === 'close_job');
+    assert.equal(typeof closeTool.execute, 'function');
+    const boardOf = async (sessionID) => {
+      const m = { sessionID, agent: 'build', system: [], messages: [{ id: 'm-' + sessionID, role: 'user', content: [{ type: 'text', text: '看板' }] }] };
+      await captured.context(m);
+      return m.messages[0].content.map((p) => p.text || '').join('');
+    };
+
+    // 1) before 不写 v1 background/subagent_type/task_id 到 v2 e.input
+    const inputObj = { agent: 'co-explorer', description: '探索', prompt: '原始目标' };
+    await before({ tool: 'subagent', sessionID: 'ses_rev_p', id: 'rev-c1', agent: 'co-orchestrator', input: inputObj });
+    assert.equal(inputObj.agent, 'co-explorer');
+    assert.ok(!('subagent_type' in inputObj), '不得写入 subagent_type');
+    assert.ok(!('task_id' in inputObj), '不得写入 task_id');
+    assert.ok(!('background' in inputObj), '不得写入 background');
+
+    // 2) after completed 仅派发成功保持 running；冻结 e.result 证明桥接不修改原 result
+    const frozenResult = deepFreeze({
+      content: ['started'],
+      output: { sessionID: 'ses_rev_child1', status: 'running', output: ['started'] },
+      metadata: { sessionID: 'ses_rev_child1', status: 'running' },
+    });
+    const eAfter = { tool: 'subagent', sessionID: 'ses_rev_p', id: 'rev-c1', input: inputObj, status: 'completed', result: frozenResult };
+    await after(eAfter);
+    assert.equal(eAfter.result, frozenResult, '桥接不得替换 e.result');
+    assert.deepEqual(frozenResult.metadata, { sessionID: 'ses_rev_child1', status: 'running' });
+    const b1 = await boardOf('ses_rev_p');
+    assert.ok(b1.includes('Active / Unreconciled') && b1.includes('ses_rev_child1'), 'after completed 仅派发成功，子代理仍 running 出现在看板');
+
+    // 3) 缺子 metadata.sessionID 时绝不拿父 input.sessionID 充当 childID；result.sessionID 可作子侧兜底
+    await before({ tool: 'subagent', sessionID: 'ses_rev_nochild', id: 'rev-nc', agent: 'build', input: { agent: 'co-explorer', description: 'x', prompt: 'y' } });
+    await after({ tool: 'subagent', sessionID: 'ses_rev_nochild', id: 'rev-nc', input: { agent: 'co-explorer' }, status: 'completed', result: { content: ['ok'] } });
+    const bnc = await boardOf('ses_rev_nochild');
+    assert.ok(bnc.includes('/ pending /'), '无子 sessionID 时应保持 pending: ' + bnc);
+    assert.ok(!bnc.includes('ses_rev_nochild'), '子 sessionId 位置绝不能填父 input.sessionID');
+
+    // 4) 同 child follow-up 经真实桥接保持单 running alias，可正常 idle 收尾
+    await before({ tool: 'subagent', sessionID: 'ses_rev_fu', id: 'fu-1', agent: 'build', input: { agent: 'co-explorer', description: '首轮', prompt: 'p1' } });
+    await after({ tool: 'subagent', sessionID: 'ses_rev_fu', id: 'fu-1', agent: 'build', input: { agent: 'co-explorer' }, status: 'completed', result: { metadata: { sessionID: 'ses_fu_x', status: 'running' }, content: ['ok'] } });
+    await before({ tool: 'subagent', sessionID: 'ses_rev_fu', id: 'fu-2', agent: 'build', input: { agent: 'co-explorer', description: '追问', prompt: 'p2', sessionID: 'ses_fu_x' } });
+    const bfu = await boardOf('ses_rev_fu');
+    const fuLines = bfu.split('\\n').filter((l) => l.includes('ses_fu_x') && l.includes('alias='));
+    assert.equal(fuLines.length, 1, '同 child follow-up 不得产生第二个 running 条目: ' + bfu);
+
+    // 5) close_job 真实走 compat → ctx.session.interrupt：interrupted=false / 抛错均不落 cancelled，interrupted=true 才落
+    interruptMode = 'false';
+    const rFalse = JSON.parse((await closeTool.execute({ task_id: 'ses_fu_x' }, { sessionID: 'ses_rev_fu', agent: 'co-orchestrator' })).content);
+    assert.equal(rFalse.ok, false);
+    assert.equal(rFalse.reason, 'abort_failed');
+    assert.equal(rFalse.session_aborted, false);
+    assert.ok((await boardOf('ses_rev_fu')).includes('ses_fu_x'), 'interrupt 失败后任务应保持 running 仍在活动看板');
+
+    interruptMode = 'reject';
+    const rReject = JSON.parse((await closeTool.execute({ task_id: 'ses_fu_x' }, { sessionID: 'ses_rev_fu', agent: 'co-orchestrator' })).content);
+    assert.equal(rReject.ok, false);
+    assert.equal(rReject.session_aborted, false);
+    assert.ok((await boardOf('ses_rev_fu')).includes('ses_fu_x'), 'interrupt 抛错后任务不得落 cancelled');
+
+    interruptMode = 'true';
+    const rTrue = JSON.parse((await closeTool.execute({ task_id: 'ses_fu_x' }, { sessionID: 'ses_rev_fu', agent: 'co-orchestrator' })).content);
+    assert.equal(rTrue.ok, true);
+    assert.equal(rTrue.session_aborted, true);
+    assert.equal(rTrue.status, 'cancelled');
+    const bAfterClose = await boardOf('ses_rev_fu');
+    assert.ok(!bAfterClose.includes('ses_fu_x'), '真实中断成功后 cancelled 任务不再出现在活动或可复用看板');
+  } finally {
+    cleanup();
+  }
+});
+
 console.log(JSON.stringify(results));
 process.exit(0);
 `;
@@ -368,6 +558,8 @@ describe('v2 setup 真实注册链路：队长守卫与工具身份边界', () =
       '正常队员 shell → 原权限不变',
       '请求工具表仅队长收窄，直接调用也会被拒绝',
       '工具上下文无身份 → 专属契约拒绝（不是放行）',
+      '原生 subagent 经 v2 桥接全链路：sessionID 透传隔离、非 text part 不改写、idle 与 error 精确收尾',
+      '审查阻断回归：input 无污染/result 不变、父子 sessionID 区分、follow-up 单 alias、close_job interrupt 失败不取消',
     ]) {
       expect(names).toContain(key);
     }

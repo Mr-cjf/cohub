@@ -181,6 +181,37 @@ export class TaskTracker {
   }
 
   /**
+   * v2 原生 subagent 续作（follow-up）专用：对同一 (parentSessionId, childSessionId) 已有唯一 running job
+   * 时，不新建第二个 running alias，而是把该 job 的精确 callID 关联改绑到本次新调用，并重置 createdAt
+   * 作为新一轮终态证据的新鲜度边界（避免上一轮旧完成消息提前收尾新追问）。
+   *
+   * 守卫：
+   * - 仅当恰好 1 个 running job 匹配该 (parent, child) 时改绑；0 个（新会话/已完成后续作）或
+   *   多个（已存在歧义）返回 undefined，交由调用方走常规 registerBeforeTask，绝不猜最近；
+   * - 不同 parent 即使共享 childID 也互不影响（过滤含 parentSessionId）；
+   * - 旧 callID 索引同步移除：迟到的旧 after 只会走「未知 callID no-op」，不会误改新调用。
+   */
+  rebindRunningFollowUp(parentSessionId: string, childSessionId: string, newCallID: string): string | undefined {
+    if (!parentSessionId || !childSessionId || !newCallID) return undefined;
+    const running: JobRecord[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.parentSessionId === parentSessionId && job.sessionId === childSessionId && job.status === 'running') {
+        running.push(job);
+      }
+    }
+    if (running.length !== 1) return undefined;
+    const job = running[0];
+    const oldKey = job.callID ? this.callKey(parentSessionId, job.callID) : undefined;
+    if (oldKey && this.callIndex.get(oldKey) === job.alias) this.callIndex.delete(oldKey);
+    job.callID = newCallID;
+    this.callIndex.set(this.callKey(parentSessionId, newCallID), job.alias);
+    job.createdAt = Date.now();
+    job.background = true;
+    this._currentParentSessionId = parentSessionId;
+    return job.alias;
+  }
+
+  /**
    * 按 (parentSessionId, callID) 精确查找任务（不跨 parent、不猜最近）。
    */
   getJobByCall(parentSessionId: string, callID: string): JobRecord | undefined {

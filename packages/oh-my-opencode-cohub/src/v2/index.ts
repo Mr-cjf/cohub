@@ -176,8 +176,8 @@ function textToSystemParts(texts: string[]): Array<{ type: 'text'; text: string 
   return texts.map((text) => ({ type: 'text' as const, text }));
 }
 
-/** v2 Message（`{ id, role, content: [] }`）→ v1 消息块（`{ info, parts }`） */
-function toV1Messages(messages: unknown[]): V1Message[] {
+/** v2 Message（`{ id, role, content: [] }`）→ v1 消息块（`{ info, parts }`）；显式附带当前会话 sessionID */
+function toV1Messages(messages: unknown[], sessionID?: string): V1Message[] {
   const out: V1Message[] = [];
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
@@ -197,6 +197,7 @@ function toV1Messages(messages: unknown[]): V1Message[] {
     out.push({
       info: {
         role: typeof msg.role === 'string' ? msg.role : undefined,
+        sessionID: typeof sessionID === 'string' && sessionID.length > 0 ? sessionID : undefined,
         id: msg.id,
       },
       parts,
@@ -533,14 +534,44 @@ export function createV2Plugin(): V2PluginDefinition {
             error?: { message?: string };
           };
           const args = (e.input && typeof e.input === 'object' ? e.input : {}) as Record<string, unknown>;
-          // v1 的 output 形状是 { title, output, metadata }；v2 拆成 result/error
+          // v1 的 output 形状是 { title, output, metadata }；v2 拆成 result/error。
+          // v2 content 可能是 string、string[]（原生 subagent 的 G.output）或 text part 数组。
+          const rawResult = e.result as { content?: unknown; output?: unknown; metadata?: unknown; sessionID?: unknown } | undefined;
+          const rawContent = rawResult?.content;
+          const outputText = typeof rawContent === 'string'
+            ? rawContent
+            : Array.isArray(rawContent)
+              ? rawContent
+                  .map((p) => typeof p === 'string'
+                    ? p
+                    : (p && typeof p === 'object' && typeof (p as { text?: unknown }).text === 'string'
+                      ? (p as { text: string }).text
+                      : ''))
+                  .filter((s) => s.length > 0)
+                  .join('\n')
+              : typeof rawResult?.output === 'string'
+                ? rawResult.output
+                : '';
+          const metadata: Record<string, unknown> = rawResult?.metadata && typeof rawResult.metadata === 'object'
+            ? { ...(rawResult.metadata as Record<string, unknown>) }
+            : {};
+          // 子会话 ID 只取子结果侧（result.metadata.sessionID / result.output.sessionID / result.sessionID），
+          // 绝不能用父会话 e.sessionID 充当 childID；仅在 metadata 缺失时用 ses_ 前缀值兜底。
+          if (typeof metadata.sessionID !== 'string') {
+            const outSid = rawResult?.output && typeof rawResult.output === 'object'
+              ? (rawResult.output as Record<string, unknown>).sessionID
+              : undefined;
+            const candidate = typeof outSid === 'string' ? outSid : rawResult?.sessionID;
+            if (typeof candidate === 'string' && candidate.startsWith('ses_')) metadata.sessionID = candidate;
+          }
           const output: Record<string, unknown> = {
             title: '',
-            output: e.status === 'completed' ? String(e.result?.content ?? '') : '',
-            metadata: e.result?.metadata,
+            status: e.status,
+            output: e.status === 'completed' ? outputText : '',
+            metadata,
           };
           if (e.status === 'error') {
-            output.error = e.error?.message ?? e.error;
+            output.error = e.error?.message ?? e.error ?? 'tool error';
           }
           await after({ tool: e.tool, sessionID: e.sessionID, callID: e.id, args }, output);
         });
@@ -585,8 +616,11 @@ export function createV2Plugin(): V2PluginDefinition {
           // `{ info: { role }, parts: [] }`；v2 的 messages 是 `{ role, content }` 的类实例。
           // 走「转 v1 形状 → 调 hook → 文本回写」三步，Board 逻辑本身零改动。
           if (messagesTransform && Array.isArray(e.messages) && e.messages.length > 0) {
-            const v1Messages = toV1Messages(e.messages);
-            await messagesTransform({}, { messages: v1Messages });
+            // v2 context 消息对象本身不带 sessionID；把当前 hook 的 e.sessionID 显式传给
+            // toV1Messages（写入 info.sessionID）与 messagesTransform 的 hook 上下文，
+            // 使 Board 只按当前会话过滤，不跨会话猜测。
+            const v1Messages = toV1Messages(e.messages, e.sessionID);
+            await messagesTransform({ sessionID: e.sessionID }, { messages: v1Messages });
             applyV1Messages(e.messages, v1Messages);
             diag(`messages.transform applied msgs=${v1Messages.length}`);
           }

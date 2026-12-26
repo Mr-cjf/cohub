@@ -236,6 +236,41 @@ describe('close_job：精确取消（不中止真实复用 session / 不假成�
     expect(cb.calls.filter((c) => c.kind === 'cancelled')).toHaveLength(0);
   });
 
+  test('v2 interrupt 返回 interrupted=false：未真实中止活动执行，不落 cancelled', async () => {
+    const tracker = new TaskTracker();
+    const cb = makeCallbacks();
+    const alias = registerBg(tracker, 'ses_int_false');
+    const jobTools = createCloseJobTool(
+      makeCtx(async () => ({ data: { interrupted: false }, error: undefined } as never)),
+      tracker,
+      cb.onClosed,
+      cb.onCancelled,
+    );
+    const result = await runClose(jobTools, alias);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('abort_failed');
+    expect(result.session_aborted).toBe(false);
+    expect(tracker.getJobByAlias(alias)!.status).toBe('running');
+    expect(cb.calls.filter((c) => c.kind === 'cancelled')).toHaveLength(0);
+  });
+
+  test('v2 interrupt 返回 interrupted=true：真实中止成功才落 cancelled', async () => {
+    const tracker = new TaskTracker();
+    const cb = makeCallbacks();
+    const alias = registerBg(tracker, 'ses_int_true');
+    const jobTools = createCloseJobTool(
+      makeCtx(async () => ({ data: { interrupted: true }, error: undefined } as never)),
+      tracker,
+      cb.onClosed,
+      cb.onCancelled,
+    );
+    const result = await runClose(jobTools, alias);
+    expect(result.ok).toBe(true);
+    expect(result.session_aborted).toBe(true);
+    expect(tracker.getJobByAlias(alias)!.status).toBe('cancelled');
+    expect(cb.calls.filter((c) => c.kind === 'cancelled')).toHaveLength(1);
+  });
+
   test('重复调用：不二次 abort、不重复回调', async () => {
     const tracker = new TaskTracker();
     const abortCalls: string[] = [];

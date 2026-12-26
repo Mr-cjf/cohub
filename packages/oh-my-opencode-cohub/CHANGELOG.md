@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [1.26.1] - 2026-12-26
+
+### 修复
+
+- **v2 会话 ID 透传与 Background Job Board 会话隔离**：`session.hook('context')` 将当前 `e.sessionID` 显式传入 `toV1Messages`（写入 `info.sessionID`）与 `messages.transform` 的 hook 上下文；看板注入优先取 hook 上下文 `sessionID`（缺失时回退最后一条 user 消息的 `info.sessionID`），不再回退 tracker 全局最近会话，也不按占位 prompt 文本过滤或猜测会话；缺少会话 ID 时不注入看板，避免跨会话串看板，且不改写非 text part 与 assistant 消息文本。
+- **v2 原生 `subagent` 工具追踪与子会话绑定**：`tool.execute.before` / `tool.execute.after` 及工具 part 状态事件兼容原生 `subagent` 工具（`agent` 参数映射队员名；`args.sessionID` 续作参数在 `ses_` 前缀校验下预绑定子会话，不删除、不改写该参数；缺省 `background` 按 `true` 处理）。子会话 ID 提取支持 `metadata.sessionID`（大写 D），并在 v2 桥接层从结构化 `result.output.sessionID`（仅 `ses_` 前缀）兜底写入 `metadata.sessionID`，不从文本正文猜测；按 `(parentSessionID, callID)` 精确关联，乱序 `after` 不误绑，原生 subagent 后台运行期间 `after` 仅绑定子会话而保持 `running`。
+- **原生 subagent 生命周期收尾与错误兼容**：终态核验兼容 v2 `ctx.session.context` 返回的存储消息形状（`{ type: 'assistant', time, finish, error, content }`），`session.idle` 在具备真实终态证据时完成对应子会话任务（未闭合工具轮仍保持活动）；v2 工具 `status='error'` 桥接写入顶层 `output.error`（缺省错误消息兜底 `'tool error'`）时精确落 `errored`，不计为完成也不进入可复用子会话列表；桥接层 `output` 文本提取兼容 `string`、`string[]` 与 text part 数组。
+- 回归覆盖：`src/index.test.ts` 与 `src/v2/setup-guard.test.ts` 新增 v2 原生 `subagent` 参数映射与绑定、Board 会话隔离与占位空白注入、非 text part 保留、v2 存储消息 idle 收尾及显式 error 终态用例。
+
 ## [1.26.0] - 2026-12-25
 
 ### 新增
