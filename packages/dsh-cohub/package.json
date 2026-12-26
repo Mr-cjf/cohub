@@ -67,7 +67,7 @@
     "test:host": "node test/host-integration.ts",
     "test:client": "node test/client-runtime-0.2.ts",
     "test:rc5": "node test/route-receipt-rc5.ts",
-    "test:dsh-compat": "node test/test-dsh-compat.mjs",
+    "test:dsh-compat": "node scripts/test-dsh-compat.mjs",
     "test:all": "node scripts/test-all.mjs",
     "typecheck:0.2": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.runtime-0.2.json",
     "typecheck:test": "bunx typescript@5.9.3 --noEmit -p test/tsconfig.typecheck.test.json",
