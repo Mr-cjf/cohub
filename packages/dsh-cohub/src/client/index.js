@@ -292,7 +292,7 @@ window.__ModuleLoader__.load({
      *      value.groups = [{ id, name, models: [{ id, name, reasoning? }] }]；必须判 .ok。
      *      reasoning = { efforts: [{ id, name }], defaultEffort? }（dsh-llm LlmModelReasoningInfo），
      *      不支持的模型整个 reasoning 字段缺失（不是空数组）→ 推理强度下拉禁用。
-     *      目录变化订阅 llm/adapters-updated 和 llm/models-updated。
+     *      目录变化订阅 settings/document-updated、llm/adapters-updated 和 llm/models-updated。
      *   4. slot 的 inject 返回 { hooks: { <name>: <observable> }, ...props }，
      *      渲染器把 observable 绑成 props.use<Name>(selector)；
      *      observable 只需 { getSnapshot(), subscribe(fn) }（uSES 语义，
@@ -3594,7 +3594,11 @@ window.__ModuleLoader__.load({
         }
         var remote = ctx && ctx.remote;
         if (remote && typeof remote.$on === "function") {
-          ["llm/adapters-updated", "llm/models-updated"].forEach(function (event) {
+          // Provider profile edits in the Models settings page emit
+          // settings/document-updated. A newly added custom model may not
+          // change adapter topology, so adapters-updated/models-updated alone
+          // leave this cached picker catalog stale until the page is reopened.
+          ["settings/document-updated", "llm/adapters-updated", "llm/models-updated"].forEach(function (event) {
             try {
               var offCatalog = remote.$on(event, loadCatalog);
               if (typeof offCatalog === "function") disposers.push(offCatalog);

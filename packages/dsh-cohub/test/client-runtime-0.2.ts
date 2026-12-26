@@ -558,7 +558,8 @@ let enDict: Record<string, string> = {};
   sectionComponent = component;
   zhDict = registerCalls[0].dict.zh;
   enDict = registerCalls[0].dict.en;
-  check("订阅适配器和模型变化刷新目录", listeners.has("llm/adapters-updated") && listeners.has("llm/models-updated"));
+  check("订阅设置文档、适配器和模型更新以刷新目录", listeners.has("settings/document-updated")
+    && listeners.has("llm/adapters-updated") && listeners.has("llm/models-updated"));
 
   const banned = ["settingsScope", "settings", "settings.plugin.item"];
   check("apply 不访问已改名的旧服务", accessed.filter((p) => banned.includes(p)).length === 0);
@@ -603,6 +604,15 @@ let enDict: Record<string, string> = {};
   check("0.3.0-rc.2 优先用 models.catalog 更新模型和推理档位", snapshot.catalogStatus === "ready"
     && snapshot.modelsByProvider?.p2?.[0]?.id === "m3" && snapshot.effortsByModel?.p2?.m3?.[0]?.id === "high"
     && snapshot.modelsByProvider?.p1 === undefined && legacyCalls === 0);
+  modelsRemote = { catalog: async () => ({ ok: true, value: { groups: [
+    { id: "p2", models: [{ id: "m4", name: "Freshly added model" }] },
+  ] } }) };
+  listeners.get("settings/document-updated")?.();
+  await Promise.resolve();
+  snapshot = observable.getSnapshot();
+  check("模型设置文档更新后刷新新添加的 provider/model", snapshot.catalogStatus === "ready"
+    && snapshot.modelsByProvider?.p2?.[0]?.id === "m4"
+    && snapshot.modelsByProvider?.p2?.[0]?.label === "Freshly added model (m4)");
   modelsRemote.catalog = async () => ({ ok: false, error: { message: "catalog unavailable" } });
   listeners.get("llm/adapters-updated")?.();
   await Promise.resolve();
