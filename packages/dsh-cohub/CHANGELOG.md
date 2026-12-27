@@ -2,6 +2,14 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.24.3] - 2026-12-28
+
+### 变更
+
+- dsh-go 模型配置面板的 Provider / Model 改为下拉联动：从宿主模型目录（`ctx.llm.listProviders` / `listModels`，其次 `modelController.catalog()`）生成选项，切换 Provider 自动匹配该 Provider 可用模型并刷新 Model 与推理强度选项；目录缺失或读取失败时回退手动输入，不在目录中的已配置值仍保留在下拉中。
+- 推理强度改为下拉选择，首项为「默认（不指定）」（写回空值，不写入 `reasoningEffort`），其余档位来自模型目录或 `resolveModelInfo` 的 `reasoning.efforts`；最大输出显示「留空使用默认」占位、默认值提示与用途说明（单次回复最多生成的 token 数，留空用角色默认，例如 `co-planner` 为 4096）。
+- 新增角色路由表单同样支持 Provider / Model 下拉联动与推理强度选择。
+
 ## [0.24.2] - 2026-12-27
 
 ### 修复
