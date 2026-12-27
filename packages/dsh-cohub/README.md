@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.24.1。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.24.2。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -95,6 +95,8 @@ dsh plugin --profile web add dsh-cohub-office@0.2.0
 插件加载后，打开「设置 → CoHub 代理」查看团队。在「设置 → Agent 预设 → 自定义」中，默认配置会显示两个团队和五个内部预设。新建会话即可选择「开发团队」或「写作团队」。如果只看到内置模式，请先在插件管理中检查 CoHub 是否启用，以及宿主是否报告版本不兼容。
 
 ### 5. 首次调用
+
+dsh-go 原生界面可从插件设置中的「CoHub 模型配置」、全部功能或会话插件标签打开模型路由面板。面板按路由逐条选择编辑，每次只提交选中的一条；即使 `skills: []`，也能选择内置角色并填写 Provider / Model 新增路由；已有路由与 `outputContract` 保留。保存后下一次委派调用即用新路由，正在执行的一次仍用起始快照。此入口只负责模型配置，**不接管现有泛用「CoHub 代理」页**。详见 [模型配置说明](./docs/model-config.md)。
 
 先新建一个会话并在 preset 选择器里选中 `co-orchestrator`（preset 在会话首个 turn 后即锁定，中途无法切换）：
 

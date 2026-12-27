@@ -1,6 +1,6 @@
 {
   "name": "dsh-cohub",
-  "version": "0.24.1",
+  "version": "0.24.2",
   "description": "DeepSeek Harness 版 CoHub 中文智能体编排插件，内置开发团队和写作团队，支持自定义团队、多模型共识与子代理读写权限隔离。",
   "type": "module",
   "engines": {
@@ -58,6 +58,16 @@
           }
         }
       ],
+      "settings.items": [
+        {
+          "id": "model-config-entry",
+          "group": "ai",
+          "kind": "panel",
+          "label": { "zh": "CoHub 模型配置", "en": "CoHub models" },
+          "icon": "model",
+          "panel": "model-config"
+        }
+      ],
       "panels": [
         {
           "id": "model-config",
@@ -68,7 +78,8 @@
           "icon": "model",
           "placement": [
             "features",
-            "session.tab"
+            "session.tab",
+            "plugin"
           ]
         }
       ]
