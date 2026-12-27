@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.22.0] - 2026-12-27
+
+### 新增
+
+- 新增 dsh-go 原生「模型配置」面板（`model-config`，位于「全部功能」与会话详情页插件标签）。面板读取 Host `SettingsForms.describe()` 中 `ns: "cohub"` 的生效 `value.skills` 与 `revision`，编辑每条技能路由的 `provider`、`model`、`maxTokens` 和 `reasoningEffort`；保存时以 `settings.mutate("cohub", [{ op: "set", path: ["skills"], value: newSkills }], revision)` 提交完整路由数组，其它字段（包括 `outputContract`）按原路由保留。
+- 面板提交的是用户读取表单时的 `revision`，并发更新在本地比较或服务端 CAS 校验时拒绝并提示「未保存」，点击「重新读取」后再编辑。面板以 Settings 服务的 `writable` 判断只读，Settings 服务、cohub 描述、版本或 `mutate` 能力缺失时显示 unsupported；不把 storage 草稿当作生效配置，也不修改 agent preset 或挂载 `tool-cordis`。说明见 [docs/model-config.md](./docs/model-config.md)。
+
 ## [0.21.1] - 2026-12-27
 
 ### 修复

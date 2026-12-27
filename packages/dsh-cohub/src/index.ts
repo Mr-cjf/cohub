@@ -48,6 +48,7 @@ import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receip
 import { installDelegateControlTool } from "./delegate-control.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
+import { registerModelConfigPanel } from "./dsh-go-model-config.ts";
 import { registerTodoGate } from "./todo-gate.ts";
 // 批4 入口瘦身：cohub 自有入口（待办提醒 / 压缩确认 / job_output 自定义视图）的恢复开关真值源；
 // 三个键默认全 false = 由 DSH 原生能力接管，显式置 true 才恢复 cohub 旧入口（见 native-takeover.ts）。
@@ -628,6 +629,9 @@ function readVolatile<T>(value: T | { get(): T }): T {
 }
 
 export function apply(ctx: any, config: any) {
+  // dsh-go 原生模型配置面板：SettingsForms 是唯一生效配置源，面板不保存 storage 草稿。
+  registerModelConfigPanel(ctx);
+
   // ① 中文语言指令 —— 注入到系统提示词（对应 OpenCode 的 experimental.chat.system.transform）
   ctx.effect(() => ctx.systemPrompt.section({
     name: "cohub:language",

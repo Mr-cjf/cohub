@@ -57,6 +57,20 @@
             "name": "cohub-review"
           }
         }
+      ],
+      "panels": [
+        {
+          "id": "model-config",
+          "title": {
+            "zh": "模型配置",
+            "en": "Model config"
+          },
+          "icon": "model",
+          "placement": [
+            "features",
+            "session.tab"
+          ]
+        }
       ]
     }
   },
