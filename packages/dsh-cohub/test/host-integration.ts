@@ -537,13 +537,14 @@ async function registerParentAgent(root: any, id: string) {
   // 开发 SDK 基线仍为 0.2.2-rc.1；兼容声明以两个实际发布包的 manifest / lock 为准。
   // 从测试文件定位仓库包目录，不依赖执行命令时的 cwd（包内 / 仓库根 / CI 路径一致）。
   const packagesDir = fileURLToPath(new URL("../..", import.meta.url));
-  const declaredDshRange = "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1";
+  const declaredDshRange = "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1";
   const accepted = [
     "0.2.2-rc.1", "0.2.2-rc.3", "0.2.2",
     "0.3.0-rc.2", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0",
     "0.4.0-alpha.1",
+    "0.4.0-rc.1",
   ];
-  const rejected = ["0.2.1", "0.3.0-rc.1", "0.4.0-alpha.2", "0.4.0"];
+  const rejected = ["0.2.1", "0.3.0-rc.1", "0.4.0-alpha.2", "0.4.0-rc.2", "0.4.0"];
   // 与宿主 peer 核验口径一致：只看直接 @deepseek-ai/dsh 及 @deepseek-ai/dsh-*。
   const dshPeersOf = (dependencies: Record<string, string> | undefined): [string, string][] => {
     const direct = dependencies ?? {};

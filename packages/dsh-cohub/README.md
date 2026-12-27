@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.23.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.24.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -31,9 +31,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ### 1. 前置条件
 
-`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 这一个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
+`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1` 与 `0.4.0-rc.1` 这两个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> 同时使用办公室插件和 DSH `0.4.0-alpha.1` 时，请搭配 `dsh-cohub-office@0.1.1`。内核从 `dsh-cohub@0.18.1` 起支持该宿主版本。
+> 同时使用办公室插件和 DSH `0.4.0-rc.1` 时，请搭配 `dsh-cohub-office@0.2.0`。内核从 `dsh-cohub@0.24.0` 起支持该宿主版本；DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -82,7 +82,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 安装办公室插件：
 
 ```bash
-dsh plugin --profile web add dsh-cohub-office@0.1.1
+dsh plugin --profile web add dsh-cohub-office@0.2.0
 ```
 
 办公室包通过内核公开的 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）订阅委派事件，因此需要内核
@@ -480,7 +480,7 @@ graphify:
 ## 兼容性
 
 宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3` 和 `^3.19.0 || 3.20.2-alpha.3`（各自保留原范围，额外仅接受所列精确 alpha 版本）。
-本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` 已由本地 devDependencies 覆盖，alpha 适配须用下面的真实 SDK 门禁单独校验。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验。
 注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
 - **0.1 的 settings namespace 机制已移除**：`installSettingsSection` / `settingsNamespace` 在
