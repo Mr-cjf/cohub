@@ -2,6 +2,12 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.24.1] - 2026-12-27
+
+### 变更
+
+- 优化子代理任务书上下文、交付物、来源、边界与必要核验约束；兼容 Explorer 结构化回执。
+
 ## [0.24.0] - 2026-12-27
 
 ### 变更
