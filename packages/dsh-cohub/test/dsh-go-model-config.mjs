@@ -66,12 +66,22 @@ settings.writable = true;
 
 let panel;
 let currentSettings = settings;
+// 模型目录来源：默认 undefined = 宿主没有 llm，视图回退手输（既有用例都依赖该行为）。
+let currentLlm;
+let currentModelController;
 let settingsReads = 0;
 const ctx = {
+  // registerModelConfigPanel 会从 inject 子 ctx 或父 ctx 上取 llm / modelController。
+  get llm() {
+    return currentLlm;
+  },
   get(name) {
-    assert.equal(name, "settings");
-    settingsReads++;
-    return currentSettings;
+    if (name === "settings") {
+      settingsReads++;
+      return currentSettings;
+    }
+    if (name === "modelController") return currentModelController;
+    assert.fail(`未预期的服务：${name}`);
   },
   inject(names, callback) {
     assert.deepEqual(names, ["dshGo"]);
@@ -358,11 +368,12 @@ for (const routeCount of [8, 18]) {
     provider: "b-provider", model: "b-model", maxTokens: 2222, reasoningEffort: "low",
   });
   assert.notEqual(patchB.data.edit.provider, data.edit.provider, "切换后不得沿用 A 的编辑值");
-  const [routeLabel, providerField, modelField, maxTokensField, effortField] = patchB.data.editControls;
+  const [routeLabel, providerField, modelField, maxTokensField, maxTokensHint, effortField] = patchB.data.editControls;
   assert.equal(routeLabel.text, "技能：custom-role-1");
   assert.deepEqual(providerField, { type: "textField", label: "Provider", bind: "data.edit.provider", value: "b-provider" });
   assert.deepEqual(modelField, { type: "textField", label: "Model", bind: "data.edit.model", value: "b-model" });
-  assert.deepEqual(maxTokensField, { type: "number", label: "最大输出", bind: "data.edit.maxTokens", value: 2222, min: 1, step: 1 });
+  assert.deepEqual(maxTokensField, { type: "number", label: "最大输出", bind: "data.edit.maxTokens", value: 2222, min: 1, step: 1, placeholder: "留空使用默认" });
+  assert.match(maxTokensHint.text, /token/);
   assert.deepEqual(effortField, { type: "textField", label: "推理强度", bind: "data.edit.reasoningEffort", value: "low", placeholder: "留空使用模型默认值" });
   assert.equal(patchB.data.revision, undefined, "切换路由不得改写表单 revision");
   assert.equal(selectWrites.length, 0, "切换路由不得写回配置");
@@ -424,4 +435,245 @@ for (const routeCount of [8, 18]) {
   assert.equal(selectWrites[1].skills[2].outputContract, "c-contract");
   console.log("selectRoute onChange(event.value.value) -> patch B edit/editControls; save keeps A/C+outputContract; B.model-only edit leaves other routes untouched");
 }
-console.log("dsh-go model-config checks passed; empty-skills add, 8/18-route budgets, selected-route and add saves preserve other routes and outputContract");
+// ===== 模型目录联动：ctx.llm 提供 provider / model / 推理强度目录 =====
+async function readPanelData() {
+  let value;
+  let resolve;
+  const emitted = new Promise((settle) => { resolve = settle; });
+  const off = panel.data({ scope: {} }, (next) => {
+    value = next;
+    resolve();
+  });
+  // data 回调允许异步（kit 的 feed.settled 会 await 它），这里两者都等。
+  await Promise.race([emitted, new Promise((settle) => setTimeout(settle, 50))]);
+  if (typeof off === "function") off();
+  assert.ok(value, "panel.data 未输出数据");
+  return value;
+}
+
+// 视图是否真的切成 select 取决于 data 回调是否把目录带给 panelData。
+// 这类断言单独收集，以免源码 data 未接目录时中断后面的 actions 断言。
+const catalogViewFailures = [];
+function softCatalogAssert(label, run) {
+  try {
+    run();
+  } catch (error) {
+    catalogViewFailures.push({ label, message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+{
+  const providers = [{ id: "p1", name: "Provider One" }, { id: "p2", name: "Provider Two" }];
+  const modelsByProvider = {
+    p1: [
+      { id: "m1", name: "Model One", reasoning: { efforts: ["low", "high"] } },
+      { id: "m2" },
+    ],
+    p2: [{ id: "m3", name: "Model Three", reasoning: { efforts: ["low", "medium", "high"] } }],
+  };
+  const resolvedInfo = [];
+  currentLlm = {
+    listProviders: () => providers,
+    async listModels(provider) { return modelsByProvider[provider] ?? []; },
+    async resolveModelInfo(provider, model) {
+      resolvedInfo.push(`${provider}/${model}`);
+      return provider === "p1" && model === "m2" ? { reasoning: { efforts: ["minimal", "low"] } } : {};
+    },
+  };
+  const route = { name: "co-fixer", provider: "p2", model: "m3", maxTokens: 2048, reasoningEffort: "high", outputContract: "strict" };
+  const live = { revision: 21, skills: [structuredClone(route)] };
+  const catalogWrites = [];
+  currentSettings = {
+    writable: true,
+    describe: () => [{ ns: "cohub", revision: live.revision, value: { skills: structuredClone(live.skills) } }],
+    async mutate(ns, patches, revision) {
+      catalogWrites.push({ ns, revision, skills: structuredClone(patches[0].value) });
+      live.skills = structuredClone(patches[0].value);
+      live.revision += 1;
+    },
+  };
+  registerModelConfigPanel(ctx);
+  const catalogData = await readPanelData();
+  assert.equal(catalogData.status, "ready");
+  assert.equal(catalogData.revision, 21);
+  assert.equal(catalogData.edit.provider, "p2");
+  assert.equal(catalogData.edit.model, "m3");
+
+  softCatalogAssert("data 视图 Provider/Model 为目录 select 并绑定 data.*Options", () => {
+    const [, providerField, modelField] = catalogData.editControls;
+    assert.equal(providerField.type, "select");
+    assert.equal(providerField.bind, "data.edit.provider");
+    assert.equal(providerField.value, "p2");
+    assert.deepEqual(providerField.options, { $: "data.providerOptions" });
+    assert.equal(providerField.onChange, "selectProvider");
+    assert.equal(typeof panel.actions[providerField.onChange], "function");
+    assert.equal(modelField.type, "select");
+    assert.equal(modelField.bind, "data.edit.model");
+    assert.equal(modelField.value, "m3");
+    assert.deepEqual(modelField.options, { $: "data.modelOptions" });
+    assert.equal(modelField.onChange, "selectModel");
+    assert.equal(typeof panel.actions[modelField.onChange], "function");
+  });
+
+  softCatalogAssert("data 视图推理强度为 select 并绑定 data.effortOptions", () => {
+    const effortField = catalogData.editControls[5];
+    assert.equal(effortField.type, "select");
+    assert.equal(effortField.bind, "data.edit.reasoningEffort");
+    assert.deepEqual(effortField.options, { $: "data.effortOptions" });
+  });
+
+  softCatalogAssert("data 已输出目录选项（provider/model/新增表单）", () => {
+    assert.deepEqual(catalogData.providerOptions, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
+    assert.deepEqual(catalogData.modelOptions, [{ label: "Model Three · m3", value: "m3" }]);
+    assert.deepEqual(catalogData.newProviderOptions, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
+    const [newProviderField, newModelField] = catalogData.newControls;
+    assert.equal(newProviderField.type, "select");
+    assert.equal(newProviderField.bind, "data.newProvider");
+    assert.deepEqual(newProviderField.options, { $: "data.newProviderOptions" });
+    assert.equal(newProviderField.onChange, "selectNewProvider");
+    assert.equal(newModelField.type, "select");
+    assert.equal(newModelField.bind, "data.newModel");
+    assert.deepEqual(newModelField.options, { $: "data.newModelOptions" });
+    assert.equal(newModelField.onChange, "selectNewModel");
+    assert.equal(typeof panel.actions.selectNewProvider, "function");
+    assert.equal(typeof panel.actions.selectNewModel, "function");
+  });
+
+  softCatalogAssert("data.effortOptions 首项为默认空值且含当前模型档位", () => {
+    assert.equal(catalogData.effortOptions[0].value, "");
+    assert.match(catalogData.effortOptions[0].label, /默认/);
+    assert.deepEqual(catalogData.effortOptions.slice(1), [
+      { label: "low", value: "low" },
+      { label: "medium", value: "medium" },
+      { label: "high", value: "high" },
+    ]);
+  });
+
+  // Provider 联动：p2 -> p1，原 model 不在 p1 目录时收敛到 p1 首个模型。
+  const patchP1 = await panel.actions.selectProvider({}, { value: { value: "p1" } });
+  assert.equal(patchP1.type, "patch");
+  assert.equal(patchP1.id, "model-config");
+  assert.equal(patchP1.data.edit.provider, "p1");
+  assert.equal(patchP1.data.edit.model, "m1", "原 model 不在新 Provider 目录时应改为首个模型");
+  assert.equal(patchP1.data.edit.maxTokens, 2048, "联动不得丢 maxTokens");
+  assert.deepEqual(patchP1.data.providerOptions, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
+  assert.deepEqual(patchP1.data.modelOptions, [
+    { label: "Model One · m1", value: "m1" },
+    { label: "m2", value: "m2" },
+  ]);
+  assert.deepEqual(patchP1.data.effortOptions, [
+    { label: "默认（不指定）", value: "" },
+    { label: "low", value: "low" },
+    { label: "high", value: "high" },
+  ], "推理强度选项应随 Provider/模型改为 m1 的档位");
+  assert.equal(patchP1.data.editControls[1].type, "select");
+  assert.equal(patchP1.data.editControls[2].value, "m1");
+  assert.equal(patchP1.data.revision, undefined, "联动不得改写表单 revision");
+  assert.equal(catalogWrites.length, 0, "联动不得写回配置");
+
+  // 目录里没有该 Provider 时不猜模型，保留原值，但仍把当前值留在选项里。
+  const patchP9 = await panel.actions.selectProvider({}, { value: { value: "p9", values: {
+    "data.edit.provider": "p1", "data.edit.model": "m2",
+  } } });
+  assert.equal(patchP9.data.edit.provider, "p9");
+  assert.equal(patchP9.data.edit.model, "m2", "目录无该 Provider 条目时保持原模型");
+  assert.deepEqual(patchP9.data.providerOptions.map((option) => option.value), ["p1", "p2", "p9"]);
+  assert.deepEqual(patchP9.data.modelOptions, [{ label: "m2", value: "m2" }]);
+
+  // Model 联动：m2 在目录里没有 efforts，回退 llm.resolveModelInfo；
+  // 当前值 high 不在档位里时也必须追加到选项，不能把它静默丢掉。
+  const patchM2 = await panel.actions.selectModel({}, { value: {
+    value: "m2",
+    values: {
+      "data.edit.provider": "p1", "data.edit.model": "m3",
+      "data.edit.maxTokens": "4096", "data.edit.reasoningEffort": "high",
+    },
+  } });
+  assert.equal(patchM2.data.edit.model, "m2");
+  assert.equal(patchM2.data.edit.provider, "p1");
+  assert.equal(patchM2.data.edit.maxTokens, 4096);
+  assert.equal(patchM2.data.edit.reasoningEffort, "high");
+  assert.ok(resolvedInfo.includes("p1/m2"), "目录缺 efforts 时应询问 resolveModelInfo");
+  assert.deepEqual(patchM2.data.effortOptions, [
+    { label: "默认（不指定）", value: "" },
+    { label: "minimal", value: "minimal" },
+    { label: "low", value: "low" },
+    { label: "high", value: "high" },
+  ], "effortOptions 应按新模型 efforts 变化并保留当前值");
+  assert.deepEqual(patchM2.data.modelOptions, [
+    { label: "Model One · m1", value: "m1" },
+    { label: "m2", value: "m2" },
+  ]);
+  assert.equal(patchM2.data.editControls[5].type, "select");
+  assert.equal(patchM2.data.revision, undefined);
+  assert.equal(catalogWrites.length, 0);
+
+  // 新增表单联动：Provider 变化时 newModel 收敛并按该 Provider 刷新选项。
+  const patchNewProvider = await panel.actions.selectNewProvider({}, { value: { value: "p2", values: {
+    "data.newProvider": "p1", "data.newModel": "m1",
+  } } });
+  assert.equal(patchNewProvider.data.newProvider, "p2");
+  assert.equal(patchNewProvider.data.newModel, "m3", "新表单 Model 收敛到新 Provider 首个模型");
+  assert.deepEqual(patchNewProvider.data.newProviderOptions, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
+  assert.deepEqual(patchNewProvider.data.newModelOptions, [{ label: "Model Three · m3", value: "m3" }]);
+
+  const patchNewModel = await panel.actions.selectNewModel({}, { value: { value: "m1", values: {
+    "data.newProvider": "p1", "data.newModel": "m3",
+  } } });
+  assert.equal(patchNewModel.data.newModel, "m1");
+  assert.deepEqual(patchNewModel.data.newModelOptions, [
+    { label: "Model One · m1", value: "m1" },
+    { label: "m2", value: "m2" },
+  ]);
+  assert.equal(catalogWrites.length, 0, "新增表单联动不得写回配置");
+
+  // 联动后的编辑值要能正常保存：只改这一条路由，其它字段与 outputContract 原样保留。
+  const savedCatalog = await panel.actions.save({}, { value: { revision: 21, values: {
+    "data.selectedRoute": "route0",
+    "data.edit.provider": patchP1.data.edit.provider,
+    "data.edit.model": patchP1.data.edit.model,
+    "data.edit.maxTokens": patchP1.data.edit.maxTokens,
+    "data.edit.reasoningEffort": patchP1.data.edit.reasoningEffort,
+  } } });
+  assert.deepEqual(savedCatalog, [{ type: "refresh", id: "model-config" }, { type: "toast", text: "模型路由已保存。" }]);
+  assert.equal(catalogWrites.length, 1);
+  assert.deepEqual(catalogWrites[0].skills, [{ ...route, provider: "p1", model: "m1", reasoningEffort: "high" }]);
+
+  // 目录不可用（抛错 / 返回空 / 宿主没有 llm）时视图回退手输，且联动不写回配置。
+  for (const [label, broken] of [
+    ["listProviders 抛错", { listProviders() { throw new Error("no llm"); } }],
+    ["listProviders 返回空", { listProviders: () => [] }],
+    ["宿主没有 llm", undefined],
+  ]) {
+    currentLlm = broken;
+    const fallback = await readPanelData();
+    assert.equal(fallback.status, "ready", label);
+    assert.deepEqual(
+      fallback.editControls.map((node) => node.type),
+      ["text", "textField", "textField", "number", "text", "textField"],
+      `${label}：视图应回退 textField`,
+    );
+    assert.deepEqual(fallback.providerOptions, [], label);
+    assert.deepEqual(fallback.modelOptions, [], label);
+    assert.deepEqual(fallback.newControls.map((node) => node.type), ["textField", "textField"], label);
+    assert.equal(fallback.editControls[3].placeholder, "留空使用默认", `${label}：placeholder 含默认值`);
+    assert.match(fallback.editControls[4].text, /token/, `${label}：muted 说明 maxTokens 用途`);
+    assert.equal(fallback.editControls[5].placeholder, "留空使用模型默认值", label);
+    assert.deepEqual((await panel.actions.selectProvider({}, { value: { value: "p1" } })).data, {}, label);
+    assert.deepEqual((await panel.actions.selectModel({}, { value: { value: "m1" } })).data, {}, label);
+    assert.deepEqual((await panel.actions.selectNewProvider({}, { value: { value: "p1" } })).data, {}, label);
+    assert.deepEqual((await panel.actions.selectNewModel({}, { value: { value: "m1" } })).data, {}, label);
+    assert.equal(catalogWrites.length, 1, `${label}：联动不得写回配置`);
+  }
+  currentLlm = undefined;
+
+  if (catalogViewFailures.length > 0) {
+    console.error(`catalog view: ${catalogViewFailures.length} 项不满足（panel.data 未把目录交给 panelData）`);
+    for (const { label, message } of catalogViewFailures) console.error(`  FAIL ${label}: ${message}`);
+    process.exitCode = 1;
+  } else {
+    console.log("catalog view: select 联动、目录选项与无目录回退全部通过");
+  }
+}
+
+console.log("dsh-go model-config checks passed; empty-skills add, 8/18-route budgets, selected-route and add saves preserve other routes and outputContract, provider/model/effort 目录联动");

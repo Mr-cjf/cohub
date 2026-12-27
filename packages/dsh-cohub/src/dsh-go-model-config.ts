@@ -36,7 +36,7 @@ export function roleRouteCandidates(): Array<{ label: string; value: string }> {
   return COHUB_SKILLS.map(({ name, description }) => ({ label: `${name} · ${description}`, value: name }));
 }
 
-type NewRoleRoute = { role: string; provider: string; model: string };
+type NewRoleRoute = { role: string; provider: string; model: string; reasoningEffort?: string };
 
 function newRoleRouteDraft(value: any): NewRoleRoute {
   const values = value?.values;
@@ -44,7 +44,12 @@ function newRoleRouteDraft(value: any): NewRoleRoute {
     values !== null && typeof values === "object" && !Array.isArray(values)
       ? values[`data.${field}`] : value?.[field],
   ).trim();
-  return { role: pick("selectedRole"), provider: pick("newProvider"), model: pick("newModel") };
+  return {
+    role: pick("selectedRole"),
+    provider: pick("newProvider"),
+    model: pick("newModel"),
+    reasoningEffort: pick("newReasoningEffort"),
+  };
 }
 
 export function addRoleRoute(skills: SkillRoute[], draft: Partial<NewRoleRoute> = {}): {
@@ -63,7 +68,11 @@ export function addRoleRoute(skills: SkillRoute[], draft: Partial<NewRoleRoute> 
   if (!provider || !model) {
     return { status: "invalid", skills, message: "新增角色需要填写明确的 Provider 和 Model，未保存。" };
   }
-  return { status: "added", skills: [...skills, { name: role, provider, model }] };
+  const route: SkillRoute = { name: role, provider, model };
+  // 推理强度留空 = 不指定档位，不写入配置（保持与既有路由字段形状一致）。
+  const reasoningEffort = asText(draft.reasoningEffort).trim();
+  if (reasoningEffort) route.reasoningEffort = reasoningEffort;
+  return { status: "added", skills: [...skills, route] };
 }
 
 function asMaxTokens(value: unknown, fallback: number | undefined): number | undefined {
@@ -72,6 +81,245 @@ function asMaxTokens(value: unknown, fallback: number | undefined): number | und
   if (typeof value !== "number" && typeof value !== "string") return fallback;
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : fallback;
+}
+
+const MAX_SELECT_OPTIONS = 24;
+/** 路由未配 maxTokens 时没有固定默认值：缺省由角色决定（co-planner 为 4096，其余多数继承 provider 默认）。 */
+const MAX_TOKENS_PLACEHOLDER = "留空使用默认";
+const MAX_TOKENS_HINT = "单次回复最多生成的 token 数；留空用角色默认，默认值由角色决定（例如 co-planner 为 4096），越大回复越长、消耗越多。";
+const EFFORT_DEFAULT_LABEL = "默认（不指定）";
+const NEW_ROUTE_HINT = "Provider 与 Model 选项来自当前可用模型目录。";
+
+type CatalogModel = { id: string; name?: string; efforts?: string[] };
+type CatalogGroup = { id: string; models: CatalogModel[] };
+type Catalog = { groups: CatalogGroup[] };
+type SelectOption = { label: string; value: string };
+
+/** 与 delegate.ts 的 normalizeReasoningEffort 同语义：trim 后非空才算显式档位，空串 = 未指定。 */
+function normalizeEffort(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function catalogModel(raw: any): CatalogModel | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const id = typeof raw.id === "string" ? raw.id : "";
+  if (!id) return undefined;
+  const name = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : undefined;
+  const efforts = Array.isArray(raw.reasoning?.efforts)
+    ? raw.reasoning.efforts
+      .map((effort: any) => (typeof effort === "string" ? effort : effort?.id))
+      .filter((effort: unknown): effort is string => typeof effort === "string" && effort.length > 0)
+    : [];
+  return {
+    id,
+    ...(name === undefined ? {} : { name }),
+    ...(efforts.length === 0 ? {} : { efforts }),
+  };
+}
+
+function catalogFromGroups(rawGroups: unknown): Catalog {
+  const groups: CatalogGroup[] = [];
+  for (const group of Array.isArray(rawGroups) ? rawGroups : []) {
+    if (group === null || typeof group !== "object") continue;
+    const id = typeof (group as any).id === "string" ? (group as any).id : "";
+    if (!id) continue;
+    const models = (Array.isArray((group as any).models) ? (group as any).models : [])
+      .map(catalogModel)
+      .filter((model: CatalogModel | undefined): model is CatalogModel => model !== undefined);
+    groups.push({ id, models });
+  }
+  return { groups };
+}
+
+/**
+ * 读取当前可用模型目录（provider → models）。优先 ctx.llm（inject 已含 llm），
+ * 其次 modelController.catalog()；都不可用、抛错或目录为空时返回空目录，由界面回退到手输。
+ */
+export async function loadModelCatalog(ctx: any): Promise<Catalog> {
+  let llm: any;
+  try {
+    llm = ctx?.llm;
+  } catch {
+    llm = undefined;
+  }
+  if (llm && typeof llm.listProviders === "function") {
+    try {
+      const providers = llm.listProviders();
+      if (Array.isArray(providers) && providers.length > 0) {
+        const groups = await Promise.all(providers.map(async (provider: any) => {
+          const id = typeof provider?.id === "string" ? provider.id : "";
+          if (!id) return undefined;
+          let models: CatalogModel[] = [];
+          try {
+            const list = typeof llm.listModels === "function" ? await llm.listModels(id) : [];
+            models = (Array.isArray(list) ? list : [])
+              .map(catalogModel)
+              .filter((model: CatalogModel | undefined): model is CatalogModel => model !== undefined);
+          } catch {
+            models = [];
+          }
+          return { id, models } as CatalogGroup;
+        }));
+        const usable = groups.filter((group): group is CatalogGroup => group !== undefined);
+        if (usable.length > 0) return { groups: usable };
+      }
+    } catch {
+      // 落到 modelController 再试一次；都不可用时回退手输。
+    }
+  }
+  let controller: any;
+  try {
+    controller = typeof ctx?.get === "function" ? ctx.get("modelController") : undefined;
+  } catch {
+    controller = undefined;
+  }
+  if (controller && typeof controller.catalog === "function") {
+    try {
+      const raw = await controller.catalog();
+      const catalog = catalogFromGroups(raw?.groups);
+      if (catalog.groups.length > 0) return catalog;
+    } catch {
+      // 目录不可用：回退手输。
+    }
+  }
+  return { groups: [] };
+}
+
+/** 读取当前模型的合法推理强度档位；读取失败返回空数组。 */
+async function loadModelEfforts(ctx: any, provider: string, model: string): Promise<string[]> {
+  if (!provider || !model) return [];
+  let llm: any;
+  try {
+    llm = ctx?.llm;
+  } catch {
+    return [];
+  }
+  if (!llm || typeof llm.resolveModelInfo !== "function") return [];
+  try {
+    const info = await llm.resolveModelInfo(provider, model);
+    const efforts = info?.reasoning?.efforts;
+    if (!Array.isArray(efforts)) return [];
+    return efforts
+      .map((effort: any) => (typeof effort === "string" ? effort : effort?.id))
+      .filter((effort: unknown): effort is string => typeof effort === "string" && effort.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function catalogEfforts(catalog: Catalog | null, provider: string, model: string): string[] {
+  const group = catalog?.groups.find((candidate) => candidate.id === provider);
+  const entry = group?.models.find((candidate) => candidate.id === model);
+  return entry?.efforts ?? [];
+}
+
+function hasCatalog(catalog: Catalog | null): catalog is Catalog {
+  return Boolean(catalog && catalog.groups.length > 0);
+}
+
+function catalogModelIds(catalog: Catalog, provider: string): string[] {
+  return catalog.groups.find((candidate) => candidate.id === provider)?.models.map((model) => model.id) ?? [];
+}
+
+/** 当前模型仍在新 Provider 目录里就保留，否则取该 Provider 的第一个模型；无目录条目时保持原值。 */
+function pickModel(catalog: Catalog, provider: string, current: string): string {
+  const ids = catalogModelIds(catalog, provider);
+  if (ids.length === 0) return current;
+  return ids.includes(current) ? current : ids[0];
+}
+
+/** 优先用目录里的 efforts，缺失时再问 llm.resolveModelInfo；都拿不到返回空数组。 */
+async function resolveEfforts(
+  ctx: any,
+  catalog: Catalog | null,
+  provider: string,
+  model: string,
+  cache?: Map<string, string[]>,
+): Promise<string[]> {
+  const fromCatalog = catalogEfforts(catalog, provider, model);
+  if (fromCatalog.length > 0) return fromCatalog;
+  if (!provider || !model) return [];
+  const key = `${provider}/${model}`;
+  const cached = cache?.get(key);
+  if (cached && cached.length > 0) return cached;
+  const resolved = await loadModelEfforts(ctx, provider, model);
+  if (resolved.length > 0) cache?.set(key, resolved);
+  return resolved;
+}
+
+/** 同步取已解析过的档位：先目录，再缓存；都没有时返回空数组（调用方再决定是否异步补齐）。 */
+function cachedEfforts(catalog: Catalog | null, provider: string, model: string, cache?: Map<string, string[]>): string[] {
+  const fromCatalog = catalogEfforts(catalog, provider, model);
+  if (fromCatalog.length > 0) return fromCatalog;
+  if (!provider || !model) return [];
+  return cache?.get(`${provider}/${model}`) ?? [];
+}
+
+/** 宿主是否提供模型目录来源；没有来源时同步输出手输视图，避免首屏空白。 */
+function hasCatalogSource(ctx: any): boolean {
+  try {
+    if (ctx?.llm) return true;
+  } catch {
+    // 取不到 llm，看 modelController。
+  }
+  try {
+    if (typeof ctx?.get === "function" && ctx.get("modelController")) return true;
+  } catch {
+    // 服务不存在或取用失败：视为没有目录来源。
+  }
+  return false;
+}
+
+/** 目录不可用（为空、抛错或宿主没有 llm）时返回 null，由调用方保留原值。 */
+async function catalogFor(ctx: any): Promise<Catalog | null> {
+  const catalog = await loadModelCatalog(ctx);
+  return hasCatalog(catalog) ? catalog : null;
+}
+
+/** 截断到下拉上限，且当前值必须保留在选项里（用户已配置但不在目录中的值不能丢）。 */
+function cappedValues(values: string[], current: string): string[] {
+  const result: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string" || value.length === 0) continue;
+    if (!result.includes(value)) result.push(value);
+  }
+  if (current && !result.includes(current)) result.push(current);
+  if (result.length <= MAX_SELECT_OPTIONS) return result;
+  const capped = result.slice(0, MAX_SELECT_OPTIONS);
+  if (current && !capped.includes(current)) capped[capped.length - 1] = current;
+  return capped;
+}
+
+function providerSelectOptions(catalog: Catalog, current: string): SelectOption[] {
+  return cappedValues(catalog.groups.map((group) => group.id), current)
+    .map((id) => ({ label: id, value: id }));
+}
+
+function modelSelectOptions(catalog: Catalog, provider: string, current: string): SelectOption[] {
+  const models = catalog.groups.find((candidate) => candidate.id === provider)?.models ?? [];
+  return cappedValues(models.map((model) => model.id), current).map((id) => {
+    const name = models.find((model) => model.id === id)?.name;
+    return { label: name && name !== id ? `${name} · ${id}` : id, value: id };
+  });
+}
+
+function effortSelectOptions(efforts: string[], current: string): SelectOption[] {
+  const trimmed = normalizeEffort(current);
+  const values: string[] = [];
+  for (const effort of efforts) {
+    const value = normalizeEffort(effort);
+    if (value.length > 0 && !values.includes(value)) values.push(value);
+  }
+  if (trimmed.length > 0 && !values.includes(trimmed)) values.push(trimmed);
+  const capped = values.slice(0, MAX_SELECT_OPTIONS - 1);
+  if (trimmed.length > 0 && !capped.includes(trimmed)) {
+    if (capped.length >= MAX_SELECT_OPTIONS - 1) capped.pop();
+    capped.push(trimmed);
+  }
+  return [
+    { label: EFFORT_DEFAULT_LABEL, value: "" },
+    ...capped.map((value) => ({ label: value, value })),
+  ];
 }
 
 function descriptorFor(settings: any): SettingsDescriptor | undefined {
@@ -119,13 +367,24 @@ function routeKey(index: number): string {
   return `route${index}`;
 }
 
-function routeControls(route: SkillRoute): any {
+function routeControls(route: SkillRoute, catalog: Catalog | null): any {
+  const useSelect = hasCatalog(catalog);
+  const provider = asText(route.provider);
+  const model = asText(route.model);
+  const effort = normalizeEffort(route.reasoningEffort);
   return {
     type: "stack",
     children: [
       { type: "text", text: `技能：${asText(route.name, "当前路由")}`, tone: "muted" },
-      { type: "textField", label: "Provider", bind: "data.edit.provider", value: asText(route.provider) },
-      { type: "textField", label: "Model", bind: "data.edit.model", value: asText(route.model) },
+      ...(useSelect
+        ? [
+          { type: "select", label: "Provider", bind: "data.edit.provider", value: provider, options: { $: "data.providerOptions" }, onChange: "selectProvider" },
+          { type: "select", label: "Model", bind: "data.edit.model", value: model, options: { $: "data.modelOptions" }, onChange: "selectModel" },
+        ]
+        : [
+          { type: "textField", label: "Provider", bind: "data.edit.provider", value: provider },
+          { type: "textField", label: "Model", bind: "data.edit.model", value: model },
+        ]),
       {
         type: "number",
         label: "最大输出",
@@ -133,16 +392,35 @@ function routeControls(route: SkillRoute): any {
         value: typeof route.maxTokens === "number" ? route.maxTokens : null,
         min: 1,
         step: 1,
+        placeholder: MAX_TOKENS_PLACEHOLDER,
       },
-      {
-        type: "textField",
-        label: "推理强度",
-        bind: "data.edit.reasoningEffort",
-        value: asText(route.reasoningEffort),
-        placeholder: "留空使用模型默认值",
-      },
+      { type: "text", text: MAX_TOKENS_HINT, tone: "muted" },
+      ...(useSelect
+        ? [{ type: "select", label: "推理强度", bind: "data.edit.reasoningEffort", value: effort, options: { $: "data.effortOptions" } }]
+        : [{
+          type: "textField",
+          label: "推理强度",
+          bind: "data.edit.reasoningEffort",
+          value: effort,
+          placeholder: "留空使用模型默认值",
+        }]),
     ],
   };
+}
+
+function newRouteControls(catalog: Catalog | null): any[] {
+  if (!hasCatalog(catalog)) {
+    return [
+      { type: "textField", label: "Provider", bind: "data.newProvider", value: "" },
+      { type: "textField", label: "Model", bind: "data.newModel", value: "" },
+    ];
+  }
+  return [
+    { type: "select", label: "Provider", bind: "data.newProvider", value: "", options: { $: "data.newProviderOptions" }, onChange: "selectNewProvider" },
+    { type: "select", label: "Model", bind: "data.newModel", value: "", options: { $: "data.newModelOptions" }, onChange: "selectNewModel" },
+    { type: "text", text: NEW_ROUTE_HINT, tone: "muted" },
+    { type: "select", label: "推理强度", bind: "data.newReasoningEffort", value: "", options: { $: "data.newEffortOptions" } },
+  ];
 }
 
 function routeEdit(route: SkillRoute | undefined): Record<string, unknown> {
@@ -171,6 +449,18 @@ function submittedSelectedRoute(value: any): unknown {
     : value?.selectedRoute ?? value?.data?.selectedRoute;
 }
 
+/** Provider / Model 下拉的 onChange 事件值（options 的 value）。 */
+function selectedValueFromEvent(event: any): string {
+  const value = event?.value;
+  if (typeof value === "string") return value;
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    for (const candidate of [value.value, value.selected, value.provider, value.model]) {
+      if (typeof candidate === "string") return candidate;
+    }
+  }
+  return "";
+}
+
 function selectedRouteFromEvent(event: any): string {
   const value = event?.value;
   if (typeof value === "string") return value;
@@ -182,7 +472,37 @@ function selectedRouteFromEvent(event: any): string {
   return "";
 }
 
-function panelData(snapshot: ModelConfigSnapshot): Record<string, unknown> {
+/** onChange 事件里携带的整表单值（v2 形如 value.values["data.edit.model"]）。 */
+function eventFormValues(event: any): Record<string, unknown> | undefined {
+  const values = event?.value?.values;
+  return values !== null && typeof values === "object" && !Array.isArray(values)
+    ? values as Record<string, unknown>
+    : undefined;
+}
+
+/** 编辑区当前草稿：优先取事件里的表单值，缺失时退回该路由的已存值。 */
+function eventEditFrom(event: any, route: SkillRoute | undefined): Record<string, unknown> {
+  const base = routeEdit(route);
+  const values = eventFormValues(event);
+  if (!values) return base;
+  const pick = (field: string) => values[`data.edit.${field}`] ?? base[field];
+  const storedMaxTokens = typeof base.maxTokens === "number" ? base.maxTokens : undefined;
+  return {
+    provider: asText(pick("provider")),
+    model: asText(pick("model")),
+    maxTokens: asMaxTokens(pick("maxTokens"), storedMaxTokens) ?? null,
+    reasoningEffort: asText(pick("reasoningEffort")),
+  };
+}
+
+function panelData(
+  snapshot: ModelConfigSnapshot,
+  catalog: Catalog | null = null,
+  efforts: string[] = [],
+): Record<string, unknown> {
+  const first = snapshot.skills[0];
+  const provider = asText(first?.provider);
+  const model = asText(first?.model);
   const routeOptions = snapshot.skills.map((route, index) => ({
     label: `${asText(route.name, `路由 ${index + 1}`)} · ${asText(route.provider, "继承")}/${asText(route.model, "继承")}`,
     value: routeKey(index),
@@ -195,8 +515,15 @@ function panelData(snapshot: ModelConfigSnapshot): Record<string, unknown> {
     revision: snapshot.revision ?? -1,
     routeOptions,
     selectedRoute: routeOptions[0]?.value ?? "",
-    editControls: routeControls(snapshot.skills[0] ?? {}).children,
-    edit: routeEdit(snapshot.skills[0]),
+    editControls: routeControls(first ?? {}, catalog).children,
+    edit: routeEdit(first),
+    providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
+    modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
+    effortOptions: effortSelectOptions(efforts, asText(first?.reasoningEffort)),
+    newControls: newRouteControls(catalog),
+    newProviderOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [],
+    newModelOptions: [],
+    newEffortOptions: effortSelectOptions([], ""),
     roleOptions: [
       { label: "不新增角色路由", value: "" },
       ...roleRouteCandidates().filter(({ value }) => !configured.has(value)),
@@ -204,6 +531,7 @@ function panelData(snapshot: ModelConfigSnapshot): Record<string, unknown> {
     selectedRole: "",
     newProvider: "",
     newModel: "",
+    newReasoningEffort: "",
   };
   return data;
 }
@@ -232,8 +560,7 @@ export function modelConfigView(): any {
         label: "新增角色路由",
         children: [
           { type: "select", label: "角色（可选）", bind: "data.selectedRole", options: { $: "data.roleOptions" } },
-          { type: "textField", label: "Provider", bind: "data.newProvider", value: "" },
-          { type: "textField", label: "Model", bind: "data.newModel", value: "" },
+          { type: "stack", children: { $: "data.newControls" } },
         ],
         // 提交用户打开表单时的 revision，不能在保存时用最新 revision 替换它。
         submit: { id: "save", args: { revision: { $: "data.revision" } } },
@@ -304,17 +631,90 @@ export function registerModelConfigPanel(ctx: any): void {
       ? ctx.get("settings")
       : (typeof child?.get === "function" ? child.get("settings") : undefined);
     const read = () => readModelConfigSnapshot(settings);
+    // 目录服务可能挂在 inject 后的子 ctx 或父 ctx 上，逐个安全取用，取不到就回退手输。
+    const catalogCtx = {
+      get llm(): any {
+        for (const source of [child, ctx]) {
+          try {
+            const llm = source?.llm;
+            if (llm) return llm;
+          } catch {
+            // 该来源不可用，换下一个。
+          }
+        }
+        return undefined;
+      },
+      get(name: string): any {
+        for (const source of [child, ctx]) {
+          try {
+            if (typeof source?.get === "function") {
+              const service = source.get(name);
+              if (service) return service;
+            }
+          } catch {
+            // 该来源不可用，换下一个。
+          }
+        }
+        return undefined;
+      },
+    };
+    // 最近一次加载的模型目录与已解析的推理强度档位：供同步 action（如 selectRoute）复用。
+    let catalogCache: Catalog | null = null;
+    const effortCache = new Map<string, string[]>();
+    /** 解析并缓存该 provider/model 的推理强度档位；任何异常都退化为空数组。 */
+    const resolveAndCache = async (catalog: Catalog | null, provider: string, model: string): Promise<string[]> => {
+      try {
+        const efforts = await resolveEfforts(catalogCtx, catalog, provider, model, effortCache);
+        if (efforts.length > 0 && provider && model) effortCache.set(`${provider}/${model}`, efforts);
+        return efforts;
+      } catch {
+        return [];
+      }
+    };
     dshGo.panel(MODEL_CONFIG_PANEL_ID, {
       view: modelConfigView,
+      // 首次读取就把模型目录带给视图；目录为空/抛错时回退手输，绝不抛错。
       data: (_scope: any, emit: (data: Record<string, unknown>) => void) => {
-        emit(panelData(read()));
-        return () => {};
+        if (!hasCatalogSource(catalogCtx)) {
+          catalogCache = null;
+          effortCache.clear();
+          emit(panelData(read()));
+          return () => {};
+        }
+        let cancelled = false;
+        void (async () => {
+          const snapshot = read();
+          let catalog: Catalog | null = null;
+          try {
+            catalog = await catalogFor(catalogCtx);
+          } catch {
+            catalog = null;
+          }
+          if (cancelled) return;
+          catalogCache = catalog;
+          effortCache.clear();
+          // 预热所有路由的推理强度档位，切路由时同步 patch 也能拿到选项。
+          const targets = new Map<string, { provider: string; model: string }>();
+          for (const route of snapshot.skills) {
+            const provider = asText(route.provider);
+            const model = asText(route.model);
+            if (provider && model) targets.set(`${provider}/${model}`, { provider, model });
+          }
+          await Promise.all([...targets.values()].map(({ provider, model }) => resolveAndCache(catalog, provider, model)));
+          if (cancelled) return;
+          const first = snapshot.skills[0];
+          const efforts = cachedEfforts(catalog, asText(first?.provider), asText(first?.model), effortCache);
+          emit(panelData(snapshot, catalog, efforts));
+        })();
+        return () => {
+          cancelled = true;
+        };
       },
       actions: {
         reload() {
           return { type: "refresh", id: MODEL_CONFIG_PANEL_ID };
         },
-        // 切换路由只替换编辑对象，不回写 revision，保存仍按打开表单时的版本做冲突检测。
+        // 切换路由只替换编辑对象与选项，不回写 revision，保存仍按打开表单时的版本做冲突检测。
         selectRoute(_scope: any, event: any) {
           const snapshot = read();
           if (snapshot.status === "unsupported") {
@@ -330,13 +730,117 @@ export function registerModelConfigPanel(ctx: any): void {
             return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
           }
           const route = snapshot.skills[index];
+          const provider = asText(route?.provider);
+          const model = asText(route?.model);
+          // 复用首屏加载的目录与档位缓存；目录不可用时自动退回手输控件。
+          const catalog = catalogCache;
+          const efforts = cachedEfforts(catalog, provider, model, effortCache);
           return {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               selectedRoute: routeKey(index),
-              editControls: routeControls(route).children,
+              editControls: routeControls(route ?? {}, catalog).children,
               edit: routeEdit(route),
+              providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
+              modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
+              effortOptions: effortSelectOptions(efforts, asText(route?.reasoningEffort)),
+              newControls: newRouteControls(catalog),
+              newProviderOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [],
+              newEffortOptions: effortSelectOptions([], ""),
+            },
+          };
+        },
+        // Provider 变更：更新编辑区 provider，必要时收敛到该 Provider 的首个模型，并刷新选项。
+        async selectProvider(_scope: any, event: any) {
+          const snapshot = read();
+          const selectedRoute = submittedSelectedRoute(event?.value);
+          const selectedIndex = selectedRouteIndex(snapshot, selectedRoute);
+          const route = selectedIndex >= 0 ? snapshot.skills[selectedIndex] : snapshot.skills[0];
+          const edit = eventEditFrom(event, route);
+          const provider = selectedValueFromEvent(event);
+          const catalog = await catalogFor(catalogCtx);
+          if (!catalog || !provider) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
+          const nextEdit = { ...edit, provider, model: pickModel(catalog, provider, asText(edit.model)) };
+          catalogCache = catalog;
+          const efforts = await resolveAndCache(catalog, provider, asText(nextEdit.model));
+          return {
+            type: "patch",
+            id: MODEL_CONFIG_PANEL_ID,
+            data: {
+              edit: nextEdit,
+              editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
+              providerOptions: providerSelectOptions(catalog, provider),
+              modelOptions: modelSelectOptions(catalog, provider, asText(nextEdit.model)),
+              effortOptions: effortSelectOptions(efforts, asText(nextEdit.reasoningEffort)),
+            },
+          };
+        },
+        // Model 变更：更新 edit.model，并按该模型 efforts 刷新推理强度选项。
+        async selectModel(_scope: any, event: any) {
+          const snapshot = read();
+          const selectedRoute = submittedSelectedRoute(event?.value);
+          const selectedIndex = selectedRouteIndex(snapshot, selectedRoute);
+          const route = selectedIndex >= 0 ? snapshot.skills[selectedIndex] : snapshot.skills[0];
+          const edit = eventEditFrom(event, route);
+          const model = selectedValueFromEvent(event);
+          const catalog = await catalogFor(catalogCtx);
+          if (!catalog || !model) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
+          const nextEdit = { ...edit, model };
+          const provider = asText(nextEdit.provider);
+          catalogCache = catalog;
+          const efforts = await resolveAndCache(catalog, provider, model);
+          return {
+            type: "patch",
+            id: MODEL_CONFIG_PANEL_ID,
+            data: {
+              edit: nextEdit,
+              editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
+              modelOptions: modelSelectOptions(catalog, provider, model),
+              effortOptions: effortSelectOptions(efforts, asText(nextEdit.reasoningEffort)),
+            },
+          };
+        },
+        // 新增角色表单的 Provider 联动：同步 newProvider，并刷新 newModelOptions。
+        async selectNewProvider(_scope: any, event: any) {
+          const catalog = await catalogFor(catalogCtx);
+          const provider = selectedValueFromEvent(event);
+          if (!catalog || !provider) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
+          catalogCache = catalog;
+          const values = eventFormValues(event);
+          const currentModel = asText(values?.["data.newModel"]);
+          const model = pickModel(catalog, provider, currentModel);
+          const currentEffort = asText(values?.["data.newReasoningEffort"]);
+          const efforts = await resolveAndCache(catalog, provider, model);
+          return {
+            type: "patch",
+            id: MODEL_CONFIG_PANEL_ID,
+            data: {
+              newProvider: provider,
+              newModel: model,
+              newProviderOptions: providerSelectOptions(catalog, provider),
+              newModelOptions: modelSelectOptions(catalog, provider, model),
+              newEffortOptions: effortSelectOptions(efforts, currentEffort),
+            },
+          };
+        },
+        // 新增角色表单的 Model 联动：同步 newModel，并按该模型刷新 newModelOptions。
+        async selectNewModel(_scope: any, event: any) {
+          const catalog = await catalogFor(catalogCtx);
+          const model = selectedValueFromEvent(event);
+          if (!catalog || !model) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
+          catalogCache = catalog;
+          const values = eventFormValues(event);
+          const provider = asText(values?.["data.newProvider"]);
+          const currentEffort = asText(values?.["data.newReasoningEffort"]);
+          const efforts = await resolveAndCache(catalog, provider, model);
+          return {
+            type: "patch",
+            id: MODEL_CONFIG_PANEL_ID,
+            data: {
+              newModel: model,
+              newModelOptions: modelSelectOptions(catalog, provider, model),
+              newEffortOptions: effortSelectOptions(efforts, currentEffort),
             },
           };
         },
