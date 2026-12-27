@@ -24,7 +24,6 @@ import {
   renderRouteReceiptLine,
   type RouteReceipt,
 } from "./route-receipt.ts";
-import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import {
   resolveSkillAndRoute,
   buildAgentOptions,
@@ -2321,16 +2320,6 @@ export function createDelegateBatchTool(
         throw new Error(depthRejection);
       }
 
-      // 委派准入闸门（与 delegate 同一判定，上下文预算）：整批拒绝而非逐条跳过 ——
-      // 一批任务的上下文是同一个父会话，跳过会让调用方误判为任务失败。
-      // 预算真值源：工具配置透传的**原始 volatile 引用**（index.ts 装配），每次 execute 重读——
-      // 设置页热改 cap 下一次准入即生效；enabled=false（用户整体关闭）→ 用无上界放行，不误挡。
-      const budgetCfg = budgetFromConfig(config);
-      const budgetAdmission = assertDelegationBudget(ctx, parent, { capTokens: budgetCfg.enabled ? budgetCfg.capTokens : Number.MAX_SAFE_INTEGER });
-      if (!budgetAdmission.allowed) {
-        ctx.logger?.warn?.("[cohub context-gate] delegate_batch 被拒绝：" + budgetAdmission.reason);
-        throw new Error("[cohub context-gate] " + budgetAdmission.reason);
-      }
       const observer = (config as any)?.observer as import("./delegate.ts").DelegateObserver | undefined;
       const { wallClockBudgetMs, budget, toolFilterEnabled, presetEnabled, teamFilter, roleTables } = resolveRuntimeConfig();
       // 统一技能快照（内置 ∪ 实时 customRoles）：白名单、技能解析、档位裁剪、preset、提示词

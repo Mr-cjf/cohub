@@ -753,9 +753,9 @@ async function registerParentAgent(root: any, id: string) {
   await root.fiber.dispose();
 }
 
-// ── 层 5：委派准入真实 apply 接线（只有准入；自动压缩链已整体移除，pre-step 不得再压）──
+// ── 层 8：无上下文容量门控（原 250K 准入已移除；超 250K 仍可单次 / 批量派发）──
 {
-  console.log("===== 层 8：委派准入真实 apply（无自动压缩 + 热更新 / disable / 遗留键）=====");
+  console.log("===== 层 8：无上下文容量门控（超 250K 仍派发 + pre-step 不压缩 + 旧配置键不生效）=====");
   const root = await buildHost();
   const backgroundJobs = createBackgroundJobsFixture();
   backgroundJobs.attachToHost(root);
@@ -766,14 +766,13 @@ async function registerParentAgent(root: any, id: string) {
     inheritsParentContext: false,
     async start(request: any) {
       spawnCalls.push({ label: request.label });
-      return makeSubagentRun("budget-child-" + spawnCalls.length,
+      return makeSubagentRun("nogate-child-" + spawnCalls.length,
         Promise.resolve({ output: [{ type: "text", text: "ok-child" }], stopReason: "completed" }));
     },
   });
-  // 非默认 cap（200000）：若工具配置对象漏传 delegationContextBudget，准入只能 fallback 250000，
-  // input=220000 就会「意外放行」——下面的拒绝断言正是这条接线的回归锚点。
-  const budgetPath = join(tmp, "cordis-budget.yml");
-  writeFileSync(budgetPath, [
+  // 旧配置键（delegationContextBudget）仍留在 profile 里：不阻止加载，也不再是 Config 字段。
+  const noGatePath = join(tmp, "cordis-no-context-gate.yml");
+  writeFileSync(noGatePath, [
     "- id: cohub",
     `  name: '${pathToFileURL(join(process.cwd(), "lib", "index.js")).href}'`,
     "  config:",
@@ -782,22 +781,23 @@ async function registerParentAgent(root: any, id: string) {
     "    skills: [{ name: co-fixer, provider: p1, model: m1 }]",
     "    delegationContextBudget: { enabled: true, capTokens: 200000 }",
   ].join("\n"));
-  await mountRootInclude(root, budgetPath, [], undefined, "host");
+  await mountRootInclude(root, noGatePath, [], undefined, "host");
   await root.loader.await();
   const entry = [...root.loader.entries()].find(e => e.options.id === "cohub");
-  if (!entry) throw new Error("host 层 5：cohub entry 未挂载");
+  if (!entry) throw new Error("host 层 8：cohub entry 未挂载");
   const pluginCtx: any = entry.fiber?.ctx;
   check("插件 ctx 可取（pre-step hook 挂在这里）", !!pluginCtx && typeof pluginCtx.waterfall === "function");
+  const lib: any = await import(pathToFileURL(join(process.cwd(), "lib", "index.js")).href);
+  check("Config schema 不再声明 delegationContextBudget", lib.Config.dict?.delegationContextBudget === undefined);
 
-  const agent = await registerParentAgent(root, "parent-budget");
-  // 测量源：delegate / batch 读的是**目标 agent 自己的 ctx**（tokenMeter.contextPressure）
-  const pressure = { projected: 220_000, pressure: 220_000 };
+  const agent = await registerParentAgent(root, "parent-no-gate");
+  // 模拟超过原 250K 上限的输入：tokenMeter 仍提供 400000，但不应再拦截派发
+  const pressure = { projected: 400_000, pressure: 400_000 };
   let compactions = 0;
   (agent.ctx as any).tokenMeter = {
     contextPressure: () => ({ pressureTokens: pressure.pressure, projectedTokens: pressure.projected }),
   };
-  // 压缩引擎 stub：CoHub 已不再自动调用任何压缩方法，这里只统计调用次数（全程应为 0）。
-  // compactNow 是手动 `/compact` 的入口；两个方法都让投影下降，便于模拟「手动整理后」的状态。
+  // 压缩引擎 stub：CoHub 不自动调用任何压缩方法（全程应为 0）；compactNow 是手动 `/compact` 的入口。
   (agent.ctx as any).compaction = {
     compactNow() {
       compactions += 1;
@@ -813,85 +813,46 @@ async function registerParentAgent(root: any, id: string) {
   const batch = root.tools.get("delegate_batch");
   check("delegate_batch 真实注册（0.16.0 起唯一派发工具）", !!batch);
   check("delegate 单发工具未注册（0.16.0 移除）", root.tools.get("delegate") === undefined);
-  if (!batch) throw new Error("host 层 8：delegate_batch 未注册（预算接线用例前置）");
+  if (!batch) throw new Error("host 层 8：delegate_batch 未注册");
   const runCtx = () => makeToolRunContext({ agent, signal: new AbortController().signal });
-  const gateReject = async (tool: any, args: any) => {
-    try { await tool.execute(args, runCtx()); return null; } catch (e) { return e; }
-  };
   const nextDecision = async () => ({ kind: "enter", messages: [] });
   const runHook = (step: number) => pluginCtx.waterfall("agent/pre-step", { agent, messages: [], step }, nextDecision);
 
-  // ① cap=200000 / input=220000：delegate_batch（单任务 tasks 单元素）准入按同一 cap 拒绝
-  const batchErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "甲" }] });
-  check("cap=200000 input=220000：delegate_batch 准入拒绝（cap 来自同一 volatile 源，未 fallback 250000）",
-    String(batchErr?.message ?? "").includes("context-gate") && String(batchErr?.message ?? "").includes("200000"));
-  check("超额时未 spawn 子代理", spawnCalls.length === 0);
-  check("准入拒绝发生在提交前（未注册任何后台 job）", backgroundJobs.started.length === 0);
-
-  // ② 无自动压缩：pre-step 不再压、也不再注入消息（自动压缩链已整体移除）
+  // ① pre-step 不压缩、不注入（自动压缩链已整体移除）
   const hookOut = await runHook(0);
   check("pre-step 不触发任何自动压缩（compactions=0）", compactions === 0);
   check("pre-step 不拦、不注入（原样返回上游决策）",
     hookOut?.kind === "enter" && Array.isArray(hookOut.messages) && hookOut.messages.length === 0);
 
-  // ③ 模拟用户手动 /compact（compactNow）后实测 100000：delegate_batch 放行
-  //    （同一测量源 / 同一 cap；单任务 tasks 单元素）
-  (agent.ctx as any).compaction.compactNow();
-  const submitted1 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "丙" }] }, runCtx());
+  // ② 输入 400000（超过原 250K 上限）：delegate_batch 单任务仍提交并完成（无 context-gate / /compact 拦截）
+  const submitted1 = await backgroundJobs.submit(batch, { tasks: [{ id: "t1", skill: "co-fixer", prompt: "超 250K 单任务" }] }, runCtx());
   const [job1] = await backgroundJobs.settleAll(submitted1);
-  check("手动整理后 delegate_batch 放行（真实提交并完成后台 job，spawn 1 次）",
+  check("400000 tokens：delegate_batch 单任务仍派发成功（spawn 1 次）",
     submitted1.jobs.length === 1 && job1?.status === "completed" && spawnCalls.length === 1);
+  check("单任务结果不含 context-gate / /compact 拦截",
+    !String(job1?.result ?? "").includes("context-gate") && !String(job1?.result ?? "").includes("/compact"));
 
-  // ④ volatile 热更新 cap 200000→300000：输入 260000 时准入按新 cap 放行（pre-step 仍不压）
-  pressure.projected = 260_000;
-  pressure.pressure = 260_000;
-  await entry.update({ config: {
-    installPresets: false, councillors: [],
-    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
-    delegationContextBudget: { enabled: true, capTokens: 300_000 },
-  } });
-  check("volatile 提交后同一引用 cap=300000",
-    (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get?.()?.capTokens === 300_000);
-  const beforeHot = compactions;
+  // ③ 输入 400000：delegate_batch 多任务仍全部派发成功（整批不因上下文规模被拒绝）
+  const submitted2 = await backgroundJobs.submit(batch, { tasks: [
+    { id: "t1", skill: "co-fixer", prompt: "超 250K 多任务甲" },
+    { id: "t2", skill: "co-fixer", prompt: "超 250K 多任务乙" },
+  ] }, runCtx());
+  const outcomes2 = await backgroundJobs.settleAll(submitted2);
+  check("400000 tokens：delegate_batch 多任务全部完成（spawn 2 次）",
+    submitted2.jobs.length === 2 && outcomes2.every((outcome) => outcome.status === "completed") && spawnCalls.length === 3);
+  check("多任务结果不含 context-gate / /compact 拦截",
+    outcomes2.every((outcome) => !String(outcome.result ?? "").includes("context-gate")
+      && !String(outcome.result ?? "").includes("/compact")));
+
+  // ④ 旧配置键（enabled=true, capTokens=200000）不再是配置字段，也不生效
+  check("旧配置键不再是 volatile 字段",
+    typeof (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get !== "function");
+  check("旧配置键下 400000 仍放行（不因残留配置恢复门控）", spawnCalls.length === 3);
+
+  // ⑤ 全程无自动压缩
   const hookOut2 = await runHook(1);
-  check("hot update 后 pre-step 仍不压缩", compactions === beforeHot);
-  check("hot update 后 hook 不拦（原样返回上游决策）", hookOut2?.kind === "enter");
-  const submitted2 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "戊" }] }, runCtx());
-  const [job2] = await backgroundJobs.settleAll(submitted2);
-  check("hot update 后 delegate_batch 用新 cap 放行（260000 < 300000，后台 job 完成）",
-    submitted2.jobs.length === 1 && job2?.status === "completed" && spawnCalls.length === 2);
-
-  // ⑤ disable（enabled=false）：准入立即不拦（400000 也照放行）
-  pressure.projected = 400_000;
-  pressure.pressure = 400_000;
-  await entry.update({ config: {
-    installPresets: false, councillors: [],
-    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
-    delegationContextBudget: { enabled: false, capTokens: 300_000 },
-  } });
-  const beforeOff = compactions;
-  const hookOut3 = await runHook(2);
-  check("disable 后 pre-step 仍不压缩", compactions === beforeOff);
-  check("disable 后 hook 不 gate（原样返回上游决策）", hookOut3?.kind === "enter");
-  const submitted3 = await backgroundJobs.submit(batch, { tasks: [{ skill: "co-fixer", prompt: "庚" }] }, runCtx());
-  const [job3] = await backgroundJobs.settleAll(submitted3);
-  check("disable 后 delegate_batch 准入不拦（超 cap 仍放行，后台 job 完成）",
-    submitted3.jobs.length === 1 && job3?.status === "completed" && spawnCalls.length === 3);
-
-  // ⑥ 遗留自动预算键（autoCompact / maxModelRequests）：不阻止加载，准入照常按 cap 拒绝，全程无自动压缩
-  await entry.update({ config: {
-    installPresets: false, councillors: [],
-    skills: [{ name: "co-fixer", provider: "p1", model: "m1" }],
-    delegationContextBudget: { enabled: true, capTokens: 300_000, autoCompact: true, maxModelRequests: 2 },
-  } });
-  check("遗留自动键不影响 cap 读取",
-    (entry.fiber?.effectiveConfig as any)?.delegationContextBudget?.get?.()?.capTokens === 300_000);
-  const legacyErr: any = await gateReject(batch, { tasks: [{ skill: "co-fixer", prompt: "辛" }] });
-  check("遗留自动键下 400000 ≥ 300000：delegate_batch 仍拒绝（不 spawn）",
-    String(legacyErr?.message ?? "").includes("context-gate") && spawnCalls.length === 3);
-  const hookOut4 = await runHook(3);
-  check("遗留自动键下 pre-step 仍不压缩、不注入",
-    compactions === beforeOff && hookOut4?.kind === "enter" && hookOut4.messages.length === 0);
+  check("超 250K 派发后 pre-step 仍不压缩、不注入",
+    compactions === 0 && hookOut2?.kind === "enter" && hookOut2.messages.length === 0);
   await root.fiber.dispose();
 }
 

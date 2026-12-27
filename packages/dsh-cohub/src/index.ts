@@ -56,7 +56,6 @@ import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
-import { DEFAULT_DELEGATION_CONTEXT_CAP } from "./delegation-context-budget.ts";
 import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   DEFAULT_BATCH_TASK_CHARS,
@@ -435,12 +434,6 @@ const GraphifyConfig = z.object({
 export const name = "cohub";
 export const inject = ["systemPrompt", "skills", "tools", "sessionProjections", "llm", "subagents"];
 
-/** 委派准入闸门的上下文预算配置（缺省即 250000）。只做 spawn 前的准入判断，不含任何自动压缩。 */
-const DelegationContextBudgetConfig = z.object({
-  enabled: z.boolean().default(true),
-  capTokens: z.number().default(DEFAULT_DELEGATION_CONTEXT_CAP),
-});
-
 /** 批4 入口瘦身：cohub 自有入口的恢复开关（默认全部 false = 原生能力接管；只有严格布尔 true 才恢复）。
  *  - todoReminder：恢复 cohub 的待办提醒（todo-gate 收尾闸门 + todo-nudge 委派后提醒），默认停用避免与原生提醒双提醒；
  *  - compactConfirm：恢复 cohub 的上下文整理入口（确认按钮 / 压力建议 / 交接草稿），默认使用原生 /compact；
@@ -524,11 +517,6 @@ export const Config = z.object({
    *  该字段仅作旧配置兼容，不再参与派发判定。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。
    *  「该 id 必须存在于 teams」的检查在运行时（schema 只能表达 string）。 */
-  /** 委派准入闸门：父会话当前输入（含 cached / 投影）≥ cap 时拒绝 spawn 子代理
-   *  （delegate_batch 单任务、批发、前台、后台共用一个 assert），超限只引导**手动**整理。
-   *  enabled=false 整体关闭闸门。volatile：设置页可改、热生效。
-   *  旧配置遗留的 autoCompact / maxModelRequests 键被忽略（自动压缩业务已移除）。 */
-  delegationContextBudget: volatileSchema(DelegationContextBudgetConfig),
   /** 批4 入口瘦身恢复开关：默认全 false（原生接管）；显式置 true 恢复 cohub 旧入口。 */
   nativeTakeover: volatileSchema(NativeTakeoverSettingsSchema),
 });
@@ -1026,10 +1014,6 @@ export function apply(ctx: any, config: any) {
     // 漏传会让同一角色在不同调用之间得到两份不同的有效权限。
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
-    // 委派准入预算：传**原始 volatile 引用**（不是解析后的数值），与既有 volatile 字段同风格。
-    // 准入闸门每次 execute 用 budgetFromConfig 读当前 cap → 设置页热改立即生效；
-    // 缺这一行时 capTokensFromConfig 只能 fallback 250000。
-    delegationContextBudget: config.delegationContextBudget,
     // 内核生命周期事件：同上，仅观测（观察者由外部插件订阅）。
     observer: lifecycle.observer,
     // 后台任务控制表（同上；delegate_batch 缺省即后台提交，显式 background:false 才前台内联）。

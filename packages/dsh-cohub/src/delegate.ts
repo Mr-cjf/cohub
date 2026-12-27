@@ -44,7 +44,6 @@ import {
   type RouteReceipt,
   type RouteReceiptSink,
 } from "./route-receipt.ts";
-import { assertDelegationBudget, budgetFromConfig } from "./delegation-context-budget.ts";
 import { COHUB_SKILLS, type CoHubSkill } from "./skills.ts";
 import {
   allowsPresetInheritance,
@@ -370,10 +369,6 @@ export interface DelegateConfig {
   /** 整合接线 a：路由回执台账（index.ts 注入 cohubRouteReceipts 服务；缺省时只产出回执不入账）。
    *  记账失败/缺失绝不影响派发结果 —— 台账是观测设施。 */
   routeReceipts?: RouteReceiptSink;
-  /** 250K 委派上下文预算：index.ts 透传**原始 volatile 引用**（Config.delegationContextBudget），
-   *  准入闸门每次 execute 经 budgetFromConfig 归一读取（.get() 引用 / 普通对象 / undefined 三形态），
-   *  因此设置页热改 cap 后下一次准入即生效；enabled=false → 准入不拦（与 pre-step 同一真值源）。 */
-  delegationContextBudget?: unknown;
   /** 批4 入口瘦身恢复开关（index.ts 透传 nativeTakeover 归一值；settings 现读优先、config 兜底）。
    *  缺省 → 三键全 false = 原生能力接管：cohub 的 todo-nudge 等自有入口默认停用，避免双提醒。 */
   nativeTakeover?: unknown;
@@ -3569,16 +3564,6 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         throw new Error(depthRejection);
       }
 
-      // 委派准入闸门（上下文预算）：低于 cap 放行；≥ cap 直接拒绝。
-      // 本插件不做任何自动压缩，也不强压 busy 父 agent —— 超限只引导手动整理（/compact、新建会话）。
-      // 预算真值源：工具配置透传的**原始 volatile 引用**（index.ts 装配），每次 execute 重读——
-      // 设置页热改 cap 下一次准入即生效；enabled=false（用户整体关闭）→ 用无上界放行，不误挡。
-      const budgetCfg = budgetFromConfig(config);
-      const budgetAdmission = assertDelegationBudget(ctx, parent, { capTokens: budgetCfg.enabled ? budgetCfg.capTokens : Number.MAX_SAFE_INTEGER });
-      if (!budgetAdmission.allowed) {
-        ctx.logger?.warn?.("[cohub context-gate] delegate 被拒绝：" + budgetAdmission.reason);
-        throw new Error("[cohub context-gate] " + budgetAdmission.reason);
-      }
       const { retry, stall, schedule, budget, subagentPresetEnabled, teamFilter, customRoles, roleOverrides, roleTables, todoReminder } = resolveRuntimeConfig();
       const RETRYABLE = new Set(retry.retryableReasons);
       ctx.logger?.info?.("[cohub schedule] 生效调度参数：batch="

@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.22.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.23.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -19,9 +19,11 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 **v0.21.0 升级（破坏性变更）**。CoHub 移除了步骤边界的自动预算压缩及外部 provider 压缩提示词的自动注入，旧 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置已失效，可以删除。随包六个预设均将 `compaction-basic` 的 `auto` 设为 `false`。
 
+**上下文容量门控已移除**。`delegationContextBudget` 配置（`enabled` / `capTokens`）不再生效，整个键可以删除；达到或超过 250K tokens 时 CoHub 不再拦截委派，也不再提示执行 `/compact`。
+
 升级后，CoHub 加载时会迁移当前 profile 的旧 CoHub 预设声明，只修改对应的 `auto` 字段，并在有改动时备份 `cordis.patch.yml`。由于宿主先加载 profile 配置，写盘迁移完成后需重新加载 profile，随后新建会话使用更新后的预设。开启 `installPresets` 时，安装程序也会更新由 CoHub 管理的预设目录副本。
 
-长会话需要整理时，在当前会话输入并执行宿主的 `/compact`。如果遇到委派预算拦截，整理后可重试委派，也可以带上工作目标、进度和下一步在新会话接续。[委派准入配置](#委派上下文预算)可调整阈值。
+长会话需要整理时，在当前会话输入并执行宿主的 `/compact`，也可以带上工作目标、进度和下一步在新会话接续。CoHub 不按会话上下文规模限制委派：超过 250K tokens 仍可单发或批量派发。
 
 可通过 `nativeTakeover.compactConfirm: true` 启用会话标题栏的「上下文整理」入口。打开后可查看最近一次报告的上下文压力（含缓存命中）和已配置的阈值，并按当前 provider 支持的方式手动处理。也可以选择「生成交接后新会话」，先预览或填写交接稿，再确认创建新会话并带入草稿。开关配置与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关)。
 
@@ -344,10 +346,6 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 
 完整字段含义与缺省见 [`cordis.patch.yml`](cordis.patch.yml) 顶部注释块。
 
-### 委派上下文预算
-
-在 profile 的 `cordis.patch.yml` 中，于 `cohub.config` 下配置 `delegationContextBudget`。`enabled` 默认 `true`，`capTokens` 默认 `250000`。测得当前会话输入达到或超过上限时，CoHub 拦截委派并提示手动处理。输入规模未知时放行。将 `enabled` 设为 `false` 可关闭此项准入检查。
-
 ### 后台控制面与原生接管开关
 
 `delegate_control` 与后台委派是固定能力，**没有开关**：`delegate_control` 始终注册，非子代理会话（主代理 / 纯调度队长）默认可见并可调用；子代理会话始终不可见、不可执行（按调用方角色 / 会话判定，与配置无关）。`delegate_batch` 公开只支持 `tasks`，每个合法 task 各自后台提交，不受配置控制；旧 `background` 参数（含 `false`）被忽略，不再有前台内联模式。原 `delegateBackground` / `delegateControl` 配置键已于 0.17.0 移除，配置里残留的旧键不再读取（不报错、不生效）。
@@ -620,6 +618,7 @@ node test/stall-p3.ts      # 停滞检测（35 用例）
 node test/schedule-p3.ts   # 调度参数（24 用例）
 node test/env-sig-p3.ts    # 环境契约持久化（50 用例）
 node test/skills-contract.ts # 技能契约：四角色验证纪律 + 证据复用 + 扩大条件（直接读 skills/*.md）
+node test/delegation-without-context-gate.ts # 移除 250K 上下文门控回归（超 250K 仍可单发 / 批量派发）
 npm run test:runtime      # DSH 0.2 运行期契约（真实 schemastery/Volatile/defineTool + cordis 挂载）
 npm run test:host         # DSH 0.2 宿主集成门禁（真实 Loader/SettingsForms/subagents/app-boot preflight）
 npm run test:dsh-compat -- --sdk <独立安装 @deepseek-ai/dsh 后的 node_modules 绝对路径> --version <精确版本>
@@ -669,6 +668,7 @@ test/
   runtime-0.2.ts        DSH 0.2 运行期契约
   host-integration.ts   宿主集成门禁（真实 Loader / SettingsForms / subagents）
   skills-contract.ts    技能契约（四角色验证纪律 + 证据复用）
+  delegation-without-context-gate.ts  移除 250K 上下文门控回归（超 250K 仍可派发）
   route-receipt-rc5.ts  旧版 0.2.2-rc.5 路由回执生命周期离线验收（test:rc5）
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）

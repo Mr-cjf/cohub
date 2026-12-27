@@ -2,6 +2,12 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.23.0] - 2026-12-27
+
+### 移除
+
+- **破坏性变更**。移除 250K 上下文容量门控与超限后的派发拦截：删除 `delegationContextBudget` 配置（`enabled` / `capTokens` 不再生效，旧键可删除且不阻止加载）。`delegate` / `delegate_batch` 不再因会话输入规模拒绝派发，也不再提示执行 `/compact`；超过 250K tokens 仍可单发与批量派发。手动 `/compact`、上下文整理确认与压力测量、后台任务步骤暂停、子代理结果预算等其他限制保持不变。
+
 ## [0.22.0] - 2026-12-27
 
 ### 新增
