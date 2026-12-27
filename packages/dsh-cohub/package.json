@@ -58,6 +58,16 @@
           }
         }
       ],
+      "settings.items": [
+        {
+          "id": "model-config-entry",
+          "group": "ai",
+          "kind": "panel",
+          "label": { "zh": "CoHub 模型配置", "en": "CoHub models" },
+          "icon": "model",
+          "panel": "model-config"
+        }
+      ],
       "panels": [
         {
           "id": "model-config",
@@ -68,7 +78,8 @@
           "icon": "model",
           "placement": [
             "features",
-            "session.tab"
+            "session.tab",
+            "plugin"
           ]
         }
       ]

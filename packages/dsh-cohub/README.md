@@ -96,6 +96,8 @@ dsh plugin --profile web add dsh-cohub-office@0.2.0
 
 ### 5. 首次调用
 
+dsh-go 原生界面可从插件设置中的「CoHub 模型配置」、全部功能或会话插件标签打开模型路由面板。面板按路由逐条选择编辑，每次只提交选中的一条；即使 `skills: []`，也能选择内置角色并填写 Provider / Model 新增路由；已有路由与 `outputContract` 保留。保存后下一次委派调用即用新路由，正在执行的一次仍用起始快照。此入口只负责模型配置，**不接管现有泛用「CoHub 代理」页**。详见 [模型配置说明](./docs/model-config.md)。
+
 先新建一个会话并在 preset 选择器里选中 `co-orchestrator`（preset 在会话首个 turn 后即锁定，中途无法切换）：
 
 ```

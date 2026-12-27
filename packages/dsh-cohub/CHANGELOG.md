@@ -8,6 +8,12 @@
 
 - 优化子代理任务书上下文、交付物、来源、边界与必要核验约束；兼容 Explorer 结构化回执。
 
+### 修复
+
+- dsh-go 新增插件专属 `settings.items` 入口「CoHub 模型配置」，指向 `model-config` 并增加 `plugin` placement；不接管泛用「CoHub 代理」页。
+- 面板改为选择单条路由编辑，新增角色使用独立表单；空 `skills` 也可选择内置角色并填写 Provider / Model 新增路由；拒绝重复角色、无效角色与缺少模型信息的提交。编辑和追加均保留其它路由及 `outputContract`，继续使用 SettingsForms revision/CAS 防并发覆盖。
+- 保留 0.24.0 的 DSH 0.4 兼容声明；没有修改 preset、权限档位或模型默认值。
+
 ## [0.24.0] - 2026-12-27
 
 ### 变更
