@@ -29,4 +29,9 @@ export const WALL_CLOCK_BUDGET_MS = 600_000;
  */
 export const STALE_TASK_MS = 30 * 60 * 1000;
 
+/**
+ * stop 裁决确认停止后的「可复用窗口（park）」默认 TTL：10 分钟。
+ * 使用位置：dsh-cohub（schedule.handoffReuseTtlMs 默认值 / background-tasks 的 park 到期释放）。
+ */
+export const DEFAULT_HANDOFF_REUSE_TTL_MS = 600_000;
 

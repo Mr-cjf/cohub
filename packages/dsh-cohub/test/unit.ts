@@ -157,7 +157,11 @@ const ORCH_KEYS: [string, string][] = [
   // 提交态 submitted + 逐项 error 隔离（终态枚举由运行时测试覆盖）。
   ['失败处理状态枚举', 'status: "submitted"'],
   ['失败逐项隔离(无效项只 error 自身)', '该 task 单独返回 error'],
-  ['中止断点续跑', '从中断处继续'],
+  // 新任务接手与 stop 后原会话续作都只推进未完成段，不能再用旧「从中断处继续」混指两条路径。
+  ['中止断点续跑', '两条路径都只推进未完成的小段，不整单重跑'],
+  ['交接接手另带 fromHandoffId', '新任务接手带 `fromHandoffId`'],
+  ['stop 后原会话显式续作', 'delegate_control({ action: "resume", jobId, message, idempotencyKey })'],
+  ['独立续作结果入口', 'delegate_control({ action: "result", continuationId, offset: 0, limit: 4096 })'],
   // 「代码审查/UI 审查必须由专责代理执行」的措辞已迁到 planner.md（:69），
   // 由 test/skills-contract.ts 用例 2 断言，此处不再重复。
   ['planner 审批选项', 'ask_user_question'],

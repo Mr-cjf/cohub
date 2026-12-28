@@ -761,7 +761,7 @@ export function registerModelConfigPanel(ctx: any): void {
           const provider = selectedValueFromEvent(event);
           const catalog = await catalogFor(catalogCtx);
           if (!catalog || !provider) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
-          const nextEdit = { ...edit, provider, model: pickModel(catalog, provider, asText(edit.model)) };
+          const nextEdit: ReturnType<typeof eventEditFrom> = { ...edit, provider, model: pickModel(catalog, provider, asText(edit.model)) };
           catalogCache = catalog;
           const efforts = await resolveAndCache(catalog, provider, asText(nextEdit.model));
           return {
@@ -786,7 +786,7 @@ export function registerModelConfigPanel(ctx: any): void {
           const model = selectedValueFromEvent(event);
           const catalog = await catalogFor(catalogCtx);
           if (!catalog || !model) return { type: "patch", id: MODEL_CONFIG_PANEL_ID, data: {} };
-          const nextEdit = { ...edit, model };
+          const nextEdit: ReturnType<typeof eventEditFrom> = { ...edit, model };
           const provider = asText(nextEdit.provider);
           catalogCache = catalog;
           const efforts = await resolveAndCache(catalog, provider, model);

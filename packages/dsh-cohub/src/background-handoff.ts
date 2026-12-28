@@ -90,6 +90,31 @@ export function releaseSuspendedRun(handoffId: string, _reason: string): void {
   } catch { /* 已释放 */ }
 }
 
+/**
+ * park（S1 可复用窗口）：把挂起 run 的**释放句柄取走交给调用方保管**，本模块不再持有。
+ *
+ * 与 releaseSuspendedRun 的区别只有一点：**不调用** release（不 dispose 子代理句柄），只解除本模块的
+ * 登记所有权，让任务层在可复用窗口（默认 10 分钟）内保留 Activation / inbox 供内部 resume 唤醒原会话；
+ * 窗口到期 / 任务淘汰 / 会话释放 / dispose 时由保管方用这个句柄释放一次。
+ *
+ * 取不到句柄返回 undefined（该交接从未登记释放、或已被 releaseSuspendedRun 释放过）：
+ * 此时现场已不可复用，调用方必须退回原语义（不 park，直接按已释放处理），不得假装可复用。
+ * 取走之后 releaseSuspendedRun 对同一 handoffId 变成 no-op（幂等，不会二次 dispose）。
+ */
+export function detachSuspendedRunRelease(handoffId: string): (() => void | Promise<void>) | undefined {
+  if (typeof handoffId !== "string" || handoffId.length === 0) return undefined;
+  const release = suspendedRunReleases.get(handoffId);
+  if (release === undefined) return undefined;
+  suspendedRunReleases.delete(handoffId);
+  return release;
+}
+
+/** 该交接是否仍持有未释放的 run 句柄（park 前置校验：没有句柄就没有可复用的现场）。 */
+export function hasSuspendedRunRelease(handoffId: string): boolean {
+  if (typeof handoffId !== "string" || handoffId.length === 0) return false;
+  return suspendedRunReleases.has(handoffId);
+}
+
 export type HandoffVerdictNormalization =
   | { readonly ok: true; readonly verdict: HandoffVerdict; readonly verdictText?: string }
   | { readonly ok: false; readonly reason: string };

@@ -46,6 +46,8 @@ import { isSubagentSession } from "./agent-scope.ts";
 import { resolveJobOwnerId, resolveOwnerSessionId } from "./delegate.ts";
 import type { BackgroundTaskSnapshot, BackgroundTasksService } from "./background-tasks.ts";
 import type { BackgroundControlRejectCode } from "./native-capabilities.ts";
+import type { ContinuationService } from "./continuation-service.ts";
+import type { ContinuationRecord } from "./background-continuation.ts";
 import {
   HANDOFF_VERDICT_TEXT_MAX_CHARS,
   normalizeHandoffVerdict,
@@ -361,9 +363,8 @@ function parseVerdictSteer(args: any): VerdictSteerParse {
 }
 
 /**
- * status 的只读裁决投影：只取挂起等待视图的元信息（handoffId / 阶段 stage / 裁决截止 expiresAt /
- * 已接受裁决 verdict / 回执号 controlId / 摘要字节数 partialSummaryBytes / 接手状态），绝不带
- * partialSummary 或 verdictText 正文（status 不附正文），也不写任何状态、不发任何事件。
+ * status 的只读裁决投影：授权后才读取挂起等待视图，包含已有脱敏、有界的 partialSummary。
+ * 不带 verdictText 正文，也不写任何状态、不发任何事件。
  */
 function handoffProjectionOf(service: BackgroundTasksService, taskId: string): Record<string, any> | undefined {
   const reader = (service as any)?.getHandoffWait;
@@ -377,7 +378,7 @@ function handoffProjectionOf(service: BackgroundTasksService, taskId: string): R
   if (wait === null || wait === undefined || typeof wait !== "object") return undefined;
   if (typeof wait.handoffId !== "string" || typeof wait.stage !== "string") return undefined;
   const out: Record<string, any> = { handoffId: wait.handoffId, stage: wait.stage };
-  for (const key of ["expiresAt", "verdict", "controlId", "partialSummaryBytes", "takeoverState", "takeoverNewTaskId"] as const) {
+  for (const key of ["expiresAt", "verdict", "controlId", "partialSummary", "partialSummaryBytes", "takeoverState", "takeoverNewTaskId"] as const) {
     if (wait[key] !== undefined) out[key] = wait[key];
   }
   return out;
@@ -511,7 +512,60 @@ type BackgroundResultReader = {
   readResult?(taskId: string, offset: number, limit: number): Promise<DelegateResultSlice | undefined>;
 };
 
-/** result 不接受的文件定位 / 外部地址参数（result 只按 taskId / jobId 读服务保存的任务结果）。 */
+/** Host 注入；不在工具层创建协调器、发送消息或订阅事件。 */
+export type DelegateContinuationService = Pick<ContinuationService, "resume" | "get" | "read">;
+
+/** 续作只投影真实状态，不混入旧任务的 terminal/state，也不泄漏消息指纹等内部字段。 */
+function continuationView(record: ContinuationRecord) {
+  return {
+    continuationId: record.continuationId,
+    childSessionId: record.childSessionId,
+    status: record.status,
+    pending: record.status === "pending" || record.status === "dispatching",
+  };
+}
+
+/** 保留可判别错误码，但不暴露服务异常中的正文、路径与内部诊断。 */
+function continuationFailure(action: string, error: any): Record<string, any> {
+  const codes = ["UNAUTHORIZED", "NOT_FOUND", "NOT_READY", "NO_RESULT", "DISPOSED", "CONFLICT", "CHILD_BUSY", "CAPACITY", "INVALID_ARGUMENT", "INVALID_OFFSET", "INVALID_LIMIT"];
+  const code = codes.includes(error?.code) ? error.code : "INVALID_STATE";
+  return { ok: false, action, code, reason: "续作请求未能完成（" + code + "）；请核实身份、续作状态与参数。" };
+}
+
+async function readContinuationResult(
+  service: DelegateContinuationService | undefined, args: any, caller: CallerIdentity,
+): Promise<Record<string, any>> {
+  const action = "result";
+  const continuationId = idOf(args?.continuationId);
+  if (continuationId === undefined) return reject(action, "CONFLICT", "continuationId 必须是非空字符串。");
+  for (const key of RESULT_FORBIDDEN_ARGS) {
+    if (hasArg(args, key)) return reject(action, "CONFLICT", "result 不接受路径 / 定位参数。");
+  }
+  const offset = intInRange(args?.offset, RESULT_OFFSET_DEFAULT, 0, Number.MAX_SAFE_INTEGER, "offset");
+  if ("error" in offset) return reject(action, "CONFLICT", offset.error);
+  const limit = intInRange(args?.limit, RESULT_LIMIT_DEFAULT, RESULT_LIMIT_MIN, RESULT_LIMIT_MAX, "limit");
+  if ("error" in limit) return reject(action, "CONFLICT", limit.error);
+  if (typeof service?.get !== "function" || typeof service?.read !== "function") {
+    return reject(action, "CAPABILITY_UNAVAILABLE", "当前未提供续作结果读取服务。");
+  }
+  try {
+    // 精确 owner 授权由 service 验证；绝不将模型参数或旧任务 owner 当作调用者。
+    const record = await service.get(caller.id!, continuationId);
+    if (record.ownerSessionId !== caller.id) return reject(action, "UNAUTHORIZED", "只有实际续作 owner 可以读取结果。");
+    const base = { action, ...continuationView(record), callerSessionId: caller.id, authorizedAs: "owner" };
+    if (record.status !== "completed") return { ...base, ok: false, code: base.pending ? "NOT_READY" : "NO_RESULT", reason: "续作尚无 completed 正文。" };
+    const slice = await service.read(caller.id!, continuationId, offset.value, limit.value);
+    if (!validResultSlice(slice)) return { ...base, ok: false, code: "NOT_FOUND", reason: "暂无可读的续作结果。" };
+    return {
+      ...base, ok: true, text: slice.text, offset: slice.offset, nextOffset: slice.nextOffset,
+      total: slice.total, hasMore: slice.hasMore, truncated: slice.truncated, originalBytes: slice.originalBytes,
+    };
+  } catch (error) {
+    return continuationFailure(action, error);
+  }
+}
+
+/** result 不接受的文件定位 / 外部地址参数（只按 taskId / jobId 或互斥的 continuationId 读取）。 */
 const RESULT_FORBIDDEN_ARGS = ["path", "locator", "filePath", "filepath", "file", "url", "uri"] as const;
 
 function hasArg(args: any, key: string): boolean {
@@ -544,6 +598,7 @@ export async function executeDelegateControl(
   ctx: any,
   args: any,
   exec: any,
+  continuationService?: DelegateContinuationService,
 ): Promise<Record<string, any>> {
   const rawAction = typeof args?.action === "string" ? args.action.trim() : "";
   const action = (DELEGATE_CONTROL_ACTIONS as readonly string[]).includes(rawAction) ? (rawAction as DelegateControlAction) : undefined;
@@ -610,6 +665,8 @@ export async function executeDelegateControl(
       callerSessionId: caller.id,
       authorizedAs: access.as,
       ...(handoff === undefined ? {} : { handoff }),
+      // 只在授权成功的 status 中投影，不能放进拒绝响应也会复用的 idsOf。
+      ...(snapshot.reusable === undefined ? {} : { reusable: { ...snapshot.reusable } }),
     };
   }
 
@@ -617,6 +674,12 @@ export async function executeDelegateControl(
   if (action === "result") {
     if (idOf(args?.batchId) !== undefined || idOf(args?.itemId) !== undefined) {
       return reject(action, "CONFLICT", "result 只读取单个任务：请用 taskId（或 jobId）；不支持 batchId / itemId。");
+    }
+    if (hasArg(args, "continuationId")) {
+      if (hasArg(args, "taskId") || hasArg(args, "jobId")) {
+        return reject(action, "CONFLICT", "continuationId 与 taskId / jobId 互斥：result 不能混用续作与旧任务定位参数。");
+      }
+      return readContinuationResult(continuationService, args, caller);
     }
     const target = resolveTarget(service, args);
     if (target.reject !== undefined) return reject(action, target.reject.code, target.reject.reason);
@@ -678,6 +741,28 @@ export async function executeDelegateControl(
     const access = authorize(ctx, caller, snapshot, false);
     if (!access.ok) return reject(action, "UNAUTHORIZED", access.reason, snapshot);
     const reason = optionalText(args?.reason);
+    // message 显式出现即为终态续作，空值不能静默退回旧 resume，避免误恢复。
+    if (action === "resume" && (hasArg(args, "message") || hasArg(args, "idempotencyKey"))) {
+      if (caller.id !== snapshot.ownerSessionId) return reject(action, "UNAUTHORIZED", "只有实际任务 owner 可以发起续作。");
+      const message = optionalText(args?.message);
+      const idempotencyKey = idOf(args?.idempotencyKey);
+      if (message === undefined || idempotencyKey === undefined) {
+        return reject(action, "CONFLICT", "显式续作需要非空 message 与 idempotencyKey；重试必须沿用同一 key。", snapshot);
+      }
+      if (typeof continuationService?.resume !== "function") return reject(action, "CAPABILITY_UNAVAILABLE", "当前未提供续作服务。", snapshot);
+      try {
+        const result = await continuationService.resume({ taskId: snapshot.taskId, ownerSessionId: caller.id, message, idempotencyKey });
+        return {
+          ok: result.ok, action, taskId: snapshot.taskId, callerSessionId: caller.id, authorizedAs: "owner",
+          ...(result.record === undefined ? {} : continuationView(result.record)),
+          ...(result.continuationId === undefined ? {} : { continuationId: result.continuationId }),
+          ...(result.reused === undefined ? {} : { reused: result.reused }),
+          ...(result.ok ? {} : { code: result.code ?? "INVALID_STATE", reason: "续作未受理或投递失败；请核实续作状态。" }),
+        };
+      } catch (error) {
+        return continuationFailure(action, error);
+      }
+    }
     // 带裁决的 steer：handoffId / verdict / verdictText 任一出现即走裁决通道（校验不通过时不调用服务）。
     // 三字段全缺省的普通 steer 走旧路：下游入参字段与顺序逐字节不变。
     let verdictSteer: VerdictSteerArgs | undefined;
@@ -842,22 +927,23 @@ export async function executeDelegateControl(
 const DESCRIPTION = [
   "后台任务控制面（delegate_control）：查看并控制本会话经 delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
   "【按需查看】list / status 按需调用（例如需要找回 taskId / jobId，或核实某个任务的控制结果时）；不要求每轮调用 list。需要定位任务时用 list（默认只列未终态；includeTerminal:true 含终态），不要沿用记忆里的旧 jobId。",
-  "【结果读取】通知已内联完整正文时直接使用，不重复读；缺正文时才按 jobId 用 job_output 非阻塞读一次。result 只对被裁剪的受管任务按需调用（taskId 或 jobId；不接受 path / locator 等路径或外部定位参数），仅对 state=completed 的任务有效；长正文按 nextOffset 分页续读（UTF-8 字节 offset/limit），不重复读已取到的段。list / status 不读取结果、不附正文，也不自动触发任何查询。",
+  "【结果读取】通知已内联完整正文时直接使用，不重复读；缺正文时才按 jobId 用 job_output 非阻塞读一次。result 只对被裁剪的受管任务按需调用（taskId 或 jobId；不接受 path / locator 等路径或外部定位参数），仅对 state=completed 的任务有效；长正文按 nextOffset 分页续读（UTF-8 字节 offset/limit），不重复读已取到的段。list / status 不读取结果正文，也不自动触发任何查询；status 可附已固化的有界交接摘要。附加通道：result 带 continuationId 时读取续作 service 的分页正文；该通道不读取旧 task/job 结果，也不自动查询，失败不附底层错误与文件路径。",
   "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制 / 读取该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
   "【动作】",
   "· list：按需列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}]}，不附 gate。",
-  "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。任务有挂起交接时另附只读 handoff 投影：{handoffId, stage（suspended=等待裁决 | resuming=已接受续作裁决 | closing=收口中、停止待核实 | closed=已收口）, expiresAt（裁决绝对截止时间）, verdict, controlId, partialSummaryBytes, takeoverState, takeoverNewTaskId}；只读元信息，不附摘要正文、不附 verdictText 正文。",
+  "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。任务有挂起交接时另附只读 handoff 投影：{handoffId, stage（suspended=等待裁决 | resuming=已接受续作裁决 | closing=收口中、停止待核实 | closed=已收口）, expiresAt（裁决绝对截止时间）, verdict, controlId, partialSummary（已有脱敏、有界摘要正文）, partialSummaryBytes, takeoverState, takeoverNewTaskId}；不附 verdictText 正文。有可复用窗口时另附快照的只读 reusable 状态（available / childSessionId / handoffId / parkedAt / expiresAt / consumedAt / releasedReason）；缺失字段不补造，查询不唤醒、不续期。",
   "· result：读取已完成任务（state=completed）的最终文本，需 taskId（或 jobId）；仅 owner 或真实存活祖先会话可读（跨会话 UNAUTHORIZED）。按 UTF-8 字节分页：offset 默认 0（非负安全整数），limit 默认 4096（安全整数，范围 4..8192）。返回 {ok:true, action:\"result\", taskId, jobId, childSessionId, attempt, dispatchId, state, terminal, directionVersion, callerSessionId, authorizedAs, offset, nextOffset, total, hasMore, text}：total 为 UTF-8 总字节数，text 为从 offset 起的至多 limit 字节的完整 UTF-8 片段（不会切断多字节字符），下一段从 nextOffset 读取，hasMore=false 表示已读完。暂无可读结果 / 已过期 / 未完成时返回简明 ok:false（NOT_FOUND / INVALID_STATE，不附底层错误与文件路径）；不接受的路径类参数或分页参数非法返回 CONFLICT。",
   "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。等待主代理裁决的挂起任务改用【裁决】段的 handoffId + verdict（不需要 message）；等待裁决期间无三字段的普通 steer 会被拒绝。",
   "【裁决】超时挂起、等待主代理裁决的后台任务，沿用 action:\"steer\" 的可选参数 handoffId + verdict（+ verdictText）提交（不是新动作，不需要 message）。四种裁决：continue=保留原目标与未完成项、按原验收条件继续（由主代理按回执以新任务接手，不保留进程）；redirect=改向，必须带非空 verdictText 写明新目标及验收条件；guide=引导，必须带非空 verdictText 写指导语（不改变原目标；要改目标用 redirect）；stop=停止（可省略 verdictText；不派新任务）。handoffId 与 verdict 必须成对同时提供，verdictText 只能随二者出现；三者只传其一或只传 verdictText 返回 CONFLICT。verdict 只接受 continue / redirect / guide / stop；guide / redirect 缺非空 verdictText 返回 CONFLICT；continue / stop 可省略 verdictText（带非空 verdictText 会被拒绝）。verdictText 超过 2000 字符按上限截断（末尾 …）并在回执标注 verdictTextTruncated:true。返回 {ok:true, action:\"steer\", handoffId, verdict, verdictStatus:claimed|replayed, handoffStage:resuming|closing|closed, verdictText?}；stop 未确认时 ok:false（CONFLICT，handoffStage:closing，不冒充已停）。等待裁决期间普通 steer 被拒绝。例：action:\"steer\", taskId:\"<原任务>\", handoffId:\"<本轮>\", verdict:\"guide\", verdictText:\"先复现失败用例，保留原验收条件\"。",
   "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：宿主不支持时返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"} 与简短原因，任务状态不变，绝不表示已暂停 / 已恢复。pause 返回 state:\"interrupting\" 时仅表示暂停申请已登记、尚未确认暂停（不要当作已暂停），只有 state:\"paused\" 才确认已暂停；resume 成功且 state:\"running\" 才表示已恢复运行。",
+  "【终态续作】resume 带非空 message + 必填 idempotencyKey 时，改走续作 service（taskId 或 jobId 定位；仅实际 owner，祖先不能代充 owner）；同一请求重试必须使用同一 key，不自行生成新 key。返回 continuationId / childSessionId / status / pending，只代表真实受理状态，不代表旧任务恢复或续作完成。无 message 无 key 的 resume 保持原暂停恢复。result 带 continuationId 时仅从续作 service 按 offset/limit 分页读取；continuationId 与 taskId / jobId 互斥，混用返回 CONFLICT；不受旧任务是否 completed 影响，不回退读取旧 task/job 正文；仅实际 owner 可读，pending 时 NOT_READY，empty/error/timeout 时 NO_RESULT，缺 service 时 CAPABILITY_UNAVAILABLE。",
   "· cancel：单任务用 taskId（或 jobId）+ 可选 reason；整批用 batchId；只取消批次中的某个成员用 batchId + itemId。成员隔离：只取消命中成员，不影响同批其他成员。若返回 ok:false 或 cancelled:false，表示取消未能确认生效（任务可能仍在运行；stillActive:true 时尤其如此），请用 status 核实，不要当作已取消；若任务在取消请求生效前已结束，notice 会说明已按实际终态结算、未取消且不回滚。整批结果含 total / targeted / cancelled / rejected / skippedTerminal 与逐成员 results（每个成员独立成形，互不牵连）。",
   "【阶段语义】后台事件流里的 accepted 只表示控制请求已进入控制表处理（被拒绝的请求也会先 accepted 再 rejected），不代表最终生效；最终结果只看 applied / rejected。本工具的返回不含 accepted 字段：是否生效看 ok / cancelled / state（拒绝为 ok:false + code + reason）。",
   "【返回】结构化 JSON：成功 ok:true（不附整份 gate / 内部 note）；拒绝 ok:false 且 code ∈ CAPABILITY_UNAVAILABLE / INVALID_STATE / TERMINAL / STALE_DIRECTION / UNAUTHORIZED / NOT_FOUND / CONFLICT，带 reason，可能带 capability / fallback / notice；callerSessionId 与 authorizedAs（owner | ancestor）标明实际调用身份；单任务控制结果含 taskId / jobId / childSessionId / attempt / dispatchId / state / directionVersion 等。releaseSession 不对外暴露。",
 ].join("\n");
 
 /** 构造 delegate_control 工具定义（测试可直接驱动 execute）。 */
-export function createDelegateControlTool(ctx: any, options: { backgroundTasks: BackgroundTasksService; canExecute?: (agent: any) => boolean }): any {
+export function createDelegateControlTool(ctx: any, options: { backgroundTasks: BackgroundTasksService; continuationService?: DelegateContinuationService; canExecute?: (agent: any) => boolean }): any {
   const service = options.backgroundTasks;
   return defineTool({
     name: DELEGATE_CONTROL_TOOL,
@@ -866,13 +952,15 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
       action: {
         type: "string",
         required: true,
-        description: "操作：list（按需列出后台任务）| status（单任务状态）| result（读取 state=completed 任务的最终文本，按 UTF-8 字节 offset/limit 分页）| steer（给运行中子代理追加方向）| pause | resume（受能力门控，不支持时返回 CAPABILITY_UNAVAILABLE；pause 返回 interrupting 仅表示申请已登记，state=paused 才确认已暂停）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
+        description: "操作：list（按需列出后台任务）| status（单任务状态）| result（读取 completed 任务或 continuationId 的正文，按 UTF-8 字节 offset/limit 分页）| steer（给运行中子代理追加方向）| pause | resume（无 message 为暂停恢复；带 message + idempotencyKey 为终态续作，只表示受理、不冒充完成）| cancel（单任务，或 batchId 整批 / batchId+itemId 成员取消）",
       },
       taskId: { type: "string", description: "后台任务 id（status / result / steer / pause / resume / cancel 单任务时用；来自 list 或 status 结果）" },
       jobId: { type: "string", description: "宿主 jobId（可与 taskId 二选一，用于 status / result / steer / pause / resume / cancel 单任务；来自 delegate_batch 的后台回执）" },
       batchId: { type: "string", description: "批次 id：cancel 整批或成员取消时必填；list 时可按批次过滤；不能与 taskId 同时用于 cancel" },
       itemId: { type: "string", description: "批次成员 id：与 batchId 同用，cancel 只取消该成员；list 时可按成员过滤" },
-      message: { type: "string", description: "steer 的新方向消息（非空；只对 running 且已绑定子代理的后台任务生效）" },
+      message: { type: "string", description: "steer 的新方向消息；resume 带非空 message 表示终态续作，必须同时提供 idempotencyKey；不带 message 的 resume 沿用暂停恢复" },
+      continuationId: { type: "string", description: "可选：result 按续作 id 读取正文（仅实际 owner；不读取旧 task/job 结果），按 offset/limit 分页；与 taskId / jobId 互斥，混用返回 CONFLICT" },
+      idempotencyKey: { type: "string", description: "可选：resume 带 message 的显式续作必填非空幂等键；重试同一请求必须沿用此 key，避免重复发送" },
       handoffId: { type: "string", description: "可选（仅带裁决的 steer）：等待主代理裁决的交接号 handoffId（来自超时挂起通知，或 status 返回的 handoff.handoffId）；必须与 verdict 同时提供，否则 CONFLICT" },
       verdict: { type: "string", enum: ["continue", "redirect", "guide", "stop"], description: "可选（仅带裁决的 steer）：continue（保留原目标继续）| redirect（改向，必须带非空 verdictText）| guide（引导，必须带非空 verdictText）| stop（停止）；必须与 handoffId 同时提供" },
       verdictText: { type: "string", description: "可选（仅带裁决的 steer）：guide / redirect 必填非空（指导语 / 新目标及验收条件）；continue / stop 省略（带非空文本被拒绝）；超过 2000 字符截断并在回执标注 verdictTextTruncated" },
@@ -907,13 +995,14 @@ export function createDelegateControlTool(ctx: any, options: { backgroundTasks: 
           };
         }
       }
-      return executeDelegateControl(service, ctx, args ?? {}, exec);
+      return executeDelegateControl(service, ctx, args ?? {}, exec, options.continuationService);
     },
   });
 }
 
 export interface InstallDelegateControlOptions {
   readonly backgroundTasks: BackgroundTasksService;
+  readonly continuationService?: DelegateContinuationService;
 }
 
 export interface DelegateControlHandle {
@@ -938,7 +1027,7 @@ export function installDelegateControlTool(ctx: any, options: InstallDelegateCon
       return false;
     }
   };
-  const tool = createDelegateControlTool(ctx, { backgroundTasks: service, canExecute: visibleFor });
+  const tool = createDelegateControlTool(ctx, { backgroundTasks: service, continuationService: options.continuationService, canExecute: visibleFor });
   const tools = ctx?.tools;
   if (tools === undefined || tools === null) return { dispose() { /* noop */ } };
 

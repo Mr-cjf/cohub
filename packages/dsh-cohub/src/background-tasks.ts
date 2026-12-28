@@ -93,8 +93,15 @@ import { readBackgroundResult } from "./background-result.ts";
 import type { BackgroundResultRef, BackgroundResultSlice } from "./background-result.ts";
 // 超时挂起后的主代理裁决通道（第 1–2 步）：只值导入服务名常量与纯校验函数；
 // background-handoff.ts 不反向值导入本文件（background-pause 只 type 导入本文件），无循环依赖。
-import { COHUB_BACKGROUND_HANDOFF_SERVICE, normalizeHandoffVerdict, releaseSuspendedRun } from "./background-handoff.ts";
+import {
+  COHUB_BACKGROUND_HANDOFF_SERVICE,
+  detachSuspendedRunRelease,
+  hasSuspendedRunRelease,
+  normalizeHandoffVerdict,
+  releaseSuspendedRun,
+} from "./background-handoff.ts";
 import type { BackgroundHandoffHub, HandoffVerdict } from "./background-handoff.ts";
+import { DEFAULT_HANDOFF_REUSE_TTL_MS } from "./shared/constants.ts";
 
 export const COHUB_BACKGROUND_TASKS_SERVICE = "cohubBackgroundTasks" as const;
 export const COHUB_BACKGROUND_TASKS_VERSION = 1 as const;
@@ -238,6 +245,27 @@ export interface BackgroundCancelFailure {
   readonly code?: string;
 }
 
+/**
+ * stop 裁决后的「可复用窗口（parked）」只读视图（S1）：只进任务快照，**不是** background/* 事件字段。
+ *
+ * 语义：超时裁决 stop 确认停止后，旧子代理的现场（Activation / inbox）不再立即 dispose，而是保留一个
+ * 可配置 TTL（schedule.handoffReuseTtlMs，默认 10 分钟）的可复用窗口；窗口内可经内部
+ * `resumeParkedRun` 向原 childSessionId 投递新指令（不新建子代理会话、不产生新 result）。
+ *   - available: 窗口当前是否仍可复用（到期 / 被释放 / 被 supersede 后为 false）；
+ *   - releasedReason: available=false 的原因（ttl-expired / superseded / entry-removed / session-released / disposed / resume-failed?）；
+ *   - consumedAt: 最近一次 resume 投递成功的时刻（只投递指令，不改写已结算结果）。
+ */
+export interface BackgroundReusableView {
+  readonly available: boolean;
+  readonly childSessionId?: string;
+  /** 对应交接号（park 来源；便于与 hub 台账对账）。 */
+  readonly handoffId?: string;
+  readonly parkedAt: number;
+  readonly expiresAt: number;
+  readonly consumedAt?: number;
+  readonly releasedReason?: string;
+}
+
 export interface BackgroundTaskSnapshot {
   readonly taskId: string;
   readonly origin: BackgroundTaskOrigin;
@@ -272,6 +300,8 @@ export interface BackgroundTaskSnapshot {
   readonly outcome?: BackgroundTerminalOutcome;
   readonly stopReason?: string;
   readonly reason?: string;
+  /** stop 裁决后的可复用窗口（只读视图；从未 park 时省略）。 */
+  readonly reusable?: BackgroundReusableView;
 }
 
 export interface BackgroundTaskListFilter {
@@ -376,6 +406,94 @@ export interface BackgroundHandoffWaitView {
   readonly takeoverState?: "reserved" | "bound" | "released";
 }
 
+/**
+ * 内部 resume（S1 可复用窗口）：向 parked 的原 childSessionId 投递新指令。
+ *
+ * 边界（刻意收窄）：
+ *   - 不调用 startActivation、不新建子代理会话、不产生新 result Promise；
+ *   - 不改写已结算的 job / 任务终态与结果（旧 result 仍作废），只把新指令送进原子会话的 inbox；
+ *   - 幂等：相同 idempotencyKey 重复调用返回同一结果、不重复发送。
+ */
+export interface BackgroundParkedResumeInput {
+  readonly taskId: string;
+  /** 必须是任务 owner（与 steer / cancel 同一授权语义）。 */
+  readonly ownerSessionId: string;
+  readonly message: string;
+  /** 幂等键（可选）：同键重复调用回原回执、不重复投递。 */
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * 内部 resume 的结果。`noNewResult` 恒为 true：本调用只投递指令，
+ * **不保证**返回新 result（新结果仍由被唤醒会话后续自行产生，不在本控制表结算范围内）。
+ */
+export interface BackgroundParkedResumeResult {
+  readonly ok: boolean;
+  /** 沿用既有拒绝码集合（不新增码）：NOT_FOUND / INVALID_STATE / CONFLICT / TERMINAL / UNAUTHORIZED。 */
+  readonly code?: "NOT_FOUND" | "INVALID_STATE" | "CONFLICT" | "TERMINAL" | "UNAUTHORIZED";
+  readonly reason?: string;
+  /** 原生错误码（如 UNAUTHORIZED），仅如实报告。 */
+  readonly errorCode?: string;
+  readonly taskId: string;
+  readonly childSessionId?: string;
+  readonly handoffId?: string;
+  /** 投递成功时刻（时钟值）；未投递时省略。 */
+  readonly sentAt?: number;
+  readonly messageId?: string;
+  /** true = 同 idempotencyKey 重放，未重复发送。 */
+  readonly replayed?: boolean;
+  readonly expiresAt?: number;
+  /** 恒为 true：resume 不产生新 result Promise，不改写已结算结果。 */
+  readonly noNewResult: true;
+}
+
+/**
+ * 内部认领（S1 可复用窗口）：供下一任务的 resume 接线调用（claim → 投递 → release 成对），
+ * 不暴露给模型工具；校验 owner + 窗口可用 + 无在途认领，成功后置 inFlight（同一任务同一时刻只允许一次）。
+ */
+export interface BackgroundParkedClaimInput {
+  readonly taskId: string;
+  /** 必须是任务 owner（与 steer / cancel 同一授权语义）。 */
+  readonly ownerSessionId: string;
+}
+
+export interface BackgroundParkedClaimResult {
+  readonly ok: boolean;
+  /** 沿用既有拒绝码集合（不新增码）。 */
+  readonly code?: "NOT_FOUND" | "INVALID_STATE" | "CONFLICT" | "UNAUTHORIZED";
+  readonly reason?: string;
+  readonly taskId: string;
+  readonly handoffId?: string;
+  readonly childSessionId?: string;
+  readonly parkedAt?: number;
+  readonly expiresAt?: number;
+}
+
+/**
+ * 内部收口已认领的窗口（与 claimParkedRun 成对）：
+ *   - outcome="sent"：指令已送达，记录 consumedAt（窗口仍可用到 expiresAt）；
+ *   - outcome="failed"：投递失败收口，立即释放旧现场句柄（releasedReason="resume-failed"），不留泄漏。
+ */
+export interface BackgroundParkedReleaseInput {
+  readonly taskId: string;
+  readonly ownerSessionId: string;
+  readonly outcome: "sent" | "failed";
+  /** 仅 sent：投递成功时刻（缺省 now()）。 */
+  readonly sentAt?: number;
+  readonly reason?: string;
+}
+
+export interface BackgroundParkedReleaseResult {
+  readonly ok: boolean;
+  readonly code?: "NOT_FOUND" | "INVALID_STATE" | "CONFLICT" | "UNAUTHORIZED";
+  readonly reason?: string;
+  readonly taskId: string;
+  readonly handoffId?: string;
+  readonly consumedAt?: number;
+  readonly releasedReason?: string;
+}
+
 export interface BackgroundCancelInput {
   readonly taskId: string;
   readonly actorSessionId: string;
@@ -459,6 +577,11 @@ export interface BackgroundTaskRegistryOptions {
    * 缺省用 setTimeout + unref；测试注入假时钟（记录 callback / delay，手动推进）以确定性验证重试与到期收口。
    */
   readonly handoffReclaimScheduler?: BackgroundHandoffReclaimScheduler;
+  /**
+   * stop 裁决经 closeHandoff 确认停止后，旧子代理现场（Activation / inbox）保留的可复用窗口 TTL（毫秒）。
+   * 默认 DEFAULT_HANDOFF_REUSE_TTL_MS（600000 = 10 分钟）；0 = 不保留可复用窗口（stop 确认后立即释放旧 run）。
+   */
+  readonly handoffReuseTtlMs?: number;
 }
 
 export interface BackgroundTasksService {
@@ -497,6 +620,16 @@ export interface BackgroundTasksService {
    * 不残留在终态记录上；handoffId 不匹配返回 false。
    */
   expireHandoffWait(taskId: string, handoffId: string): boolean;
+  /**
+   * 内部认领 stop 后的可复用窗口（S1；供下一任务接线 resume，不暴露给模型工具）：
+   * 校验 owner + 窗口仍可用（未到期 / 未释放）+ 无在途认领；成功后返回原 childSessionId 等现场信息。
+   */
+  claimParkedRun(input: BackgroundParkedClaimInput): Promise<BackgroundParkedClaimResult>;
+  /**
+   * 内部收口已认领的可复用窗口（与 claimParkedRun 成对）：sent 记 consumedAt 并保留窗口；
+   * failed 立即释放旧现场句柄（releasedReason="resume-failed"）。
+   */
+  releaseParkedRun(input: BackgroundParkedReleaseInput): Promise<BackgroundParkedReleaseResult>;
   // ── 控制（供批 5 delegate-control 调用） ──
   steer(input: BackgroundSteerInput): Promise<BackgroundControlResult>;
   cancel(input: BackgroundCancelInput): Promise<BackgroundControlResult>;
@@ -581,6 +714,34 @@ interface HandoffReclaim {
   attempts: number;
   inFlight?: boolean;
   timer?: BackgroundHandoffReclaimTimer;
+}
+
+/**
+ * 包内私有：stop 裁决后的「可复用窗口（parked）」。
+ *
+ * 现场保留：`release` 是从 background-handoff 的挂起 run 释放登记表里**取走**的句柄（detach），
+ * 本控制表保管它而**不调用**，于是旧子代理的 Activation / inbox 不会被 dispose，原 childSessionId
+ * 仍可被 subagents.sendMessage 唤醒（含宿主的冷恢复）。
+ *
+ * 生命周期：park → TTL 到期（ttl-expired）/ 被新 park 取代（superseded）/ entry 淘汰（entry-removed）/
+ * 会话释放（session-released）/ dispose（disposed）/ resume 失败收口（resume-failed）时释放一次句柄。
+ * 绝不进 snapshot 原文（快照只给只读视图 BackgroundReusableView）。
+ */
+interface HandoffPark {
+  readonly handoffId: string;
+  readonly childSessionId?: string;
+  readonly parkedAt: number;
+  expiresAt: number;
+  consumedAt?: number;
+  releasedReason?: string;
+  /** 现场句柄（一次性；释放后置 undefined，避免二次 dispose）。 */
+  release?: () => void | Promise<void>;
+  /** TTL 定时器（unref，不阻止进程退出；dispose 一并取消）。 */
+  timer?: BackgroundHandoffReclaimTimer;
+  /** 并发守卫：同一任务同一时刻只允许一次 resume 在途。 */
+  inFlight?: boolean;
+  /** 幂等回执（idempotencyKey → 首次结果；有界，超限淘汰最旧）。 */
+  readonly receipts: Map<string, BackgroundParkedResumeResult>;
 }
 
 /** 包内私有：超时挂起后的主代理裁决等待引用（绝不进 snapshot / background/* 事件 / 旧 result）。 */
@@ -668,6 +829,8 @@ interface Entry {
   };
   /** 私有：裁决已认领但后续动作失败后的兜底回收状态（绝不进 snapshot / background/* 事件）。 */
   handoffReclaim?: HandoffReclaim;
+  /** 私有：stop 确认后的可复用窗口（句柄所有权唯一；快照只给只读视图 BackgroundReusableView）。 */
+  park?: HandoffPark;
   readonly lock: Mutex;
 }
 
@@ -833,6 +996,12 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
   /** 同一 task 的 steer 串行队列（S2）：前一次 send 完成并结算后，下一次才受理。 */
   const steerTails = new Map<string, Promise<void>>();
   let disposed = false;
+  /** stop 后可复用窗口 TTL（毫秒）：缺省 600000；0 = 不保留（stop 确认后立即释放旧 run）；非法值退回默认。 */
+  const rawHandoffReuseTtl = options.handoffReuseTtlMs;
+  const handoffReuseTtlMs =
+    typeof rawHandoffReuseTtl === "number" && Number.isFinite(rawHandoffReuseTtl) && rawHandoffReuseTtl >= 0
+      ? Math.floor(rawHandoffReuseTtl)
+      : DEFAULT_HANDOFF_REUSE_TTL_MS;
 
   // ── 可选步骤边界原地暂停（rc.4 同一活子会话；仅显式 stepPause.enabled 后创建闸门） ──
   const stepPauseEnabled = options.stepPause?.enabled === true;
@@ -917,6 +1086,129 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     entry.handoffWait = undefined;
     entry.handoffStage = undefined;
     entry.handoffPartialRef = undefined;
+  }
+
+  // ── stop 裁决确认后的可复用窗口（park）：句柄所有权唯一、释放恰一次 ─────────────────────────
+
+  /** 释放一个 park 的现场句柄（幂等：句柄先取走再调用，重复调用不会二次 dispose）。 */
+  function releasePark(park: HandoffPark, reason: string): void {
+    if (park.timer !== undefined) {
+      const timer = park.timer;
+      park.timer = undefined;
+      try {
+        timer.cancel();
+      } catch {
+        /* 清理阶段不再抛错 */
+      }
+    }
+    park.inFlight = false;
+    if (park.releasedReason === undefined) park.releasedReason = reason;
+    const release = park.release;
+    park.release = undefined;
+    if (release === undefined) return;
+    try {
+      void Promise.resolve(release()).catch(() => {
+        /* 释放失败不产生无主拒绝 */
+      });
+    } catch {
+      /* 已释放 */
+    }
+  }
+
+  /** 释放 entry 当前 park（若有）；保留 park 对象（已释放）供快照如实显示 releasedReason。 */
+  function releaseEntryPark(entry: Entry, reason: string): void {
+    const park = entry.park;
+    if (park !== undefined) releasePark(park, reason);
+  }
+
+  /** 快照只读视图：到期未及定时器回调时也如实报告不可用（available=false + ttl-expired）。 */
+  function reusableView(park: HandoffPark): BackgroundReusableView {
+    const expired = now() >= park.expiresAt;
+    const releasedReason = park.releasedReason ?? (expired ? "ttl-expired" : undefined);
+    return Object.freeze({
+      available: releasedReason === undefined,
+      ...(nonEmpty(park.childSessionId) ? { childSessionId: park.childSessionId } : {}),
+      handoffId: park.handoffId,
+      parkedAt: park.parkedAt,
+      expiresAt: park.expiresAt,
+      ...(park.consumedAt === undefined ? {} : { consumedAt: park.consumedAt }),
+      ...(releasedReason === undefined ? {} : { releasedReason }),
+    });
+  }
+
+  /** 布防 park 的 TTL 定时器（复用 unref 的兜底调度器；到期释放句柄恰一次）。 */
+  function armParkTimer(entry: Entry, park: HandoffPark): void {
+    const delayMs = Math.max(0, park.expiresAt - now());
+    const timer = scheduleHandoffReclaim(() => {
+      if (disposed || entry.park !== park || park.release === undefined) return;
+      park.timer = undefined;
+      releasePark(park, "ttl-expired");
+    }, delayMs);
+    // 假调度器可能同步触发回调并已释放（park.release 已置空）：此时不写回旧句柄。
+    if (entry.park === park && park.release !== undefined && park.timer === undefined) park.timer = timer;
+    else {
+      try {
+        timer.cancel();
+      } catch {
+        /* 清理阶段不再抛错 */
+      }
+    }
+  }
+
+  /**
+   * stop 裁决经 closeHandoff 确认成功后调用：把挂起 run 的释放句柄从 background-handoff 的登记表取走（detach）
+   * 交给本控制表持有，**不立即 dispose**，让旧子代理的 Activation / inbox 在 TTL 内保持可唤醒。
+   * 无 childSessionId / 无未释放句柄 / TTL=0 / 已 dispose 时返回 false：调用方必须退回 releaseSuspendedRun。
+   * 旧到期守卫之后调用 releaseSuspendedRun 因句柄已 detach 而成为 no-op，不会误释放本 park。
+   */
+  function parkReusableRun(entry: Entry, handoffId: string, fallbackChildSessionId?: string): boolean {
+    if (disposed || handoffReuseTtlMs <= 0) return false;
+    const childSessionId = nonEmpty(entry.childSessionId)
+      ? entry.childSessionId
+      : nonEmpty(fallbackChildSessionId)
+        ? fallbackChildSessionId
+        : undefined;
+    if (childSessionId === undefined || !hasSuspendedRunRelease(handoffId)) return false;
+    const existing = entry.park;
+    if (existing !== undefined) releasePark(existing, "superseded");
+    const release = detachSuspendedRunRelease(handoffId);
+    if (release === undefined) {
+      entry.park = undefined;
+      return false;
+    }
+    const parkedAt = now();
+    const park: HandoffPark = {
+      handoffId,
+      childSessionId,
+      parkedAt,
+      expiresAt: parkedAt + handoffReuseTtlMs,
+      release,
+      receipts: new Map(),
+    };
+    entry.park = park;
+    try {
+      armParkTimer(entry, park);
+      return true;
+    } catch {
+      releasePark(park, "park-failed");
+      return false;
+    }
+  }
+
+  /** stop 已确认停止：优先 park 旧现场（可复用窗口）；不可 park 时退回原语义立即释放挂起 run。 */
+  function parkOrReleaseSuspendedRun(entry: Entry, handoffId: string, fallbackChildSessionId?: string): void {
+    let parked = false;
+    try {
+      parked = parkReusableRun(entry, handoffId, fallbackChildSessionId);
+    } catch {
+      parked = false;
+    }
+    if (parked) return;
+    try {
+      releaseSuspendedRun(handoffId, "verdict-stop");
+    } catch {
+      /* 已释放 */
+    }
   }
 
   /** 取消兜底回收定时器并清掉回收状态（幂等）。 */
@@ -1028,16 +1320,15 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
           closedOk = false;
         }
         if (closedOk) {
+          let recordChild: string | undefined;
+          try { recordChild = hub.getRecord(reclaim.handoffId)?.childSessionId; } catch { recordChild = undefined; }
           await entry.lock(() => {
             if (disposed || entry.handoffReclaim !== reclaim) return;
             const w = entry.handoffWait;
             if (w === undefined || w.handoffId !== reclaim.handoffId) return;
             setHandoffStage(entry, "closed");
-            try {
-              releaseSuspendedRun(reclaim.handoffId, "verdict-stop");
-            } catch {
-              /* 已释放 */
-            }
+            // S1：stop 已确认停止 → 旧现场交由 park 持有可复用窗口，不立即 dispose；不可 park 才退回原释放。
+            parkOrReleaseSuspendedRun(entry, reclaim.handoffId, recordChild);
             // 刷新保存的成功回执（同内容重放直接回成功；首发 accepted→rejected 不追加事件）。
             const prev = w.receipt;
             w.receipt = {
@@ -1545,6 +1836,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       ...(entry.outcome === undefined ? {} : { outcome: entry.outcome }),
       ...(entry.stopReason === undefined ? {} : { stopReason: entry.stopReason }),
       ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+      ...(entry.park === undefined ? {} : { reusable: reusableView(entry.park) }),
     };
   }
 
@@ -1559,6 +1851,9 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     if (entry !== undefined) {
       clearResultRef(entry);
       invalidatePause(entry, "session-released");
+      // 可复用窗口随 entry 淘汰一并释放（句柄恰一次释放，不留泄漏）。
+      releaseEntryPark(entry, "entry-removed");
+      entry.park = undefined;
     }
     entries.delete(taskId);
   }
@@ -2090,6 +2385,93 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     return true;
   }
 
+  // ── 可复用窗口的内部认领 / 收口（S1；只供下一任务接线 resume，不暴露给模型工具） ──────────────
+
+  /** 认领 parked 现场：owner 校验 + 窗口可用（未到期 / 未释放）+ 无在途认领；成功后置 inFlight。 */
+  async function claimParkedRun(input: BackgroundParkedClaimInput): Promise<BackgroundParkedClaimResult> {
+    const taskId = typeof input?.taskId === "string" ? input.taskId : "";
+    const owner = typeof input?.ownerSessionId === "string" ? input.ownerSessionId : "";
+    const entry = entries.get(taskId);
+    if (entry === undefined) return { ok: false, code: "NOT_FOUND", taskId, reason: "未找到后台任务：" + taskId };
+    return await entry.lock((): BackgroundParkedClaimResult => {
+      if (disposed) return { ok: false, code: "INVALID_STATE", taskId, reason: "控制表已释放，不能认领可复用窗口" };
+      if (owner.length === 0 || owner !== entry.ownerSessionId) {
+        return { ok: false, code: "UNAUTHORIZED", taskId, reason: "可复用窗口只能由任务 owner 会话认领" };
+      }
+      const park = entry.park;
+      if (park === undefined) return { ok: false, code: "INVALID_STATE", taskId, reason: "任务没有可复用的挂起现场（未 park）" };
+      const view = reusableView(park);
+      if (!view.available) {
+        const why = view.releasedReason ?? "closed";
+        if (why === "ttl-expired") releasePark(park, "ttl-expired");
+        return { ok: false, code: "CONFLICT", taskId, handoffId: park.handoffId, reason: "可复用窗口已关闭（" + why + "）" };
+      }
+      if (park.inFlight === true) {
+        return { ok: false, code: "CONFLICT", taskId, handoffId: park.handoffId, reason: "该可复用窗口已有一次 resume 认领在途" };
+      }
+      park.inFlight = true;
+      return {
+        ok: true,
+        taskId,
+        handoffId: park.handoffId,
+        ...(nonEmpty(park.childSessionId) ? { childSessionId: park.childSessionId } : {}),
+        parkedAt: park.parkedAt,
+        expiresAt: park.expiresAt,
+      };
+    });
+  }
+
+  /** 收口已认领的窗口：sent 记录 consumedAt（窗口保留到期）；failed 立即释放句柄（resume-failed）。 */
+  async function releaseParkedRun(input: BackgroundParkedReleaseInput): Promise<BackgroundParkedReleaseResult> {
+    const taskId = typeof input?.taskId === "string" ? input.taskId : "";
+    const owner = typeof input?.ownerSessionId === "string" ? input.ownerSessionId : "";
+    const outcome = input?.outcome === "sent" || input?.outcome === "failed" ? input.outcome : undefined;
+    const entry = entries.get(taskId);
+    if (entry === undefined) return { ok: false, code: "NOT_FOUND", taskId, reason: "未找到后台任务：" + taskId };
+    return await entry.lock((): BackgroundParkedReleaseResult => {
+      if (disposed) return { ok: false, code: "INVALID_STATE", taskId, reason: "控制表已释放" };
+      if (owner.length === 0 || owner !== entry.ownerSessionId) {
+        return { ok: false, code: "UNAUTHORIZED", taskId, reason: "可复用窗口只能由任务 owner 会话收口" };
+      }
+      const park = entry.park;
+      if (park === undefined) return { ok: false, code: "INVALID_STATE", taskId, reason: "任务没有可复用的挂起现场（未 park）" };
+      if (outcome === undefined) {
+        return { ok: false, code: "CONFLICT", taskId, handoffId: park.handoffId, reason: "outcome 必须是 sent / failed" };
+      }
+      if (park.inFlight !== true) {
+        return {
+          ok: false,
+          code: "CONFLICT",
+          taskId,
+          handoffId: park.handoffId,
+          ...(park.releasedReason === undefined ? {} : { releasedReason: park.releasedReason }),
+          reason: "该可复用窗口没有在途认领可收口",
+        };
+      }
+      if (outcome === "failed") {
+        releasePark(park, "resume-failed");
+        return {
+          ok: true,
+          taskId,
+          handoffId: park.handoffId,
+          ...(park.releasedReason === undefined ? {} : { releasedReason: park.releasedReason }),
+        };
+      }
+      const sentAt = typeof input?.sentAt === "number" && Number.isFinite(input.sentAt) ? input.sentAt : now();
+      park.consumedAt = sentAt;
+      park.inFlight = false;
+      const view = reusableView(park);
+      if (!view.available && park.release !== undefined) releasePark(park, view.releasedReason ?? "ttl-expired");
+      return {
+        ok: true,
+        taskId,
+        handoffId: park.handoffId,
+        consumedAt: sentAt,
+        ...(park.releasedReason === undefined ? {} : { releasedReason: park.releasedReason }),
+      };
+    });
+  }
+
   // ── 控制 API ────────────────────────────────────────────────────────────────
 
   /**
@@ -2395,13 +2777,16 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     } catch (error) {
       closeOutcome = { ok: false, reason: describeError(error) };
     }
+    let recordChild: string | undefined;
+    try { recordChild = phase.hub.getRecord(phase.handoffId)?.childSessionId; } catch { recordChild = undefined; }
     return await entry.lock((): BackgroundControlResult => {
       const wait = entry.handoffWait;
       const receiptControlId = wait !== undefined && nonEmpty(wait.controlId) ? wait.controlId : controlId;
       if (closeOutcome.ok) {
         if (wait !== undefined) setHandoffStage(entry, "closed");
-        // 第 4 项：stop 裁决已确认停止 → 释放挂起期间保留的旧 run（Activation / inbox），不泄漏。
-        try { releaseSuspendedRun(phase.handoffId, "verdict-stop"); } catch { /* 已释放 */ }
+        // 第 4 项（S1）：stop 裁决已确认停止 → 旧现场不立即 dispose：把挂起 run 的释放句柄 detach 出来交给 park
+        // 持有一个可复用窗口（schedule.handoffReuseTtlMs，默认 10 分钟）；取不到句柄 / 无现场时退回原释放。
+        parkOrReleaseSuspendedRun(entry, phase.handoffId, recordChild);
         const receipt: BackgroundControlResult = {
           ok: true, action, taskId, controlId: receiptControlId, state: entry.state, directionVersion: entry.directionVersion,
           handoffId: phase.handoffId, verdict: "stop", verdictStatus: phase.verdictStatus, handoffStage: "closed",
@@ -2934,6 +3319,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     for (const target of targets) {
       target.resultRevoked = true;
       clearResultRef(target);
+      // 会话释放：该 owner 的可复用窗口随之关闭（释放旧现场句柄恰一次，快照如实标 session-released）。
+      releaseEntryPark(target, "session-released");
     }
     for (const target of targets) {
       if (target.terminal !== undefined) continue;
@@ -2948,12 +3335,17 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       if (entry.ownerSessionId === owner) {
         entry.resultRevoked = true;
         clearResultRef(entry);
+        // cancel 期间才 park / 结算的 entry 同样收口，不留可复用句柄。
+        releaseEntryPark(entry, "session-released");
       }
     }
     if (releaseOptions.purgeTerminal === true) {
       for (const entry of [...entries.values()]) {
         if (entry.ownerSessionId === owner && entry.terminal !== undefined) {
           cancelHandoffReclaim(entry);
+          releaseEntryPark(entry, "session-released");
+          entry.park?.receipts.clear();
+          entry.park = undefined;
           entries.delete(entry.taskId);
           terminalOrder.delete(entry.taskId);
         }
@@ -2992,6 +3384,10 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     for (const entry of entries.values()) {
       clearPauseFields(entry);
       cancelHandoffReclaim(entry);
+      // 卸载：全部可复用窗口立即关闭（释放旧现场句柄恰一次），并清掉幂等回执。
+      releaseEntryPark(entry, "disposed");
+      entry.park?.receipts.clear();
+      entry.park = undefined;
       entry.resultRevoked = true;
       clearResultRef(entry);
       const handler = entry.requestCancel;
@@ -3030,6 +3426,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
     getHandoffWait,
     closeHandoffWait,
     expireHandoffWait,
+    claimParkedRun,
+    releaseParkedRun,
     steer,
     cancel,
     pause,

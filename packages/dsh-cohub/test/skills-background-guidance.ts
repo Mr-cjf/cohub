@@ -103,7 +103,8 @@ group("用例 5：README 同步");
 checkResultContract("README", readmeResultSection);
 check("README·新增「被裁剪的受管任务结果」说明", readme.includes("**被裁剪的受管任务结果**"));
 check("README·delegate_control 动作列表含 result", readme.includes("`list` / `status` / `result` / `steer` / `pause` / `resume` / `cancel`"));
-check("README·result 仅按 taskId/jobId 读已完成受管任务最终文本", readme.includes("`result` 只按 `taskId` / `jobId` 读已完成受管任务的最终文本"));
+check("README·result 按 taskId/jobId 仍只读已完成受管任务最终文本", readme.includes("`result` 按 `taskId` / `jobId` 读已完成受管任务的最终文本") && readmeResultSection.includes("仅 `state=completed` 的任务可读"));
+check("README·独立续作按 continuationId 读正文，不放宽旧任务结果限制", readme.includes("或按 `continuationId` 读独立续作正文") && readme.includes("原 job / task 的终态及旧 `result` 均不改写"));
 check("README·保留等待与按需查询说明", readme.includes("通知已带结果或完整正文时直接使用，不重复读") && readme.includes('delegate_control({ action: "status" })'));
 
 // ---- 用例 6：CHANGELOG [0.18.0] 同步 ----
@@ -170,6 +171,37 @@ check("co-orchestrator·生成物保留非任务来源与禁令", generated("co-
 check("co-explorer·源与生成物保留只读边界", explorer.includes("只读：检查并报告，不修改文件") && generated("co-explorer").includes("只读：检查并报告，不修改文件"));
 check("co-fixer·源与生成物保留不研究/不委派/可写边界", fixer.includes("不进行外部研究") && fixer.includes("不委派或启动子代理") && fixer.includes("edit/write 用于目标源码修改") && generated("co-fixer").includes("不进行外部研究") && generated("co-fixer").includes("edit/write 用于目标源码修改"));
 check("co-planner·源与生成物保留禁止再委派与只读边界", planner.includes("禁止调用 `delegate_batch`") && planner.includes("只读，不修改文件") && generated("co-planner").includes("禁止调用 `delegate_batch`") && generated("co-planner").includes("只读，不修改文件"));
+
+// ---- 用例 10：小任务 / 分段交付不削弱既有粒度、并行与验证纪律 ----
+group("用例 10：小任务与分段交付纪律");
+check("orchestrator·默认单一可验收交付物，上限不是默认塞满", orchestrator.includes("单一交付物 + 一个可独立验收的问题 + 明确输入/范围/完成标准") && orchestrator.includes("是上限、不是默认塞满") && orchestrator.includes("不按文件数硬拆"));
+check("orchestrator·超预算事前拆分，连续两次超时仍强制拆包", orchestrator.includes("预计超出单轮预算就事前先拆") && orchestrator.includes("同一个子代理任务连续超时两次 → 必须拆任务，不得原样重试"));
+check("orchestrator·分段回执有四项，未完成或未验证不报 completed", orchestrator.includes("已完成 / 证据 / 未决 / 下一步") && orchestrator.includes("未完成或未验证的段/任务不得标 `completed`"));
+check("orchestrator·复用已确认阶段，整合只解决依赖冲突不重跑探索", orchestrator.includes("已确认的阶段结果直接复用") && orchestrator.includes("整合段只解决段间依赖 / 冲突") && orchestrator.includes("不重新全量探索"));
+check("orchestrator·保留并行前提与写冲突边界", orchestrator.includes("可独立执行验收且无实依赖/写冲突的**所有小任务**同批并行") && orchestrator.includes("未解除写冲突的任务不入同一批"));
+check("orchestrator·分段不绕过必要重验与落盘副作用核验", orchestrator.includes("证据不足就必要重验") && orchestrator.includes("保留用户要求、TDD、竞态/稳定性计划性重复与相关变更后的复验") && orchestrator.includes("必须用 `git status` / `git diff` 核对落盘副作用"));
+
+// ---- 用例 11：stop 后续作与旧暂停恢复、原任务结果严格分流 ----
+group("用例 11：stop 后显式续作契约");
+const orchHandoff = between(orchestrator, "**stop 后原会话续作", "<自检清单>");
+const readmeHandoff = between(readme, "### 超时交接与裁决通道", "### 设置页");
+check("orchestrator / README·stop 不自动重派或启动续作", [orchestrator, readmeHandoff].every((text) => text.includes("不自动重派或启动续作")));
+check("orchestrator / README·确认 stop 且窗口内复用原会话，不新建", [orchHandoff, readmeHandoff].every((text) => text.includes("`stop` 成功") && text.includes("600000ms") && text.includes("schedule.handoffReuseTtlMs") && text.includes("`childSessionId`") && text.includes("不新建会话")));
+check("orchestrator / README·显式 resume 提供 message 和幂等键，只受理不报完成", [orchHandoff, readmeHandoff].every((text) => text.includes('delegate_control({ action: "resume", jobId, message, idempotencyKey })') && text.includes("continuationId") && text.includes("pending") && (text.includes("不能报完成") || text.includes("不是完成")) && (text.includes("不换键重复启动") || text.includes("不得换键重复启动"))));
+check("orchestrator / README·旧无 message 的 resume 仍是暂停恢复", orchestrator.includes("不带 `message` 的旧 resume 仍只用于暂停恢复，保留原宿主能力门控") && readme.includes("不带 `message` 的 `resume` 释放暂停") && readme.includes("不能与暂停恢复混用"));
+check("orchestrator / README·续作完成按独立 id 分页，不改原终态或结果", [orchHandoff, readmeHandoff].every((text) => text.includes('delegate_control({ action: "result", continuationId, offset: 0, limit: 4096 })') && text.includes("UTF-8 字节") && text.includes("终态") && text.includes("不改写")));
+check("orchestrator / README·失效如实拒绝，不承诺跨重启或权限恢复安全", [orchHandoff, readmeHandoff].every((text) => text.includes("窗口超期、进程重启或记录不可得") && text.includes("不静默改建新会话") && text.includes("toolFilter") && text.includes("最终实现与验收为准")));
+// README 的 JSON 示例是公开工具参数，而非成功回执；限定键可防止混用旧任务与续作结果入口。
+const handoffExamples = [...readmeHandoff.matchAll(/```json\s*\n([^`]+)```/g)].map((match) => JSON.parse(match[1]));
+check("README·status / resume / result 示例参数与两条结果入口分流", handoffExamples.length === 3
+  && JSON.stringify(Object.keys(handoffExamples[0]).sort()) === JSON.stringify(["action", "jobId"])
+  && handoffExamples[0].action === "status" && handoffExamples[0].jobId.length > 0
+  && JSON.stringify(Object.keys(handoffExamples[1]).sort()) === JSON.stringify(["action", "idempotencyKey", "jobId", "message"])
+  && handoffExamples[1].action === "resume" && handoffExamples[1].jobId === handoffExamples[0].jobId
+  && handoffExamples[1].message.length > 0 && handoffExamples[1].idempotencyKey.length > 0
+  && JSON.stringify(Object.keys(handoffExamples[2]).sort()) === JSON.stringify(["action", "continuationId", "limit", "offset"])
+  && handoffExamples[2].action === "result" && handoffExamples[2].continuationId.length > 0
+  && handoffExamples[2].offset === 0 && handoffExamples[2].limit === 4096);
 
 console.log("");
 const allOk = fail === 0;

@@ -2,7 +2,7 @@
 // 运行：node --no-warnings test/delegate-control.ts（由 scripts/test-all.mjs 自动纳入）。
 import * as delegateControlApi from "../src/delegate-control.ts";
 import { createBackgroundTaskRegistry } from "../src/background-tasks.ts";
-import { COHUB_BACKGROUND_HANDOFF_SERVICE, createBackgroundHandoffHub } from "../src/background-handoff.ts";
+import { COHUB_BACKGROUND_HANDOFF_SERVICE, createBackgroundHandoffHub, registerSuspendedRunRelease } from "../src/background-handoff.ts";
 import {
   DELEGATE_CONTROL_ACTIONS,
   DELEGATE_CONTROL_TOOL,
@@ -889,10 +889,10 @@ group("G9 可见性、工具说明、参数面、按需查询");
   check("S4：说明写清阶段语义（accepted 已受理不代表生效，最终看 applied / rejected，返回不含 accepted）", includesAll(desc, ["accepted", "不代表最终生效", "applied / rejected", "不含 accepted 字段"]), desc.slice(0, 600));
   check("说明声明 releaseSession 不对外暴露", desc.includes("releaseSession"));
   check("说明声明身份来自宿主上下文、不信任模型自报", desc.includes("actorSessionId") || desc.includes("exec.agent"));
-  check("说明含 result 语义：仅 completed / 按需 / nextOffset 续读 / UTF-8 字节 / 不自动查询 / 不接受 path·locator / 不透底层错误路径", includesAll(desc, ["result", "state=completed", "按需", "nextOffset", "UTF-8", "不读取结果", "path / locator", "不附底层错误与文件路径"]));
+  check("说明含 result 语义：旧任务 completed / 续作 continuationId 互斥定位 / 按需分页 / 不自动查询 / 不接受路径或透底层错误", includesAll(desc, ["result", "state=completed", "按需", "nextOffset", "UTF-8", "不读取结果", "path / locator", "不附底层错误与文件路径", "continuationId 与 taskId / jobId 互斥，混用返回 CONFLICT", "仅实际 owner 可读"]));
   const props: any = params?.properties ?? {};
   const keys = Object.keys(props).sort();
-  check("parameters 仅暴露设计内参数（新增可选 handoffId / verdict / verdictText；含分页 offset / limit；无 path / locator）", same(keys, ["action", "batchId", "handoffId", "includeTerminal", "itemId", "jobId", "limit", "message", "offset", "reason", "taskId", "verdict", "verdictText"]), JSON.stringify(keys));
+  check("parameters 仅暴露设计内参数（含可选 continuationId / idempotencyKey、裁决与分页；无 path / locator）", same(keys, ["action", "batchId", "continuationId", "handoffId", "idempotencyKey", "includeTerminal", "itemId", "jobId", "limit", "message", "offset", "reason", "taskId", "verdict", "verdictText"]), JSON.stringify(keys));
   check("offset / limit 为 number 且说明默认值与范围", props.offset?.type === "number" && props.limit?.type === "number" && includesAll(props.offset?.description, ["默认 0", "UTF-8"]) && includesAll(props.limit?.description, ["4096", "4..8192"]), JSON.stringify({ offset: props.offset, limit: props.limit }));
   check("parameters required 仅 action", Array.isArray(params?.required) && params.required.length === 1 && params.required[0] === "action", JSON.stringify(params?.required));
   check("parameters 不含 releaseSession / actorSessionId / ownerSessionId", !keys.includes("releaseSession") && !keys.includes("actorSessionId") && !keys.includes("ownerSessionId"));
@@ -1307,7 +1307,7 @@ group("G11 带裁决的 steer：可选参数透传 / 整组校验 / status 只�
     const sus: any = handoffId.length > 0 ? await w.hub.suspendHandoff(handoffId) : { ok: false };
     const expiresAt = now() + 600_000;
     const regSus: any = handoffId.length > 0
-      ? await w.registry.suspendForHandoff({ taskId: snap.taskId, actorSessionId: "sess-lead", handoffId, runId, expiresAt, partialSummary: "现场摘要正文-不应出现在 status" })
+      ? await w.registry.suspendForHandoff({ taskId: snap.taskId, actorSessionId: "sess-lead", handoffId, runId, expiresAt, partialSummary: "现场摘要正文-仅授权 status 可读" })
       : { ok: false };
     return { snap, handoffId, expiresAt, hubOk: req.ok === true && sus.ok === true, regOk: regSus.ok === true, regSus };
   }
@@ -1349,7 +1349,7 @@ group("G11 带裁决的 steer：可选参数透传 / 整组校验 / status 只�
     check("G11 stop 同内容重试：verdictStatus=replayed，仍未确认 → 仍 ok:false / closing", r2.ok === false && r2.code === "CONFLICT" && r2.verdictStatus === "replayed" && r2.handoffStage === "closing" && w.closes.length === 2, JSON.stringify({ r2, closes: w.closes.length }));
   }
 
-  // ── status 只读投影（阶段 / 截止时间 / 摘要字节数等元信息，不附正文、不发事件） ──
+  // ── status 只读投影（授权后可读已有摘要和 park 元信息，不附 verdictText、不发事件） ──
   {
     const w = handoffWorld();
     const t = await suspendedTask(w, "job-status", "run-status");
@@ -1357,14 +1357,30 @@ group("G11 带裁决的 steer：可选参数透传 / 整组校验 / status 只�
     const eventsBefore = w.events.length;
     const s: any = await call(tool, lead, { action: "status", taskId: t.snap.taskId, actorSessionId: "sess-outsider", ownerSessionId: "sess-outsider" });
     check("G11 status 投影（挂起中）：只读 handoff 含 handoffId / stage=suspended / expiresAt / partialSummaryBytes，且不发事件", s.ok === true && s.action === "status" && s.handoff !== undefined && s.handoff.handoffId === t.handoffId && s.handoff.stage === "suspended" && s.handoff.expiresAt === t.expiresAt && typeof s.handoff.partialSummaryBytes === "number" && s.handoff.partialSummaryBytes > 0 && w.events.length === eventsBefore, JSON.stringify(s));
-    check("G11 status 投影不附正文：无 partialSummary / verdictText / text，JSON 不含摘要正文", !("partialSummary" in s.handoff) && !("verdictText" in s.handoff) && !("text" in s) && !("verdict" in s.handoff) && !JSON.stringify(s).includes("现场摘要正文"), JSON.stringify(s));
+    check("G11 status 授权投影包含已有摘要正文及精确 UTF-8 字节数，仍无 verdictText / 顶层 text / 未裁决 verdict", s.handoff.partialSummary === "现场摘要正文-仅授权 status 可读" && s.handoff.partialSummaryBytes === Buffer.byteLength(s.handoff.partialSummary, "utf8") && !("verdictText" in s.handoff) && !("text" in s) && !("verdict" in s.handoff), JSON.stringify(s));
     check("G11 status 投影身份仍只取 exec 上下文（模型自报的 actorSessionId / ownerSessionId 被忽略）", s.callerSessionId === "sess-lead" && s.authorizedAs === "owner" && s.ownerSessionId === "sess-lead", JSON.stringify(s));
+    const denied: any = await executeDelegateControl(w.registry, hostCtx, { action: "status", taskId: t.snap.taskId, actorSessionId: "sess-lead", ownerSessionId: "sess-lead" }, { agent: outsider, signal: undefined });
+    check("G11 status 越权自报 owner 仍 UNAUTHORIZED，不返回 handoff / reusable / 摘要正文且不发事件", denied.ok === false && denied.code === "UNAUTHORIZED" && !("handoff" in denied) && !("reusable" in denied) && !("partialSummary" in denied) && !JSON.stringify(denied).includes("现场摘要正文") && w.events.length === eventsBefore, JSON.stringify(denied));
     const steer: any = await call(tool, lead, { action: "steer", taskId: t.snap.taskId, handoffId: t.handoffId, verdict: "redirect", verdictText: "新目标与验收：仅修 A；跑通 B 用例" });
     const s2: any = await call(tool, lead, { action: "status", taskId: t.snap.taskId });
     check("G11 status 投影（裁决后）：stage=resuming / verdict=redirect / controlId 与回执一致，仍不附 verdictText 正文", steer.ok === true && s2.ok === true && s2.handoff !== undefined && s2.handoff.stage === "resuming" && s2.handoff.verdict === "redirect" && s2.handoff.controlId === steer.controlId && !("verdictText" in s2.handoff) && !JSON.stringify(s2).includes("新目标与验收"), JSON.stringify(s2));
     const plain = await spawn(w.registry, "sess-lead", "job-plain");
     const s3: any = await call(tool, lead, { action: "status", taskId: plain.taskId });
     check("G11 status 无挂起交接时不附 handoff 字段（旧形状不变）", s3.ok === true && !("handoff" in s3), JSON.stringify(s3));
+
+    const parked = await suspendedTask(w, "job-status-park", "run-status-park");
+    let releases = 0;
+    registerSuspendedRunRelease(parked.handoffId, () => { releases += 1; });
+    const stopped: any = await call(tool, lead, { action: "steer", taskId: parked.snap.taskId, handoffId: parked.handoffId, verdict: "stop" });
+    const parkEventsBefore = w.events.length;
+    const ps: any = await call(tool, lead, { action: "status", taskId: parked.snap.taskId });
+    const ps2: any = await call(tool, lead, { action: "status", taskId: parked.snap.taskId });
+    const parkRecord = w.hub.getRecord(parked.handoffId);
+    check("G11 stop 确认后 status 保留 closed 与摘要，并投影真实可复用 park 元信息；查询不释放、不续期、不发事件", stopped.ok === true && stopped.handoffStage === "closed" && parkRecord.phase === "closed" && parkRecord.stopConfirmed === true && ps.ok === true && ps.handoff?.stage === "closed" && ps.handoff.partialSummary === s.handoff.partialSummary && ps.reusable?.available === true && ps.reusable.childSessionId === parked.snap.childSessionId && ps.reusable.handoffId === parked.handoffId && typeof ps.reusable.parkedAt === "number" && ps.reusable.expiresAt === ps.reusable.parkedAt + 600_000 && same(ps2.reusable, ps.reusable) && releases === 0 && w.events.length === parkEventsBefore, JSON.stringify({ stopped, ps, ps2, releases }));
+    const deniedPark: any = await executeDelegateControl(w.registry, hostCtx, { action: "status", taskId: parked.snap.taskId, actorSessionId: "sess-lead", ownerSessionId: "sess-lead" }, { agent: outsider, signal: undefined });
+    check("G11 parked status 越权仍 UNAUTHORIZED，不泄露 handoff / reusable / 摘要 / park 时间且不发事件", deniedPark.ok === false && deniedPark.code === "UNAUTHORIZED" && ["handoff", "reusable", "partialSummary", "parkedAt", "expiresAt"].every((key) => !(key in deniedPark)) && !JSON.stringify(deniedPark).includes("现场摘要正文") && releases === 0 && w.events.length === parkEventsBefore, JSON.stringify(deniedPark));
+    await w.registry.dispose();
+    check("G11 status 查询未消费 park：清理 registry 才释放挂起句柄且恰一次", releases === 1, String(releases));
   }
 
   // ── 三字段整组校验：只传其一 / 非法 verdict / guide·redirect 缺 verdictText / 非 steer 携带 ──
@@ -1466,7 +1482,7 @@ group("G11 带裁决的 steer：可选参数透传 / 整组校验 / status 只�
     check("G11 isConcurrencySafe：list / status / result 仍为 true（未受裁决参数影响）", tool.isConcurrencySafe?.({ action: "status", handoffId: "h-1", verdict: "guide", verdictText: "指导语" }) === true && tool.isConcurrencySafe?.({ action: "list" }) === true && tool.isConcurrencySafe?.({ action: "result" }) === true);
     const desc = String(tool.description ?? "");
     check("G11 DESCRIPTION 追加【裁决】段：四种裁决语义、guide/redirect 必须带 verdictText、可选参数与 CONFLICT 拒绝", includesAll(desc, ["【裁决】", "continue=", "redirect=", "guide=", "stop=", "必须带非空 verdictText", "可选参数", "handoffId 与 verdict 必须成对同时提供", "CONFLICT", "verdictTextTruncated", "handoffStage"]), desc.slice(0, 300));
-    check("G11 DESCRIPTION 的 status 行写明只读 handoff 投影且不附正文", includesAll(desc, ["只读 handoff 投影", "handoffId", "stage", "expiresAt", "不附摘要正文", "不附 verdictText 正文"]));
+    check("G11 DESCRIPTION 的 status 行写明已有脱敏有界摘要与只读 reusable 状态，不附 verdictText 正文且不唤醒、不续期", includesAll(desc, ["只读 handoff 投影", "handoffId", "stage", "expiresAt", "partialSummary（已有脱敏、有界摘要正文）", "只读 reusable 状态", "parkedAt", "不附 verdictText 正文", "不唤醒、不续期"]));
     const props: any = tool.parameters?.properties ?? {};
     check("G11 parameters 新增三个可选参数 handoffId / verdict / verdictText（type:string；verdict 枚举四值；required 仍仅 action）", props.handoffId?.type === "string" && props.verdict?.type === "string" && same(props.verdict?.enum, ["continue", "redirect", "guide", "stop"]) && props.verdictText?.type === "string" && includesAll(props.handoffId?.description, ["可选", "handoffId"]) && includesAll(props.verdict?.description, ["可选", "continue", "redirect", "guide", "stop"]) && includesAll(props.verdictText?.description, ["可选", "2000", "verdictTextTruncated"]) && !tool.parameters?.required?.includes("handoffId") && !tool.parameters?.required?.includes("verdict") && !tool.parameters?.required?.includes("verdictText"), JSON.stringify({ handoffId: props.handoffId, verdict: props.verdict, verdictText: props.verdictText, required: tool.parameters?.required }));
   }

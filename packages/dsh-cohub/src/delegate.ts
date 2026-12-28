@@ -1,4 +1,5 @@
 import { evaluateInheritanceGate, shouldRetryWithoutPreset } from "./delegate-preset-gate.ts";
+import { ContinuationToolPolicyStore, type ContinuationToolFilter, type PreparedContinuationToolPolicy } from "./continuation-tool-policy.ts";
 // dsh-port/src/delegate.ts —— 专职代理委派工具（核心）
 // 按 skill 名路由到配置的 provider/model，并自动注入该 skill 的精简指令（brief）后 spawn 子代理。
 // 子代理不继承父上下文，因此 prompt 必须自包含（skill 精简指令 + 执行器环境契约（可选）+ 用户具体任务）。
@@ -1240,16 +1241,20 @@ export function isPresetUnavailable(error: unknown): boolean {
  *
  * **fail-closed（本批）**：档位子代理不再挂独立 preset，裁剪是唯一的权限边界，
  *   故 restrict 抛错 → 抛 {@link ToolFilterEnforcedError} 让派发失败；
- *   只有「拿不到 agents 服务 / childId 缺失」（单测桩或未来服务改名）才静默跳过，
- *   因为那不是「裁剪被拒」而是「本环境没有可施加的 scope」。
+ *   普通 spawn 无 agents / childId / tools 时保留旧版兼容并明确告警，不宣称已施加；
+ *   exact 续作则必须原样恢复，缺任一能力都硬失败。
  */
 function applyChildToolFilterDirectly(
   ctx: any,
   childId: string | undefined,
   filter: { allow?: string[]; deny?: string[] } | undefined,
   degradeNotes: DegradeNote[] | undefined,
-): void {
+  exact = false,
+): ContinuationToolFilter | undefined {
   if (filter === undefined) return;
+  const warnOnly = (reason: string): void => {
+    ctx?.logger?.warn?.("[cohub] 工具裁剪未生效：" + reason + "；未确认子代理工具边界");
+  };
   const noteFailure = (reason: string): void => {
     upsertDegradeNote(degradeNotes, {
       id: "toolfilter",
@@ -1257,15 +1262,24 @@ function applyChildToolFilterDirectly(
       effect: "子代理使用全量工具（仍可见 delegate/delegate_batch 等）",
       reason,
     });
+    warnOnly(reason);
   };
   const agents = resolveAgentsService(ctx);
   if (agents === undefined) {
-    // 静默跳过而非降级：只有 startActivation 会调本函数，而它内部就用
-    // `ownerCtx.agents.create()` 建子代理（dsh-subagent lib/index.js），
-    // 故真实宿主必然存在 agents 服务；取不到只可能是单测桩 / 未来服务改名。
-    return;
+    // 普通 spawn：旧版兼容，仅留日志；绝不写降级提示污染公开正文。
+    if (!exact) {
+      warnOnly("无法取得 agents 服务，无法施加 restrict");
+      return;
+    }
+    throw new ToolFilterEnforcedError("cohub: 无法取得 agents 服务，不能施加原工具裁剪");
   }
-  if (childId === undefined) return;
+  if (childId === undefined) {
+    if (!exact) {
+      warnOnly("缺少 childId，无法施加 restrict");
+      return;
+    }
+    throw new ToolFilterEnforcedError("cohub: 缺少 childId，不能施加原工具裁剪");
+  }
   let child: any;
   let tools: any;
   try {
@@ -1280,25 +1294,28 @@ function applyChildToolFilterDirectly(
     tools = undefined;
   }
   if (tools === undefined || typeof tools.restrict !== "function") {
-    noteFailure(child === undefined
+    const reason = child === undefined
       ? "子代理创建后未在 agents 注册表中存活（无法施加 restrict）"
-      : "子代理 ctx 上取不到 tools 服务（无法施加 restrict）");
-    return;
+      : "子代理 ctx 上取不到 tools 服务（无法施加 restrict）";
+    noteFailure(reason);
+    // 普通启动保持旧环境兼容；续作 exact 恢复绝不放行。
+    if (!exact) return;
+    throw new ToolFilterEnforcedError("cohub: " + reason);
   }
   try {
     tools.restrict(filter);
-    return;
+    return filter;
   } catch (error) {
     // 与 spawnWithToolFilterFallout 同一套自愈：从错误文本学可限制名字 → 求交集 → 重试一次
     const message = error instanceof Error ? error.message : String(error);
     const learned = parseRestrictableNames(message);
-    if (learned !== undefined) {
+    if (!exact && learned !== undefined) {
       learnedRestrictableNames = learned;
       const next = intersectWithRestrictable(filter, learned);
       if (next !== undefined) {
         try {
           tools.restrict(next);
-          return;
+          return next;
         } catch (retryError) {
           throw new ToolFilterEnforcedError(
             "cohub: 子代理工具裁剪未能施加（restrict 被拒），已 fail-closed 终止本次派发："
@@ -1349,9 +1366,13 @@ export interface EarlyChildToolFilterHandle {
   readonly childId: string;
   /** 是否已在 agent/created 里施加成功 */
   readonly applied: () => boolean;
+  /** 是否成功注册了可退订钩子 */
+  readonly armed: () => boolean;
+  /** 实际成功施加的过滤（初次派发可能经过 restrictable 名单求交集） */
+  readonly filter: () => ContinuationToolFilter | undefined;
   /** 监听器里捕获到的施加失败（fail-closed 用） */
   readonly error: () => unknown;
-  /** 退订（一次性句柄，派发结束必须调用） */
+  /** 退订（初次派发一次性；exact 续作监听持续到 send 的 finally） */
   readonly dispose: () => void;
 }
 
@@ -1361,35 +1382,71 @@ export function armEarlyChildToolFilter(
   filter: { allow?: string[]; deny?: string[] } | undefined,
   degradeNotes: DegradeNote[] | undefined,
   childId: string = randomChildId(),
+  exact = false,
 ): EarlyChildToolFilterHandle {
   let applied = false;
   let failure: unknown;
+  let appliedFilter: ContinuationToolFilter | undefined;
+  let disposed = false;
+  let unsubscribe: unknown;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    try { if (typeof unsubscribe === "function") unsubscribe(); } catch { /* 不掩盖原始错误 */ }
+  };
   const onCreated = (payload: any): void => {
-    if (applied || failure !== undefined) return;
+    if (disposed || (!exact && (applied || failure !== undefined))) return;
     const agent = payload?.agent ?? payload;
     const id = typeof agent?.id === "string" ? agent.id : agent?.session?.id;
     if (id !== childId) return;
+    // 续作 send 可能等 closing 后再次 materialize 同 ID；不能被先前实例消耗监听。
+    // 任一实例裁剪失败后，直到 cleanup 都持续阻断该 child 的后续创建。
+    if (failure !== undefined) throw failure;
     try {
-      applyChildToolFilterDirectly(ctx, childId, filter, degradeNotes);
-      applied = true;
+      appliedFilter = applyChildToolFilterDirectly(ctx, childId, filter, degradeNotes, exact);
+      applied = appliedFilter !== undefined;
     } catch (error) {
+      applied = false;
       failure = error;
       throw error;
+    } finally {
+      if (!exact) dispose();
     }
   };
-  const unsubscribe = typeof ctx?.on === "function" ? ctx.on(AGENT_CREATED_EVENT, onCreated) : undefined;
+  unsubscribe = typeof ctx?.on === "function" ? ctx.on(AGENT_CREATED_EVENT, onCreated) : undefined;
   return {
     childId,
     applied: () => applied,
+    armed: () => !disposed && typeof unsubscribe === "function",
+    filter: () => appliedFilter,
     error: () => failure,
-    dispose: () => {
-      try {
-        if (typeof unsubscribe === "function") unsubscribe();
-      } catch {
-        /* 退订失败不影响派发结果 */
-      }
-    },
+    dispose,
   };
+}
+
+// 同一注册表共享策略；不同 Host/测试注册表不能因相同 childId 串用权限。
+const continuationPolicyStores = new WeakMap<object, ContinuationToolPolicyStore>();
+function continuationPoliciesFor(ctx: any): ContinuationToolPolicyStore {
+  const owner = resolveAgentsService(ctx) ?? ctx;
+  let store = continuationPolicyStores.get(owner);
+  if (!store) {
+    store = new ContinuationToolPolicyStore({
+      arm: (ctx, childId, filter) => armEarlyChildToolFilter(ctx, filter, undefined, childId, true),
+      resident: (ctx, childId) => {
+        const agents = resolveAgentsService(ctx);
+        if (typeof agents?.get !== "function") throw new Error("无法取得 agents 注册表");
+        return agents.get(childId);
+      },
+      apply: (ctx, childId, filter) => { applyChildToolFilterDirectly(ctx, childId, filter, undefined, true); },
+    });
+    continuationPolicyStores.set(owner, store);
+  }
+  return store;
+}
+
+/** index 的 beforeSend 应先检查 ok，再 send；send 的 finally 必须 cleanup。无策略绝不兜底 spawn。 */
+export function prepareContinuationToolPolicy(ctx: any, childId: string): PreparedContinuationToolPolicy {
+  return continuationPoliciesFor(ctx).prepare(ctx, childId);
 }
 
 /**
@@ -1474,6 +1531,7 @@ async function startSubagentRunOnce(
   // 否则 startActivation 返回前无从判断「哪条 session/event 是自己这个 child」，
   // 并发时别家 child 的 request/header 会先把 16 格填满并把本 run 那条按 FIFO 淘汰。
   const earlyChildId = randomChildId();
+  const continuationPolicy = continuationPoliciesFor(ctx).remember(earlyChildId, spec.toolFilter, spec.agentPreset);
   const early = earlyFilter !== undefined
     ? armEarlyChildToolFilter(ctx, earlyFilter, spec.degradeNotes, earlyChildId)
     : undefined;
@@ -1530,10 +1588,14 @@ async function startSubagentRunOnce(
       try {
         receipt = await subagents.startActivation(activationSpec);
       } catch (retryError) {
+        continuationPolicy.forget();
+        early?.dispose();
         routeObserver?.close();
         throw wrapActivationError(retryError);
       }
     } else {
+      continuationPolicy.forget();
+      early?.dispose();
       routeObserver?.close();
       throw wrapActivationError(err);
     }
@@ -1553,27 +1615,34 @@ async function startSubagentRunOnce(
     routeObserver?.bind(actualChildId);
   }
   try {
+    if (actualChildId !== undefined) continuationPolicy.rebind(actualChildId);
+    else continuationPolicy.forget();
     // 早鸟监听是否已经把 restrict 落到了子代理首步之前：
     //   - 是 → 不再重复施加（restrict 是层追加，重复会叠两层 allow，语义虽然相同但台账会脏）；
     //   - 否 → 回退旧路径，用 receipt.childId 立刻补（宿主忽略了预绑 id / 事件没送达都在这里兜住）。
     const earlyError = early?.error?.();
     if (earlyError !== undefined) throw earlyError;
-    if (early?.applied?.() !== true) {
-      applyChildToolFilterDirectly(ctx, receipt.childId, spec.toolFilter, spec.degradeNotes);
-    }
+    const appliedFilter = early?.applied?.() === true
+      ? early.filter()
+      : applyChildToolFilterDirectly(ctx, actualChildId, spec.toolFilter, spec.degradeNotes);
+    // 普通 spawn 的兼容放行不等于已验证工具边界，尤其不能把施加失败的
+    // undefined 写成「原策略明确无裁剪」，让后续 strict 续作获得全量工具。
+    if (spec.toolFilter !== undefined && appliedFilter === undefined) continuationPolicy.forget();
+    else continuationPolicy.setFilter(appliedFilter);
   } catch (error) {
+    continuationPolicy.forget();
     // fail-closed：档位子代理的权限边界只由裁剪决定，裁剪没施加上就回收子运行并让派发失败，
     // 绝不放行（放行 = 子代理带着父组合的全量工具跑，只读代理也能写盘/跑 shell）。
-    try {
-      receipt?.dispose?.();
-    } catch {
-      /* 回收失败不掩盖原始错误 */
-    }
+    // 失败回收可能异步拒绝；同时消费 result，避免受拒派发留下无主 rejection。
+    void Promise.resolve(receipt?.result).catch(() => {});
+    void Promise.resolve().then(() => receipt?.dispose?.()).catch(() => {});
     routeObserver?.close();
     throw error;
   } finally {
     early?.dispose();
   }
+  // 不从启动时间倒数：即使旧任务运行超过 10 分钟，结算后仍有完整复用窗口。
+  void Promise.resolve(receipt.result).then(continuationPolicy.finish, continuationPolicy.finish);
   return {
     id: receipt.childId,
     result: receipt.result,
@@ -1582,6 +1651,7 @@ async function startSubagentRunOnce(
       try {
         await receipt.dispose();
       } finally {
+        continuationPolicy.finish();
         routeObserver?.close();
       }
     },

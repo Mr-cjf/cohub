@@ -1502,7 +1502,7 @@ await check("T5.3 stop 首败停 closing；同内容重试核实成功 → close
 
 group("T5-R 裁决已认领但后续动作失败：兜底回收可重试、可被到期收口（假时钟，不真 sleep）");
 
-await check("T5-R1 P5-a：stop 已认领但 close 失败 → 停在 closing 且已排兜底重试；重试成功 → closed、释放挂起 run 恰一次、同内容重放回成功回执且零新事件", async () => {
+await check("T5-R1 P5-a：stop 已认领但 close 失败 → 停在 closing 且已排兜底重试；重试成功 → closed 并 park、重放零新事件、TTL 到期释放挂起 run 恰一次", async () => {
   const rc = makeReclaimScheduler();
   const { hubBox, tasks, taskId, handoffId } = await linkedBox({ closeFailsTimes: 1 }, { handoffReclaimScheduler: rc.scheduler });
   const expiresAt = hubBox.hub.getRecord(handoffId).expiresAt;
@@ -1516,6 +1516,8 @@ await check("T5-R1 P5-a：stop 已认领但 close 失败 → 停在 closing 且�
   assert.strictEqual(first.handoffStage, "closing");
   assert.strictEqual(hubBox.calls.close.length, 1);
   const bgAfterFirst = tasks.events.length;
+  assert.strictEqual(hubBox.hub.getRecord(handoffId).phase, "closing", "未确认停止仍停在 closing");
+  assert.strictEqual(tasks.reg.get(taskId).reusable, undefined, "未确认停止不得 park");
   assert.strictEqual(released, 0, "未确认停止前不得释放挂起 run");
   // 主代理不重试：兜底已排程（首次退避 1000ms）
   assert.strictEqual(rc.pending().length, 1, "close 失败后必须排兜底回收（不能只靠主代理重试）");
@@ -1533,9 +1535,17 @@ await check("T5-R1 P5-a：stop 已认领但 close 失败 → 停在 closing 且�
   assert.strictEqual(wait.stage, "closed");
   assert.strictEqual(wait.verdict, "stop");
   assert.strictEqual(wait.partialSummary, "有界现场-兜底重试", "有界现场保留");
-  assert.strictEqual(released, 1, "兜底收口成功应释放挂起 run 恰一次");
+  const reusable: any = tasks.reg.get(taskId).reusable;
+  assert.ok(reusable, "兜底确认停止后应保留可复用窗口");
+  assert.strictEqual(reusable.available, true);
+  assert.strictEqual(reusable.handoffId, handoffId);
+  assert.strictEqual(reusable.childSessionId, "child-1");
+  assert.strictEqual(reusable.parkedAt, now);
+  assert.strictEqual(reusable.expiresAt, now + 600_000);
+  assert.strictEqual(released, 0, "兜底收口成功只 park，不立即 dispose 挂起 run");
   assert.strictEqual(tasks.events.length, bgAfterFirst, "兜底自愈不追加 background 控制事件（首发 accepted→rejected 保持唯一）");
-  assert.strictEqual(rc.pending().length, 0, "收口后不再排定时器");
+  assert.strictEqual(rc.pending().length, 1, "收口后取消兜底重试，仅保留 park TTL 定时器");
+  assert.strictEqual(rc.pending()[0].delayMs, 600_000);
   // 同内容重放：回成功回执（不再调 close 端口、零新事件）
   const bgN2 = tasks.events.length;
   const replay: any = await tasks.reg.steer({ taskId, actorSessionId: "owner-1", message: "", handoffId, verdict: "stop" });
@@ -1546,10 +1556,30 @@ await check("T5-R1 P5-a：stop 已认领但 close 失败 → 停在 closing 且�
   assert.strictEqual(replay.controlId, first.controlId);
   assert.strictEqual(hubBox.calls.close.length, 2, "已 closed 的重放不得再调 close 端口");
   assert.strictEqual(tasks.events.length, bgN2, "重放零新 background 事件");
-  assert.strictEqual(released, 1, "重复释放幂等：释放仍恰一次");
+  assert.strictEqual(released, 0, "重放不得释放已 park 的现场");
+  assert.deepStrictEqual(tasks.reg.get(taskId).reusable, reusable, "重放不重建或延长可复用窗口");
   releaseSuspendedRun(handoffId, "duplicate");
-  assert.strictEqual(released, 1, "释放登记表按 handoffId 一次性消费");
+  assert.strictEqual(released, 0, "句柄已转交 park，旧释放路径不得提前 dispose");
+  assert.strictEqual(rc.pending().length, 1, "重放不得增排 park 定时器");
+  now = reusable.expiresAt - 1;
+  assert.strictEqual(tasks.reg.get(taskId).reusable.available, true, "TTL 截止前仍可复用");
+  assert.strictEqual(released, 0);
+  now = reusable.expiresAt;
+  assert.strictEqual(tasks.reg.get(taskId).reusable.available, false, "TTL 截止时不再可复用");
+  assert.strictEqual(released, 0, "只读快照不触发释放");
+  const ttlJob = rc.pending()[0];
+  assert.strictEqual(await rc.runNext(), true);
+  assert.strictEqual(tasks.reg.get(taskId).reusable.releasedReason, "ttl-expired");
+  assert.strictEqual(released, 1, "TTL 到期释放挂起 run 恰一次");
+  ttlJob.callback();
+  releaseSuspendedRun(handoffId, "duplicate-after-ttl");
+  tasks.reg.dispose();
+  tasks.reg.dispose();
+  assert.strictEqual(released, 1, "重复 TTL 回调、旧释放路径及 dispose 均不得二次释放");
+  assert.strictEqual(hubBox.calls.close.length, 2, "TTL 释放不得再次调用 close 端口");
+  assert.strictEqual(tasks.events.length, bgN2, "TTL 与 dispose 不追加控制事件");
   assert.strictEqual(rc.pending().length, 0);
+  assert.strictEqual(await rc.runNext(), false);
   assertValidTaskEvents(tasks.events);
   assertNoTaskWarnings(tasks);
 });
@@ -1989,9 +2019,10 @@ await check("T8.1 suspendForHandoff：not-found / 空 actor 与非 owner unautho
 
 // ── T-ARC 台账回收与挂起 run 释放（第 3、4 项修复回归） ──
 
-group("T-ARC 台账回收与释放：continue 推进 resuming；bind 后收口 closed；stop closed 并释放挂起 run；到期清任务侧 handoffWait");
-await check("T-ARC1 stop 裁决：hub 记录 closed、任务侧等待阶段 closed、挂起 run 释放恰一次（幂等）", async () => {
-  const { hubBox, tasks, taskId, handoffId } = await linkedBox();
+group("T-ARC 台账回收与释放：continue 推进 resuming；bind 后收口 closed；stop closed 并 park 至 TTL/dispose；到期清任务侧 handoffWait");
+await check("T-ARC1 stop 裁决：hub 与任务侧等待 closed、挂起 run 可复用且不立即 dispose、registry dispose 释放恰一次（幂等）", async () => {
+  const rc = makeReclaimScheduler();
+  const { hubBox, tasks, taskId, handoffId } = await linkedBox({}, { handoffReclaimScheduler: rc.scheduler });
   await tasks.reg.suspendForHandoff({ taskId, actorSessionId: "owner-1", handoffId, partialSummary: "部分现场 A" });
   let released = 0;
   registerSuspendedRunRelease(handoffId, () => { released += 1; });
@@ -2003,9 +2034,37 @@ await check("T-ARC1 stop 裁决：hub 记录 closed、任务侧等待阶段 clos
   assert.strictEqual(rec.phase, "closed", "stop 裁决后 hub 记录必须 closed（可被 prune 回收）");
   assert.strictEqual(rec.closeReason, "主代理裁决停止");
   assert.strictEqual(tasks.reg.getHandoffWait(taskId).stage, "closed");
-  assert.strictEqual(released, 1, "stop 收口成功后必须释放挂起期间保留的 run");
+  const reusable: any = tasks.reg.get(taskId).reusable;
+  assert.ok(reusable, "stop 收口成功后必须保留挂起 run 的可复用窗口");
+  assert.strictEqual(reusable.available, true);
+  assert.strictEqual(reusable.handoffId, handoffId);
+  assert.strictEqual(reusable.childSessionId, "child-1");
+  assert.strictEqual(reusable.parkedAt, now);
+  assert.strictEqual(reusable.expiresAt, now + 600_000);
+  assert.strictEqual(released, 0, "stop 收口成功只 park，不立即 dispose 挂起 run");
+  assert.strictEqual(rc.pending().length, 1);
+  assert.strictEqual(rc.pending()[0].delayMs, 600_000);
   releaseSuspendedRun(handoffId, "again");
-  assert.strictEqual(released, 1, "重复释放幂等");
+  assert.strictEqual(released, 0, "旧释放登记表已 detach，不得误释放 park");
+  const bgN = tasks.events.length;
+  const replay: any = await tasks.reg.steer({ taskId, actorSessionId: "owner-1", message: "", handoffId, verdict: "stop" });
+  assert.deepStrictEqual(replay, res, "同内容重放仍回原成功回执");
+  assert.deepStrictEqual(tasks.reg.get(taskId).reusable, reusable, "重放不得延长可复用窗口");
+  assert.strictEqual(released, 0);
+  assert.strictEqual(hubBox.calls.close.length, 1, "重放不得重复 close");
+  assert.strictEqual(tasks.events.length, bgN, "重放零新事件");
+  assert.strictEqual(rc.pending().length, 1);
+  const ttlJob = rc.pending()[0];
+  tasks.reg.dispose();
+  assert.strictEqual(released, 1, "TTL 截止前 registry dispose 必须释放 park 恰一次");
+  assert.strictEqual(rc.pending().length, 0, "dispose 必须取消 TTL 定时器");
+  tasks.reg.dispose();
+  ttlJob.callback();
+  releaseSuspendedRun(handoffId, "again-after-dispose");
+  assert.strictEqual(released, 1, "重复 dispose、迟到 TTL 回调和旧释放路径均幂等");
+  assert.strictEqual(await rc.runNext(), false);
+  assertValidTaskEvents(tasks.events);
+  assertNoTaskWarnings(tasks);
 });
 await check("T-ARC2 continue：hub 推进 resuming → bindTakeover 成功 → closeHandoff(force) 收口 closed → 任务侧 closeHandoffWait 置 closed → release 释放恰一次", async () => {
   const { hubBox, tasks, taskId, handoffId } = await linkedBox();

@@ -46,6 +46,10 @@ import {
 import { COHUB_ROUTE_RECEIPTS_SERVICE, RouteReceiptLedger } from "./route-receipt.ts";
 // delegate_control 工具面（后台任务发现 / 查询 / 控制）：0.17.0 起默认常驻可用，无配置开关。
 import { installDelegateControlTool } from "./delegate-control.ts";
+import { CONTINUATION_EVENT_TYPES, createContinuationTracker } from "./background-continuation.ts";
+import { createContinuationService } from "./continuation-service.ts";
+import { prepareContinuationToolPolicy } from "./delegate.ts";
+import type { PreparedContinuationToolPolicy } from "./continuation-tool-policy.ts";
 import { createReviewCollector } from "./review-collector.ts";
 import { registerReviewCommand } from "./review-command.ts";
 import { registerModelConfigPanel } from "./dsh-go-model-config.ts";
@@ -56,7 +60,7 @@ import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
-import { COUNCIL_TIMEOUT_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
+import { COUNCIL_TIMEOUT_MS, DEFAULT_HANDOFF_REUSE_TTL_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   DEFAULT_BATCH_TASK_CHARS,
   DEFAULT_BATCH_TOTAL_CHARS,
@@ -373,6 +377,8 @@ const ScheduleConfig = z.object({
   maxParallelBatch: z.number().default(Number.POSITIVE_INFINITY),
   /** 单次执行单元墙钟预算（毫秒）；缺省取自共享常量 WALL_CLOCK_BUDGET_MS（本环境观测值，部署可调） */
   wallClockBudgetMs: z.number().default(WALL_CLOCK_BUDGET_MS),
+  /** stop 裁决确认停止后可复用窗口（park）的 TTL（毫秒）；缺省取自共享常量 DEFAULT_HANDOFF_REUSE_TTL_MS（10 分钟），0 = 不保留（立即释放旧现场） */
+  handoffReuseTtlMs: z.number().default(DEFAULT_HANDOFF_REUSE_TTL_MS),
 }).default({});
 
 /** P1-3（子代理结果预算）：契约保留 + 预算裁剪 + 落盘定位。
@@ -616,6 +622,92 @@ function readVolatile<T>(value: T | { get(): T }): T {
   return typeof holder?.get === "function" ? holder.get() : (value as T);
 }
 
+/** Host 接线入口；先同步订阅真实事件，再把 service 交给工具，避免 send 返回前的事件丢失。 */
+export function installContinuationRuntime(
+  ctx: any,
+  registry: BackgroundTasksService,
+  preparePolicy: typeof prepareContinuationToolPolicy = prepareContinuationToolPolicy,
+) {
+  const tracker = createContinuationTracker();
+  const lifetime = new AbortController();
+  const policies = new Map<string, Extract<PreparedContinuationToolPolicy, { ok: true }>>();
+  const unsubscribers: (() => void)[] = [];
+  let disposed = false;
+  const reject = (code: string, reason: string): never => { throw Object.assign(new Error(reason), { code }); };
+  // 只接受宿主注册表中的真实 live owner；不从 session 日志重建、不用临时对象冒充 sender。
+  const liveOwner = (id: string): any => {
+    const agents = ctx.reflect?.get?.("agents", false) ?? ctx.get?.("agents");
+    return typeof agents?.get === "function" ? agents.get(id) : undefined;
+  };
+  const service = createContinuationService<{ id: string }>({
+    registry,
+    tracker,
+    resolveLiveSender: liveOwner,
+    beforeSend: (_sender, request) => {
+      lifetime.signal.throwIfAborted();
+      const prepared = preparePolicy(ctx, request.childSessionId);
+      if (!prepared.ok) {
+        prepared.cleanup();
+        reject(prepared.code, prepared.reason);
+      } else {
+        // dispose 与 send 的 finally 都可能收口；监听只释放一次，且同步布防期间卸载也不泄漏。
+        let cleaned = false;
+        const policy = { ...prepared, cleanup() {
+          if (cleaned) return;
+          cleaned = true;
+          policies.delete(request.continuationId);
+          prepared.cleanup();
+        } };
+        if (disposed) {
+          policy.cleanup();
+          lifetime.signal.throwIfAborted();
+        }
+        policies.set(request.continuationId, policy);
+      }
+    },
+    send: async (sender, request) => {
+      const prepared = policies.get(request.continuationId);
+      try {
+        lifetime.signal.throwIfAborted();
+        if (!prepared) return reject("NOT_RESUMABLE", "缺少已布防的原工具策略，未发送");
+        if (liveOwner(request.ownerSessionId) !== sender) return reject("OWNER_UNAVAILABLE", "任务 owner 已不再是原 live sender，未发送");
+        const subagents = ctx.reflect?.get?.("subagents", false) ?? ctx.get?.("subagents");
+        if (typeof subagents?.sendMessage !== "function") return reject("CAPABILITY_UNAVAILABLE", "宿主未提供 sendMessage，未发送");
+        // signal 绑定插件生命周期，dispose 会实际取消尚未被 inbox 接受的投递，不是永不取消的哑 signal。
+        const messageId = await subagents.sendMessage(sender, request.childSessionId, [...request.message], { signal: lifetime.signal });
+        if (prepared.error() !== undefined || !prepared.applied()) {
+          return reject("NOT_RESUMABLE", "消息可能已投递，但无法确认原工具策略已施加；拒绝宣称续作成功");
+        }
+        return messageId;
+      } finally {
+        policies.delete(request.continuationId);
+        prepared?.cleanup();
+      }
+    },
+  });
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const off of unsubscribers.splice(0)) { try { off(); } catch { /* 继续释放其余订阅 */ } }
+    lifetime.abort(new Error("cohub continuation runtime disposed"));
+    for (const prepared of policies.values()) { try { prepared.cleanup(); } catch { /* 继续清理 */ } }
+    policies.clear();
+    service.dispose(); // service 拥有 tracker，统一清理记录、正文及全部计时器。
+  };
+  try {
+    for (const type of CONTINUATION_EVENT_TYPES) {
+      // 不 await、不转发异步队列，严格按 Host 原事件顺序送入 tracker。
+      const off = ctx.on(type, (payload: unknown) => { if (!disposed) service.observe(type, payload); });
+      if (typeof off !== "function") reject("CAPABILITY_UNAVAILABLE", "宿主未提供可解绑的续作事件订阅：" + type);
+      unsubscribers.push(off);
+    }
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return { service, dispose };
+}
+
 export function apply(ctx: any, config: any) {
   // dsh-go 原生模型配置面板：SettingsForms 是唯一生效配置源，面板不保存 storage 草稿。
   registerModelConfigPanel(ctx);
@@ -842,14 +934,19 @@ export function apply(ctx: any, config: any) {
   //   ctx.on('agent/pre-step', (payload, next) => Promise<PreStepDecision>)
   //   payload = { agent(活 Agent，agent.id 即子会话 id = childSessionId), messages, turn, step, signal, modelSelection }
   //   next = 下游链 / 宿主内置 enter 探针；未暂停时原样 `return next()`，不臆造 decision。
-  const buildBackgroundTasks = (withStepPause: boolean): BackgroundTasksService => createBackgroundTaskRegistry({
-    ctx,
-    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
-    // 批3：background/* 是独立事件族，交给 lifecycle 的独立消费面（on("background/…") / subscribeBackground）。
-    // 只做消费转发：不进 delegate/start|bind|end，不进 lifecycle.subscribe，不改任何派发/预算语义。
-    publish: (event) => { lifecycle.ingestBackgroundEvent(event); },
-    ...(withStepPause ? { stepPause: { enabled: true } } : {}),
-  });
+  const buildBackgroundTasks = (withStepPause: boolean): BackgroundTasksService => {
+    // stop 后可复用窗口 TTL：来自 schedule.handoffReuseTtlMs（volatile，缺省 DEFAULT_HANDOFF_REUSE_TTL_MS）。
+    const reuseTtl = readVolatile(config.schedule)?.handoffReuseTtlMs;
+    return createBackgroundTaskRegistry({
+      ctx,
+      ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+      // 批3：background/* 是独立事件族，交给 lifecycle 的独立消费面（on("background/…") / subscribeBackground）。
+      // 只做消费转发：不进 delegate/start|bind|end，不进 lifecycle.subscribe，不改任何派发/预算语义。
+      publish: (event) => { lifecycle.ingestBackgroundEvent(event); },
+      ...(withStepPause ? { stepPause: { enabled: true } } : {}),
+      ...(typeof reuseTtl === "number" && Number.isFinite(reuseTtl) ? { handoffReuseTtlMs: reuseTtl } : {}),
+    });
+  };
   const canRegisterPreStep = typeof (ctx as any).on === "function";
   let backgroundTasks: BackgroundTasksService = buildBackgroundTasks(canRegisterPreStep);
   let removePreStepPauseHook: (() => void) | undefined;
@@ -1027,10 +1124,17 @@ export function apply(ctx: any, config: any) {
   //    · 默认只对非子代理会话可见可用（roles.ts 的 deny 表同时裁掉子代理侧同名工具）。
   //    · 身份/授权取自 exec.agent（owner 或真实存活祖先），pause/resume 等能力门控统一在服务层。
   ctx.effect(() => {
-    const control = installDelegateControlTool(ctx, {
-      backgroundTasks,
-    });
-    return () => control.dispose();
+    const continuations = installContinuationRuntime(ctx, backgroundTasks);
+    try {
+      const control = installDelegateControlTool(ctx, {
+        backgroundTasks,
+        continuationService: continuations.service,
+      });
+      return () => { try { control.dispose(); } finally { continuations.dispose(); } };
+    } catch (error) {
+      continuations.dispose();
+      throw error;
+    }
   }, "cohub.delegateControl()");
 
   // ④d Graphify 图工具（默认关闭；开启后按子代理 preset 分权，见 src/graphify-tools.ts）

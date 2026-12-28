@@ -524,12 +524,16 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
     && source.includes("lifecycle.subscribeBackground((event) => { backgroundNotices.ingest(event); })"));
   check("S1：通知中继只做台账（创建时不传 deliver、插件内无 on 订阅方），并在源码注释里写明仅台账",
     source.includes("S1「仅台账」") && !/createBackgroundNoticeRelay\(\{[^}]*deliver\s*:/.test(source) && !/backgroundNotices\.on\(/.test(source));
-  check("批5：delegate_control 安装并随 dispose 释放",
-    source.includes("installDelegateControlTool(ctx, {")
-    && source.includes("return () => control.dispose();")
+  // continuation 与控制工具共用 effect；finally 保证工具释放抛错时仍清理续作运行时，且不吞工具错误。
+  const controlEffectBody = /ctx\.effect\(\(\) => \{\s+const continuations = installContinuationRuntime\(ctx, backgroundTasks\);([\s\S]*?)\}, "cohub\.delegateControl\(\)"\);/.exec(source)?.[1] ?? "";
+  check("批5：delegate_control 注入 continuation；dispose 先释放控制工具并在 finally 清理续作，安装失败也清理且重抛",
+    controlEffectBody.includes("const control = installDelegateControlTool(ctx, {")
+    && controlEffectBody.includes("continuationService: continuations.service,")
+    && controlEffectBody.includes("return () => { try { control.dispose(); } finally { continuations.dispose(); } };")
+    && /catch \(error\) \{\s+continuations\.dispose\(\);\s+throw error;/.test(controlEffectBody)
     && !source.includes("readEnabled: () => isDelegateControlEnabled")
     && !source.includes("isDelegateControlEnabled")
-    && !source.includes("config.delegateControl"));
+    && !source.includes("config.delegateControl"), controlEffectBody);
   check("0.17.0：delegate_control 安装不再传开关，Config 中已移除 delegateControl / delegateBackground 键",
     !/delegateControl\s*:/.test(source.slice(source.indexOf("export const Config"), source.indexOf("export { ScheduleConfig")))
     && !/delegateBackground\s*:/.test(source.slice(source.indexOf("export const Config"), source.indexOf("export { ScheduleConfig"))));
@@ -542,17 +546,19 @@ group("C. index.ts 接线：routeReceipts（a）+ 批2/3 后台/生命周期/通
   const readme = readFileSync(path.join(root, "README.md"), "utf8");
   const changelog = readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
   const batchSource = readFileSync(path.join(here, "../src/delegate_batch.ts"), "utf8");
-  check("B1：工具契约 / 提示词 / README 固定只后台、只公开 tasks；不要求 background、不自动查结果、不建议 wait:true",
+  check("B1：工具契约 / 提示词 / README 固定后台、必填 tasks、接手可选 fromHandoffId；不要求 background、不自动查结果、不建议 wait:true",
     batchSource.includes("固定后台、不提供前台内联模式")
     && batchSource.includes("旧参数或绕过 schema 传入均忽略并固定后台")
     && batchSource.includes("禁止定时轮询 / 反复 job_output / job_list / 睡眠空转")
     && !batchSource.includes("wait: true") && !batchSource.includes("自动查询") && !batchSource.includes("自动查结果")
-    && orchestratorMd.includes("公开只支持 `tasks`")
+    && orchestratorMd.includes("公开参数必填 `tasks`，交接新任务接手可另带顶层 `fromHandoffId`")
     && orchestratorMd.includes("提交即返回 `submitted` + 各自 `jobId`")
     && orchestratorMd.includes("通知已含结果/正文时直接采用，不重复读")
     && orchestratorMd.includes("**禁止**反复 `job_output` / `job_list`")
-    && orchestratorMd.includes("公开参数只传 `tasks`，不传 `background`")
+    && orchestratorMd.includes("顶层必传 `tasks`，交接新任务接手可带 `fromHandoffId`，不传 `background`")
+    && /fromHandoffId: \{\s+type: "string",\s+description: "可选，仅主代理裁决（continue\/redirect\/guide）后的接手重派使用/.test(batchSource)
     && readme.includes("`delegate_batch` 对外只公开 `tasks`：每个合法 task 各自注册 1 个独立后台 job")
+    && readme.includes("`tasks` 之外还有一个**可选顶层参数 `fromHandoffId`**")
     && readme.includes("移除 `background` 前台选项，只公开 `tasks`")
     && readme.includes("旧 `background` 参数（含 `false`）被忽略，不再有前台内联模式")
     && readme.includes("不建议 `wait: true`")
