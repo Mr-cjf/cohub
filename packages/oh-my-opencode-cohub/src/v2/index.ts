@@ -83,6 +83,8 @@ interface V2Context {
   event?: {
     subscribe: (options?: { types?: readonly string[] }) => AsyncIterable<{
       type?: string;
+      id?: string;
+      created?: number;
       location?: { directory?: string };
       data?: Record<string, unknown>;
     }>;
@@ -631,6 +633,16 @@ export function createV2Plugin(): V2PluginDefinition {
       // v2 **没有** `session.idle` 事件（实测 2.2.5 只有 session.execution.* /
       // session.step.* 等）；等价能力是 `session.hook('experimental.idle')`。
       // 这里两路都接：idle 走 hook（语义精确），其余生命周期事件走事件流。
+      const backgroundBusySessions = new Set<string>();
+      const markBackgroundBusy = (sessionID: string): void => {
+        backgroundBusySessions.delete(sessionID);
+        backgroundBusySessions.add(sessionID);
+        while (backgroundBusySessions.size > 256) {
+          const first = backgroundBusySessions.values().next();
+          if (first.done) break;
+          backgroundBusySessions.delete(first.value);
+        }
+      };
       if (hooks.event && ctx.event) {
         const handle = hooks.event;
         const stream = ctx.event.subscribe();
@@ -646,11 +658,28 @@ export function createV2Plugin(): V2PluginDefinition {
                 modelsReady = true;
                 await registerVariants();
               }
+              const evSessionID = typeof ev.data?.sessionID === 'string' ? ev.data.sessionID : undefined;
+              if (ev.type === 'session.deleted' && evSessionID) {
+                backgroundBusySessions.delete(evSessionID);
+              }
+              if (ev.type === 'session.execution.succeeded' && evSessionID) {
+                // idle hook 报告 background 非空（后代仍在跑）后，本轮 execution.succeeded
+                // 仅代表当前轮结束，不能当作整个子任务完成；忽略其 idle 映射。
+                // blocker 仅消费当前这个 succeeded（一次性），避免缺少下一次空 idle 时永久阻挡。
+                const blocked = backgroundBusySessions.delete(evSessionID);
+                const rawBg = ev.data?.background;
+                const hasBackground = (Array.isArray(rawBg) && rawBg.length > 0) || rawBg === true;
+                if (blocked || hasBackground) {
+                  diag(`skip execution.succeeded with background session=${evSessionID}`);
+                  continue;
+                }
+              }
               const mapped = mapEventType(ev.type ?? '');
               if (!mapped) continue;
               const v1Event = toV1Event({
                 type: mapped,
                 data: ev.data,
+                created: ev.created,
               });
               // 类型被映射过时要让 v1 侧看到原始语义
               if (mapped !== ev.type) {
@@ -673,9 +702,17 @@ export function createV2Plugin(): V2PluginDefinition {
       if (hooks.event && ctx.session) {
         const handle = hooks.event;
         await ctx.session.hook('experimental.idle', async (raw) => {
-          const e = raw as { sessionID?: string; background?: unknown[] };
+          const e = raw as { sessionID?: string; background?: unknown };
           if (typeof e.sessionID !== 'string') return;
-          diag(`idle hook session=${e.sessionID} background=${e.background?.length ?? 0}`);
+          const backgroundCount = Array.isArray(e.background) ? e.background.length : 0;
+          diag(`idle hook session=${e.sessionID} background=${backgroundCount}`);
+          // 非空 background 表示后代仍在运行：本轮尚未整体结束，不触发任务收尾；
+          // 记录 busy 以防随后的 execution.succeeded 误结算。
+          if (backgroundCount > 0 || e.background === true) {
+            markBackgroundBusy(e.sessionID);
+            return;
+          }
+          backgroundBusySessions.delete(e.sessionID);
           await handle({
             event: {
               type: 'session.idle',

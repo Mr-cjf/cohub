@@ -12,6 +12,8 @@ export interface V2Event {
   type?: string;
   data?: Record<string, unknown>;
   properties?: Record<string, unknown>;
+  id?: unknown;
+  created?: unknown;
 }
 
 /**
@@ -31,6 +33,9 @@ export function toV1Event(event: V2Event): { type: string; properties?: Record<s
   }
 
   const properties: Record<string, unknown> = { ...data };
+
+  // 透传 v2 事件时间，供 v1 侧对旧轮事件做新鲜度守卫（不改写宿主 data）。
+  if (typeof event.created === 'number' && Number.isFinite(event.created)) properties.eventCreated = event.created;
 
   // v1 侧用 `properties.info.id` / `properties.sessionID` 两种路径取会话标识，
   // v2 的 data.sessionID 是权威来源，两个位置都补齐以免提取逻辑落空。
@@ -74,6 +79,12 @@ export function mapEventType(type: string): string | undefined {
       return 'session.deleted';
     case 'session.status':
       return 'session.status';
+    // 2.7+ 原生子代理任务的结构化终态事件（直接幂等落账，不依赖消息可见）
+    case 'experimental.job.updated':
+      return 'experimental.job.updated';
+    // pre-2.7 执行成功信号：复用 v1 idle 的终态消息证据核验路径
+    case 'session.execution.succeeded':
+      return 'session.idle';
     // v2 的重试事件承载 attempt/at，v1 侧按 session.status(retry) 观测
     case 'session.retry.scheduled':
       return 'session.status';
@@ -81,6 +92,8 @@ export function mapEventType(type: string): string | undefined {
     case 'session.execution.failed':
     case 'session.step.failed':
       return 'session.error';
+    // 注意：session.execution.interrupted 不映射（尤其 reason=shutdown 需保留任务供恢复），
+    // 不凭中断事件直接标 cancelled；终态交给 idle 证据 / job.updated / session.deleted。
     default:
       return undefined;
   }
