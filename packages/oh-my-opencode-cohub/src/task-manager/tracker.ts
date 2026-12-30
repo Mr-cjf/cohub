@@ -159,6 +159,7 @@ export class TaskTracker {
     const agent = args.subagent_type ?? 'unknown';
     const alias = this.alias(agent);
     const label = typeof args.description === 'string' && args.description ? args.description : alias;
+    const now = Date.now();
 
     const job: JobRecord = {
       alias,
@@ -170,7 +171,8 @@ export class TaskTracker {
       status: 'running',
       background: args.background ?? false,
       terminalReconciled: false,
-      createdAt: Date.now(),
+      createdAt: now,
+      registeredAt: now,
     };
     if (callID) job.callID = callID;
 
@@ -205,6 +207,8 @@ export class TaskTracker {
     if (oldKey && this.callIndex.get(oldKey) === job.alias) this.callIndex.delete(oldKey);
     job.callID = newCallID;
     this.callIndex.set(this.callKey(parentSessionId, newCallID), job.alias);
+    // 保留首次注册时间作为原生事件代次下界，仅重置终态消息新鲜度边界 createdAt
+    job.registeredAt ??= job.createdAt;
     job.createdAt = Date.now();
     job.background = true;
     this._currentParentSessionId = parentSessionId;
