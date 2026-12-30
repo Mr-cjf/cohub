@@ -373,6 +373,8 @@ export interface DelegateConfig {
   /** 批4 入口瘦身恢复开关（index.ts 透传 nativeTakeover 归一值；settings 现读优先、config 兜底）。
    *  缺省 → 三键全 false = 原生能力接管：cohub 的 todo-nudge 等自有入口默认停用，避免双提醒。 */
   nativeTakeover?: unknown;
+  /** DSH Agent Teams 共享任务桥接（index.ts 注入；缺省 = 不创建共享任务，行为与接线前一致）。 */
+  teamTasks?: import("./team-tasks.ts").DelegateTeamTasksBridge;
 }
 
 /**

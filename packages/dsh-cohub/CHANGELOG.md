@@ -2,6 +2,18 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.29.0] - 2026-12-30
+
+### 新增
+
+- CoHub 纯调度主代理自动接入 DSH Agent Teams：`co-orchestrator` 与团队预设的纯调度队长在根会话创建、切回该预设或插件加载扫描存量会话时自动开启 Team 模式（仅当宿主提供 `agentTeams` 服务；用户手动关闭后不因模式变化重开）。
+- `delegate_batch` 每个成功进入后台的任务自动创建一条 DSH 共享任务：标题 `[CoHub] <角色名> · <taskId>`，描述包含角色、任务 id、批次 id 与任务书；子代理绑定后改派为负责人并转为 `in_progress`，提示词末尾附共享任务协作与汇报指引；任务成功结算时自动 `completed`，失败、取消或超时释放回 `pending` 并追加原因，存在未完成依赖时保持 `pending` 并注明；后台任务提交失败时删除刚创建的草稿任务。
+- 共享任务桥接为可选能力：通过服务探测接入，不新增 peer 依赖；宿主缺少 Agent Teams、Team 未开启、创建失败或版本冲突时静默降级，不阻塞 CoHub 原有派发与结算。新增 `test/team-tasks.ts` 覆盖任务文案、创建降级、绑定改派、完成/失败/取消/超时、CAS 重试、依赖阻塞与 `delegate_batch` 接线。
+
+### 变更
+
+- README 增加「DSH 共享任务（Agent Teams）」说明，区分宿主共享任务板与 CoHub 原有的 Timeline / Todo 任务面板。
+
 ## [0.28.0] - 2026-12-30
 
 ### 新增

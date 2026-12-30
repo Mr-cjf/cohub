@@ -99,6 +99,7 @@ import { evaluateInheritanceGate } from "./delegate-preset-gate.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import { validateTaskScope } from "./granularity.ts";
 import { nextOfficeDispatchId, resolveActivationModel, resolveOfficeRootSessionId } from "./delegate.ts";
+import { appendSharedTaskGuidance, buildSharedTaskDescription, buildSharedTaskSubject, type TeamTaskRef } from "./team-tasks.ts";
 
 /**
  * 降级提示里回显 taskId 的字符上限。
@@ -1896,6 +1897,23 @@ export function createDelegateBatchTool(
         }
       }
 
+      // ── DSH Agent Teams 共享任务：仅在 Team 已开启且创建成功时生效；任何失败静默降级 ──
+      // 创建点放在所有前置校验与接手校验之后、jobs.start 之前，确保只为真正要提交的任务建共享任务。
+      let sharedTask: TeamTaskRef | undefined;
+      const teamTasks = config.teamTasks;
+      if (teamTasks !== undefined) {
+        try {
+          sharedTask = await teamTasks.create(parent, {
+            subject: buildSharedTaskSubject(skill.name, taskId),
+            description: buildSharedTaskDescription({ skillName: skill.name, taskId, prompt: task.prompt, batchId: bgBatchId }),
+          });
+        } catch { sharedTask = undefined; }
+      }
+      const promptForRun = sharedTask === undefined
+        ? buildPrompt
+        : (rewriteNote?: string, handoffContext?: string): string =>
+          appendSharedTaskGuidance(buildPrompt(rewriteNote, handoffContext), sharedTask.id);
+
       let jobId: string | undefined;
       try {
         const startJob = (ownerValue: any) => jobs.start({
@@ -1999,7 +2017,7 @@ export function createDelegateBatchTool(
             // 整项生命周期（截止 / 取消 / 启动 / 结果 / strict 重写）都在 runBackgroundTask 内闭环
             const body = runBackgroundTask({
               cancelAc: innerCancelAc, taskId, skillName: skill.name, skillTag, route,
-              buildPrompt, outputContract, taskNotes,
+              buildPrompt: promptForRun, outputContract, taskNotes,
               ...(takeoverHandoffContext === undefined ? {} : { handoffContext: takeoverHandoffContext }),
               toolFilter, agentPreset, parentComposition, taskTier, wallClockBudgetMs, budget, parent, exec,
               // P6（办公室）：后台 job 的每次真实派发同样上报（同一套 dispatchId / attempt / 终态语义）
@@ -2014,6 +2032,9 @@ export function createDelegateBatchTool(
               onAttemptBound: (binding: BackgroundAttemptBinding) => {
                 if (typeof binding.childSessionId === "string" && binding.childSessionId.length > 0) {
                   lastChildSessionId = binding.childSessionId;
+                  if (sharedTask !== undefined && teamTasks !== undefined) {
+                    try { teamTasks.onBound(parent, sharedTask.id, binding.childSessionId); } catch { /* 共享任务桥接失败不影响派发 */ }
+                  }
                 }
                 lastAttemptNo = binding.attempt;
                 lastDispatchId = binding.dispatchId;
@@ -2126,6 +2147,17 @@ export function createDelegateBatchTool(
               } finally {
                 pendingFullResult = undefined;
               }
+              if (sharedTask !== undefined && teamTasks !== undefined) {
+                try {
+                  const outcomeStatus = settled?.status === "completed" ? "completed"
+                    : settled?.status === "killed" ? "killed"
+                    : (settled?.status === "timeout" || bgTimeoutHint) ? "timeout" : "failed";
+                  teamTasks.onSettled(parent, sharedTask.id, {
+                    status: outcomeStatus,
+                    ...(typeof settled?.detail === "string" ? { detail: settled.detail } : {}),
+                  });
+                } catch { /* 共享任务桥接失败不影响结算 */ }
+              }
               return settled;
             });
             return {
@@ -2174,6 +2206,9 @@ export function createDelegateBatchTool(
         }
         // 批2：未提交（无 jobId）→ 丢弃控制表草稿，不发布 task-created / 不保留孤儿 entry。
         backgroundTasks.discardTask(bgTask.taskId, "start-failed");
+        if (sharedTask !== undefined && teamTasks !== undefined) {
+          try { teamTasks.discard(parent, sharedTask.id); } catch { /* 忽略 */ }
+        }
         const reason = "后台 job 启动失败：" + describeJobStartError(error);
         ctx.logger?.warn?.("[cohub background-batch] task \"" + taskId + "\"：" + reason);
         pushBatchEvent(taskEvents, { taskId, phase: "job-error", at: Date.now(), detail: reason });
@@ -2203,6 +2238,9 @@ export function createDelegateBatchTool(
           } catch { /* 忽略 */ }
         }
         backgroundTasks.discardTask(bgTask.taskId, "missing-job-id");
+        if (sharedTask !== undefined && teamTasks !== undefined) {
+          try { teamTasks.discard(parent, sharedTask.id); } catch { /* 忽略 */ }
+        }
         const reason = "jobs.start 未返回 jobId，本任务未提交";
         ctx.logger?.warn?.("[cohub background-batch] task \"" + taskId + "\"：" + reason);
         pushBatchEvent(taskEvents, { taskId, phase: "job-error", at: Date.now(), detail: reason });

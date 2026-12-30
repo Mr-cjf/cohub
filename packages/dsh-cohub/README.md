@@ -1,9 +1,9 @@
 # dsh-cohub
 
-> 本文对应 v0.28.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.29.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
-把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
+把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
 
 ## 后台结果与等待方式
 
@@ -118,7 +118,7 @@ dsh-go 原生界面可从插件设置中的「CoHub 模型配置」、全部功�
 - 任务返回后，队长逐项核对回执，继续处理未完成的工作。子代理继承当前模型时，若模型目录明确不支持探索角色默认的 `low`，则沿用父会话的推理设置。
 - 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
 - 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用。CoHub 的委派返回提醒与收尾闸门是**可选的恢复入口**：只有 `nativeTakeover.todoReminder: true` 才启用（默认 `false`，由原生提醒接管）；启用后优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
-- 子代理向主代理汇报结果，主代理负责更新共享任务。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化；`src/todo-nudge.ts`（委派返回后提醒回写）与 `src/todo-gate.ts`（turn-stopping 收尾门禁，仅 Todo 面板且残留 `in_progress` 时）仅在 `nativeTakeover.todoReminder: true` 时生效，默认停用。
+- 子代理向主代理汇报结果，主代理负责更新任务面板。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化；`src/todo-nudge.ts`（委派返回后提醒回写）与 `src/todo-gate.ts`（turn-stopping 收尾门禁，仅 Todo 面板且残留 `in_progress` 时）仅在 `nativeTakeover.todoReminder: true` 时生效，默认停用。
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
@@ -210,6 +210,15 @@ co-editor（事实/逻辑/标点审校，只读）
 1. 主会话中让模型加载 co-orchestrator 技能（skill 工具）
 2. 按提示词流程：信息收集（`delegate_batch` 同批并行委派）→ co-planner 方案 → 审核 → 执行 → 验证
 3. 子代理统一通过 `delegate_batch` 委派（单任务也用它，固定后台提交）；后台任务按需用完成通知 / `job_output` / `delegate_control` 查看状态、读取结果，或暂停、恢复、取消、改方向。
+
+### DSH 共享任务（Agent Teams）
+
+宿主提供 Agent Teams（DSH `0.4.0-rc.2` 起内置）时，CoHub 会把纯调度会话和 `delegate_batch` 派发自动接入 DSH 共享任务板。它与 CoHub 原有的 Timeline / Todo 任务面板相互独立，也不替代宿主提供的 `team_task_*` 工具。
+
+- **自动开启 Team 模式**：CoHub 的纯调度主代理（`co-orchestrator` 以及团队预设的纯调度队长）在根会话创建、切回该预设，或插件加载后扫描存量根会话时，会自动开启 Team 模式，让 `team_task_*` 工具与 `team:policy` 指引出现；子代理会话与非纯调度预设不受影响。Team 模式仍由宿主管理：用户手动关闭后，CoHub 不会因模式切换强行重开，只有再次新建会话或切换纯调度预设时才按上述规则开启。
+- **派发自动登记**：`delegate_batch` 中每个通过校验、准备提交的任务会先创建一条共享任务，标题为 `[CoHub] <角色名> · <taskId>`，描述包含角色、任务 id、批次 id 与原任务书 `prompt`；内容超长按宿主上限截断。初始任务为未分配的 `pending`，不自动设置 `blocked_by` / `write_scopes`，需要时可由主代理或子代理用 `team_task_update` 维护。
+- **负责人与状态同步**：子代理启动并绑定到任务后，共享任务自动改派给该子代理并进入 `in_progress`，子代理提示词末尾会附上共享任务 id 与 `team_task_get` / `team_task_update` 协作指引。委派成功结算时任务自动标记 `completed`；失败、取消或超时则释放回 `pending`，并在描述末尾追加原因（过长截断）。若任务因未完成依赖无法认领或完成，则保持 `pending` 并追加说明。任务未能提交时，刚创建的空任务会被尽力删除。
+- **降级边界**：宿主没有 Agent Teams 服务、当前调用方未开启 Team 或创建失败时，`delegate_batch` 不创建共享任务，照常派发；共享任务的创建与更新属于旁路，失败只记告警，不阻塞提交和结算。
 
 ### 超时交接与裁决通道（超时不再直接终止）
 
@@ -517,6 +526,7 @@ graphify:
 
 宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3` 和 `^3.19.0 || 3.20.2-alpha.3`（各自保留原范围，额外仅接受所列精确 alpha 版本）。
 本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0-rc.2` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验。
+Agent Teams 共享任务通过可选服务探测接入，不新增 peer 依赖；宿主缺少 `agentTeams` 服务（`@deepseek-ai/dsh-agent-team`）时自动降级为不创建共享任务，CoHub 原有派发与提示词保持不变。
 注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
 - **0.1 的 settings namespace 机制已移除**：`installSettingsSection` / `settingsNamespace` 在
@@ -680,6 +690,7 @@ src/
   preset-install.ts     内置 preset 安装/升级台账（未改动则更新、用户改动则跳过、孤儿清理）
   delegate.ts           委派内核（createDelegateTool 仅内部/测试用）+ StallWatchdog
   delegate_batch.ts     delegate_batch 批量并行派发工具
+  team-tasks.ts         DSH Agent Teams 共享任务桥接与纯调度主代理 Team 自动开启
   council.ts            多模型共识（council_session 工具）
   env-contract.ts       注入子代理的执行器环境契约文本（含「工具批处理」通用原则）
   env-signatures.ts     环境契约持久化（EnvSignatureLearner + 缓存）
@@ -698,6 +709,7 @@ test/
   unit.ts               基础集成
   client-runtime-0.2.ts 设置页渲染 / 写回契约 + 原生恢复开关异步时序
   delegate-p1.ts        P1 环境契约注入 + 重试 + 模型回退
+  team-tasks.ts         Agent Teams 共享任务桥接、自动开启 Team 与 delegate_batch 接线
   stall-p3.ts           停滞检测
   schedule-p3.ts        调度参数
   env-sig-p3.ts         环境契约持久化

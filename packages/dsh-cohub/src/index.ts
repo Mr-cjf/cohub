@@ -59,6 +59,7 @@ import { registerTodoGate } from "./todo-gate.ts";
 import { resolveNativeTakeover } from "./native-takeover.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
+import { createTeamTasksBridge, installAgentTeamsAutoEnable } from "./team-tasks.ts";
 import { installCompactConfirmation } from "./compact-confirmation.ts";
 import { COUNCIL_TIMEOUT_MS, DEFAULT_HANDOFF_REUSE_TTL_MS, WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
@@ -1104,6 +1105,8 @@ export function apply(ctx: any, config: any) {
   if (!subagentsService) {
     throw new Error("cohub: delegate_batch tool requires the subagents service (@deepseek-ai/dsh-subagent)");
   }
+  // DSH Agent Teams 共享任务桥接：探测式读取可选服务 agentTeams；缺失/旧宿主一律自动降级为无共享任务。
+  const teamTasks = createTeamTasksBridge(ctx);
   // ④c delegate_batch 工具（批量并行委派：0.16.0 起唯一派发入口，单任务用 tasks 单元素）：
   //    一次调用并行启动多个子代理；复用 delegate.ts 的共享实现（skill 匹配、路由、契约注入），
   //    跳过 stalled 和重试。
@@ -1124,6 +1127,8 @@ export function apply(ctx: any, config: any) {
     backgroundTasks,
     // 整合接线 a：路由回执台账（同上；后台项带 taskId+attempt+dispatchId，前台项带 dispatchId+attempt）。
     routeReceipts,
+    // DSH Agent Teams：每个后台委派任务自动登记为共享任务，并随子代理绑定/结算更新状态。
+    teamTasks,
   }, () => currentSettings()));
 
   // ④c2 delegate_control 控制面：后台任务的发现 / 查询 / 控制工具（0.17.0 起默认常驻可用，无配置开关）。
@@ -1258,6 +1263,13 @@ export function apply(ctx: any, config: any) {
     customRoles: readVolatile(config.customRoles),
     roleOverrides: readVolatile(config.roleOverrides),
   })), "cohub.leadToolGuard()");
+  // CoHub 纯调度主代理自动开启 DSH Agent Teams 共享任务板（Team 模式）；
+  // 仅创建/切入主代理 preset 时触发，用户手动关闭后不强行重开；服务缺失时 no-op。
+  ctx.effect(() => installAgentTeamsAutoEnable(ctx, () => ({
+    teams: readVolatile(config.teams),
+    customRoles: readVolatile(config.customRoles),
+    roleOverrides: readVolatile(config.roleOverrides),
+  })), "cohub.agentTeamsAutoEnable()");
 
   // ⑨ `/cohub-review` 命令（零 turn、不经过模型）：立即返回，异步跑一次 LLM 分析生成 MD 报告。
   //    局部注入：commands + sessionQuery 两者都就绪时才挂命令；缺任一则不挂，
