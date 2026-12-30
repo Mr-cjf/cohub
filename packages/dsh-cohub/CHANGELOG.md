@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.26.0] - 2026-12-30
+
+### 变更
+
+- **DSH 0.4.0-rc.2 兼容适配。** `engines.dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1` 基础上额外仅接受精确版本 `0.4.0-rc.2`（`0.4.0-rc.3`、`0.4.0` 等仍在范围之外）；`@deepseek-ai/cordis` / `@deepseek-ai/schemastery` 范围不变；本地 dev 依赖仍为 `0.2.2-rc.1`。`package-lock.json` 根 `engines` / `peerDependencies` / `devDependencies` 同步更新。此前已发布的 `0.25.0` 不包含这些改动。
+- 兼容矩阵测试在 `accepted` 中加入 `0.4.0-rc.2`、在 `rejected` 中将 `0.4.0-rc.2` 替换为 `0.4.0-rc.3`；README 同步补充 `0.4.0-rc.2` 兼容范围与配套的 `dsh-cohub-office@0.3.0`。
+
 ## [0.25.0] - 2026-12-28
 
 ### 新增
