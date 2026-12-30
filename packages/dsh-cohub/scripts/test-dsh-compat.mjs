@@ -181,7 +181,7 @@ const presetReferences = new Map();
 for (const file of presetReferenceFiles) {
   const text = readFileSync(file, "utf8");
   const pattern = file === teamPresetsSource
-    ? /\bname:\s*["'](@deepseek-ai\/dsh-[a-z0-9-]+)["']/g
+    ? /\bname:\s*["']?(@deepseek-ai\/dsh-[a-z0-9-]+)["']?/g
     : /^[ \t]*(?:-[ \t]+)?name:[ \t]*['"]?(@deepseek-ai\/dsh-[a-z0-9-]+)['"]?[ \t]*(?:#.*)?\r?$/gm;
   for (const match of text.matchAll(pattern)) {
     if (!presetReferences.has(match[1])) presetReferences.set(match[1], file);

@@ -42,7 +42,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 桌面版在插件管理中安装或更新 `dsh-cohub`。如果升级到 DSH `0.3.0-rc.2` 后只剩内置预设，请将插件更新到 `0.13.36` 或更高的兼容版本，按宿主提示重新加载。
 
-如果升级到 DSH `0.3.0-rc.3` 及以上后预设卡片显示加载失败（`workflow-ptc` / `tool-workflow` / `tool-ralph` 为 `never started`），请将插件更新到 `0.26.1` 或更高版本；旧版预设引用了这些宿主已移除的插件。升级后首次启动会就地清理已安装 preset 组合里残留的退役插件行与 `workflowEngine` 隔离，并保留其它本地自定义内容；若仍失败，可删除或还原本机 `~/.dsh/.agent-presets/` 下对应的 `agent.cordis.yml`。
+如果升级到 DSH `0.3.0-rc.3` 及以上后预设卡片显示加载失败（`workflow-ptc` / `tool-workflow` / `tool-ralph` 为 `never started`），请将插件更新到 `0.26.1` 或更高版本；旧版预设引用了这些宿主已移除的插件。升级后首次启动会就地清理已安装 preset 组合里残留的退役插件行与 `workflowEngine` 隔离，并保留其它本地自定义内容；未纳入安装台账的自建或旧目录不会被自动改动。若仍失败，可删除或还原本机 `~/.dsh/.agent-presets/` 下对应的 `agent.cordis.yml`。
 
 Web 版使用以下命令安装。
 

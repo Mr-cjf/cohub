@@ -704,7 +704,17 @@ function collectRetiredReferenceCleanup(
         if (field) {
           const siblings = childRanges(lines, isolate).filter((item) => item.start !== field.line);
           deletions.push({ start: field.line, end: field.end });
-          if (siblings.length === 0) deletions.push({ start: isolate.line, end: isolate.line + 1 });
+          if (siblings.length === 0) {
+            const raw = lines[isolate.line]!;
+            const comment = isolate.value.trim();
+            if (comment.startsWith("#")) {
+              // 块式 isolate 头部的行尾注释转成独立注释行，不随 isolate 键一起删除。
+              const indent = /^[ \t]*/.exec(raw)![0];
+              replacements.set(isolate.line, indent + comment + (raw.endsWith("\r") ? "\r" : ""));
+            } else {
+              deletions.push({ start: isolate.line, end: isolate.line + 1 });
+            }
+          }
         }
       } else {
         const mapText = scalar(isolate);
@@ -714,8 +724,18 @@ function collectRetiredReferenceCleanup(
             const raw = lines[isolate.line]!;
             const at = raw.lastIndexOf(mapText);
             if (at >= 0) {
-              if (next.text === "") deletions.push({ start: isolate.line, end: isolate.line + 1 });
-              else replacements.set(isolate.line, raw.slice(0, at) + next.text + raw.slice(at + mapText.length));
+              if (next.text === "") {
+                const comment = raw.slice(at + mapText.length).trim();
+                if (comment.startsWith("#")) {
+                  // 单行 flow map 清空后保留行尾注释（缩进不变），仅在无注释时删除整行。
+                  const indent = /^[ \t]*/.exec(raw)![0];
+                  replacements.set(isolate.line, indent + comment + (raw.endsWith("\r") ? "\r" : ""));
+                } else {
+                  deletions.push({ start: isolate.line, end: isolate.line + 1 });
+                }
+              } else {
+                replacements.set(isolate.line, raw.slice(0, at) + next.text + raw.slice(at + mapText.length));
+              }
             }
           }
         }

@@ -92,7 +92,7 @@ for (const name of presetNames) {
   check("能解析出顶层条目", rows.length > 0);
   check("不含制表符缩进（YAML 非法）", !/^\t/m.test(text));
   check("不引用 DSH 0.3.0-rc.3 已退役的 workflow / ralph 插件包",
-    !/@deepseek-ai\/dsh-(?:workflow-ptc|tool-workflow|tool-ralph)\b/.test(text));
+    !/@deepseek-ai\/dsh-(?:workflow-ptc|tool-workflow|tool-ralph|client-ui-workflow-run)\b/.test(text));
   check("不声明已退役的 workflowEngine 隔离", !/^\s*workflowEngine\s*:/m.test(text));
 
   const byId = new Map(rows.map((r) => [r.id, r.block]));
@@ -164,7 +164,7 @@ for (const name of presetNames) {
       const fs = byId.get("tool-fs") ?? "";
       check("只读 preset 的 tool-fs 关闭 write/edit", /write:\s*false/.test(fs) && /edit:\s*false/.test(fs));
     }
-    for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-workflow"]) {
+    for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork"]) {
       check(`子代理 preset 不挂 ${id}`, !byId.has(id));
     }
   }

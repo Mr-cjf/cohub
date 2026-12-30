@@ -73,7 +73,38 @@ test("只移除退役插件行、空群组与 workflowEngine，保留块标量�
 
   const crlf = removeRetiredPluginReferencesInText(legacyComposition.replace(/\n/g, "\r\n"));
   assert.equal(crlf.changed, true);
-  assert.ok(!/[^\r]\n/.test(crlf.text), "迁移保留 CRLF 换行");
+  assert.equal(crlf.text, first.text.replace(/\n/g, "\r\n"), "迁移保留 CRLF 换行");
+});
+
+test("删除 isolate 行时保留行尾注释并保持 CRLF", () => {
+  const input = [
+    "- id: flow",
+    "  name: cordis:group",
+    "  group: true",
+    "  isolate: { workflowEngine: true } # keep flow note",
+    "  config:",
+    "    - id: keep-flow",
+    "      name: '@deepseek-ai/dsh-tool-todo'",
+    "- id: block",
+    "  name: cordis:group",
+    "  group: true",
+    "  isolate: # keep block note",
+    "    workflowEngine: true",
+    "  config:",
+    "    - id: keep-block",
+    "      name: '@deepseek-ai/dsh-tool-todo'",
+    "",
+  ].join("\r\n");
+  const result = removeRetiredPluginReferencesInText(input);
+  assert.equal(result.changed, true);
+  assert.ok(result.text.includes("# keep flow note"));
+  assert.ok(result.text.includes("# keep block note"));
+  assert.ok(!result.text.includes("workflowEngine"));
+  assert.ok(!/(^|[^\r])\n/.test(result.text), "无裸 LF");
+  assert.ok(!/\r(?!\n)/.test(result.text), "无裸 CR");
+  const parsed = YAML.parse(result.text) as CompositionRow[];
+  assert.deepEqual(parsed.map((row) => row.id), ["flow", "block"]);
+  assert.ok(parsed.every((row) => row.isolate === undefined));
 });
 
 test("升级时迁移用户改过的已安装组合，保留其它自定义内容且不碰未纳管目录", (t) => {
