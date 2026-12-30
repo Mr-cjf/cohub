@@ -42,7 +42,11 @@ export interface CouncillorConfig {
 
 /** council 工具运行时配置 */
 export interface CouncilRuntimeConfig {
-  councillors: CouncillorConfig[];
+  /**
+   * 每次调用时取当前 councillors 快照（来自 volatile Config，设置页保存后下一调用即生效）。
+   * 不缓存数组引用；一次 execute 内只读取一次，保证本次会议的配置稳定。
+   */
+  getCouncillors: () => readonly CouncillorConfig[];
   councilTimeoutMs: number;
   councilProvider: string;
   /**
@@ -54,6 +58,36 @@ export interface CouncilRuntimeConfig {
   parentSnapshot?: () => DispatchOnlySnapshot;
 }
 
+/** 去空白并校验单次会议的 councillors 快照；不合法时在发起任何模型请求前失败。 */
+function validateCouncillors(raw: readonly CouncillorConfig[]): CouncillorConfig[] {
+  if (raw.length === 0) {
+    throw new Error("council_session: 尚未配置 councillor。请到 设置 → CoHub 代理 → 多模型共识 添加至少两个模型后重试。");
+  }
+  const seen = new Set<string>();
+  const normalized: CouncillorConfig[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i] ?? ({} as CouncillorConfig);
+    const name = typeof c.name === "string" ? c.name.trim() : "";
+    const provider = typeof c.provider === "string" ? c.provider.trim() : "";
+    const model = typeof c.model === "string" ? c.model.trim() : "";
+    const row = `第 ${i + 1} 个 councillor`;
+    if (!name || !provider || !model) {
+      throw new Error(`council_session: ${row} 缺少名称、provider 或 model。请到 设置 → CoHub 代理 → 多模型共识 补全配置。`);
+    }
+    if (seen.has(name)) {
+      throw new Error(`council_session: ${row} 的名称「${name}」重复。请到 设置 → CoHub 代理 → 多模型共识 使用唯一名称。`);
+    }
+    seen.add(name);
+    normalized.push({
+      name,
+      provider,
+      model,
+      ...(typeof c.prompt === "string" ? { prompt: c.prompt } : {}),
+    });
+  }
+  return normalized;
+}
+
 /**
  * 创建 council_session 工具。
  * 并行调用 ctx.subagents.startActivation()（实际路径 startSubagentRun → startActivation），
@@ -63,7 +97,7 @@ export interface CouncilRuntimeConfig {
 export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
   return defineTool({
     name: "council_session",
-    description: "启动多模型共识会议：把同一 prompt 并行发送给所有 councillor 模型，返回带综合流程指引的格式化回复，供你逐一审查并综合。",
+    description: "启动多模型共识会议：把同一 prompt 并行发送给所有已配置的 councillor 模型，返回带综合流程指引的格式化回复，供你逐一审查并综合。councillors 在「设置 → CoHub 代理 → 多模型共识」中配置；至少两个模型才形成多模型共识。",
 
     parameters: {
       prompt: {
@@ -84,10 +118,7 @@ export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
       const parent = exec?.agent;
       if (!parent) throw new Error("council_session requires a calling agent (exec.agent was undefined)");
 
-      const councillors = config.councillors ?? [];
-      if (councillors.length === 0) {
-        throw new Error("council_session: no councillors configured (set councillors on the cohub row in $DSH_HOME/cordis.patch.yml)");
-      }
+      const councillors = validateCouncillors(config.getCouncillors() ?? []);
       const provider = config.councilProvider ?? DEFAULT_SPAWN_TRANSPORT;
       const timeoutMs = config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS;
 

@@ -458,8 +458,10 @@ const NativeTakeoverSettingsSchema = z.object({
 }).default({});
 
 export const Config = z.object({
-  /** 多模型共识 councillors（M4：非空时注册 council_session 工具） */
-  councillors: z.array(Councillor).default([]),
+  /** 多模型共识 councillors：设置页「CoHub 代理 → 多模型共识」编辑，热生效。
+   *  council_session 工具始终注册，每次 execute 读取这里的最新快照；空配置时由工具给出配置指引。
+   *  volatile：与 skills 等字段一致，DSH Loader 投影并提交到同一引用，无需重挂载。 */
+  councillors: volatileSchema(z.array(Councillor).default([])),
   /** 单 councillor 超时（毫秒） */
   councilTimeoutMs: z.number().default(COUNCIL_TIMEOUT_MS),
   /** 子代理 provider（spawn 为内置进程内后端） */
@@ -1161,8 +1163,9 @@ export function apply(ctx: any, config: any) {
 
   
 
-  // ⑤ council_session 工具（M4）：配置了 councillors 时注册
-  if ((config.councillors ?? []).length > 0) {
+  // ⑤ council_session 工具（M4）：始终注册，每次调用读取 volatile 快照。
+  //    这样设置页保存 councillors 后无需重挂载，下一次工具调用立即生效；空配置由工具给出配置指引。
+  {
     // 防御性检测：同上一处（委派工具）。cordis:include 等包装 loader 可能剥离 inject，
     // 直接读 ctx.subagents 会抛 cordis 框架错误；用 reflect.get 走非强校验通道。
     if (!ctx.reflect?.get?.('subagents', false)) {
@@ -1170,7 +1173,8 @@ export function apply(ctx: any, config: any) {
     }
     ctx.tools.register(createCouncilTool(
       {
-        councillors: config.councillors,
+        // readVolatile 同时兼容 schemastery 降级为普通数组 / 直接 apply 的测试配置
+        getCouncillors: () => readVolatile(config.councillors) ?? [],
         councilTimeoutMs: config.councilTimeoutMs ?? COUNCIL_TIMEOUT_MS,
         councilProvider: config.councilProvider ?? "spawn",
         // T3：councillor 父组合判定与委派工具共用同一份快照（否则团队型纯调度父被判成 exec）

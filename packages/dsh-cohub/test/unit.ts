@@ -311,7 +311,7 @@ root.subagents.registerProvider({
 });
 
 const tool = lib.createCouncilTool({
-  councillors: [
+  getCouncillors: () => [
     { name: 'expert1', provider: 'p1', model: 'm1' },
     { name: 'expert2', provider: 'p2', model: 'm2' },
   ],
@@ -359,7 +359,7 @@ const cCtx: any = {
   },
 };
 const tool21 = lib.createCouncilTool({
-  councillors: [
+  getCouncillors: () => [
     { name: 'expert1', provider: 'p1', model: 'm1' },
     { name: 'expert2', provider: 'p2', model: 'm2' },
   ],

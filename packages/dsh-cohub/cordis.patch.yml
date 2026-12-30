@@ -1,11 +1,14 @@
 # dsh-cohub bundle patch —— 在 profile 组合中挂载 CoHub 插件行。
 # 行 id 为 "cohub"：profile 级 cordis.patch.yml 可用该 id 覆盖 config
-#（如关闭 council 或配置 councillors 模型列表、调整 P3 字段）。
+#（如配置 councillors 模型列表、调整 P3 字段）。
 - insert:
     - id: cohub
       name: 'dsh-cohub'
       config:
-        # councillors 非空时注册 council_session 工具（多模型共识），示例：
+        # councillors：多模型共识（council_session）的 councillor 列表，此处为组合层初始值；
+        # 推荐在 设置 → CoHub 代理 → 多模型共识 中增删改并保存，热生效无需重启。
+        # council_session 始终注册：0 个 councillor 时调用报错并指向该设置页；
+        # 1 个时只调用该模型（不构成多模型共识）；至少 2 个才并行调用。示例：
         #   - { name: expert1, provider: deepseek-official, model: deepseek-v4-flash }
         councillors: []
         councilTimeoutMs: 180000

@@ -187,15 +187,21 @@ async function registerParentAgent(root: any, id: string) {
     && rawCfg.skills.length === 1 && rawCfg.skills[0].name === "co-fixer");
   // 缺省 maxParallelBatch 已改为 Number.POSITIVE_INFINITY；此处读的是 cordis.yml 显式写的 5，不是缺省值。
   check("初始 schedule 显式配置 batch=5（来自 cordis.yml，非缺省值）", cfg?.schedule?.get?.()?.maxParallelBatch === 5);
+  check("初始 councillors 为空数组（来自 cordis.yml）",
+    Array.isArray(cfg?.councillors?.get?.()) && cfg.councillors.get().length === 0);
 
   // 真实 entry.update({config})：Loader._commitVolatile 提交 volatile-only 变更（官方实际 API）
   await entry.update({ config: {
-    installPresets: false, councillors: [],
+    installPresets: false,
+    councillors: [{ name: "expert1", provider: "p1", model: "m1" }],
     skills: [{ name: "co-fixer", provider: "p1", model: "m1" }, { name: "co-explorer", provider: "p2" }],
     schedule: { maxParallelBatch: 5, wallClockBudgetMs: 111_000 },
     delegateRetry: { maxRetries: 1, retryDelayMs: 1 },
   } });
   check("volatile 提交后 skills.get() 见 2 条路由", cfg?.skills?.get?.()?.length === 2 && cfg.skills.get()[1].name === "co-explorer");
+  check("volatile 提交后 councillors.get() 见 1 个 councillor",
+    cfg?.councillors?.get?.()?.length === 1 && cfg.councillors.get()[0].name === "expert1"
+    && cfg.councillors.get()[0].provider === "p1" && cfg.councillors.get()[0].model === "m1");
   check("volatile 提交后 schedule.get() batch=5", cfg?.schedule?.get?.()?.maxParallelBatch === 5);
   check("volatile 提交后 schedule.get() wall=111000", cfg?.schedule?.get?.()?.wallClockBudgetMs === 111_000);
   check("volatile 提交后 delegateRetry.get() maxRetries=1", cfg?.delegateRetry?.get?.()?.maxRetries === 1);
@@ -318,6 +324,7 @@ async function registerParentAgent(root: any, id: string) {
   check("表单 value 含 volatile 字段（skills）", Object.keys(row?.value ?? {}).includes("skills"));
   check("表单 value 含 volatile 字段（schedule）", Object.keys(row?.value ?? {}).includes("schedule"));
   check("表单 value 含 volatile 字段（delegateRetry）", Object.keys(row?.value ?? {}).includes("delegateRetry"));
+  check("表单 value 含 volatile 字段（councillors）", Object.keys(row?.value ?? {}).includes("councillors"));
   check("schema 可读（schemastery 序列化节点）", !!row?.schema && typeof row.schema === "object");
   // value 投影真实 fiber 的 volatile 引用（apply 侧持有的那一份）：读 effectiveConfig。<field>.get()
   check("value.skills 与 config.skills.get() 一致", JSON.stringify(rowValue?.skills) === JSON.stringify((entry.fiber?.effectiveConfig as any)?.skills?.get?.()));
@@ -327,15 +334,24 @@ async function registerParentAgent(root: any, id: string) {
   // 官方设置页按序列化 schema 生成控件：schema 里必须有 reasoningEffort 才会出现可编辑字段
   check("表单 schema 含 skills[].reasoningEffort（官方表单据此渲染该字段）",
     JSON.stringify(row?.schema ?? {}).includes("reasoningEffort"));
+  check("表单 schema 含 councillors（官方表单据此渲染该字段）",
+    JSON.stringify(row?.schema ?? {}).includes("councillors"));
   // volatile 提交带 reasoningEffort 的路由 → describe 的 value 出现该字段（用户保存即生效）
   await entry.update({ config: {
-    installPresets: false, councillors: [],
+    installPresets: false,
+    councillors: [{ name: "expert2", provider: "p2", model: "m2" }],
     skills: [{ name: "co-oracle", provider: "p1", model: "m1", reasoningEffort: "high" }],
   } });
   const rowAfter = root.settings.describe().find(f => f.ns === "cohub");
   check("提交后 describe() 的 value 带 reasoningEffort", (rowAfter?.value as any)?.skills?.[0]?.reasoningEffort === "high");
   check("提交后 config.skills.get() 也带 reasoningEffort（同一引用）",
     (entry.fiber?.effectiveConfig as any)?.skills?.get?.()[0]?.reasoningEffort === "high");
+  check("提交后 describe() 的 value 带 councillors",
+    (rowAfter?.value as any)?.councillors?.[0]?.name === "expert2"
+    && (rowAfter?.value as any)?.councillors?.[0]?.provider === "p2"
+    && (rowAfter?.value as any)?.councillors?.[0]?.model === "m2");
+  check("提交后 config.councillors.get() 与 describe 一致（同一引用）",
+    JSON.stringify((entry.fiber?.effectiveConfig as any)?.councillors?.get?.()) === JSON.stringify((rowAfter?.value as any)?.councillors));
   await root.fiber.dispose();
 }
 

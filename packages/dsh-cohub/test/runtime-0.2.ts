@@ -42,8 +42,9 @@ function check(name: string, cond: boolean) {
   const over = Config({ schedule: { maxParallelBatch: 9 }, delegateRetry: { maxRetries: 2 } });
   check("覆盖 schedule.get().batch=9", over.schedule.get().maxParallelBatch === 9);
   check("覆盖 delegateRetry.get().maxRetries=2", over.delegateRetry.get().maxRetries === 2);
-  // 普通字段仍是值（非 volatile）
-  check("councillors 仍是普通值", Array.isArray(parsed.councillors));
+  // 设置页可热更新的字段是 volatile；其余普通字段仍是值。
+  check("councillors 是 Volatile 引用且缺省空数组",
+    typeof (parsed.councillors as any).get === "function" && parsed.councillors.get().length === 0);
   check("installPresets 仍是普通值", parsed.installPresets === true);
 
   // ── SkillRoute.reasoningEffort（按代理差异化推理强度）──
@@ -310,14 +311,16 @@ function check(name: string, cond: boolean) {
   check("apply 挂载不抛错（installPresets=false 不触用户 preset root）", registered.length >= 0);
   check("delegate 单发工具不再注册（0.16.0 移除）", !registered.includes("delegate"));
   check("delegate_batch 工具注册", registered.includes("delegate_batch"));
-  check("councillors 空 → 不注册 council", !registered.includes("council_session"));
+  check("councillors 空 → 仍注册 council_session（设置页可热添加）", registered.includes("council_session"));
 
   // council 分支：councillors 非空 → 注册 council_session（councilProvider 缺省 spawn）
   const registered2: string[] = [];
   const stubCtx2 = { ...stubCtx, tools: { register: (t: any) => { registered2.push(t?.name ?? "?"); } } };
   const parsed2 = Config({ councillors: [{ name: "e1", provider: "p1", model: "m1" }] });
   lib.apply(stubCtx2, parsed2);
-  check("councillors 非空 → 注册 council_session", registered2.includes("council_session"));
+  check("councillors 非空 → 仍只注册一个 council_session", registered2.filter((n) => n === "council_session").length === 1);
+  check("councillors 字段是 Volatile，保存后可取到最新快照",
+    typeof (parsed2.councillors as any).get === "function" && parsed2.councillors.get().length === 1);
 }
 
 console.log("");

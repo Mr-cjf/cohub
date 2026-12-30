@@ -36,8 +36,10 @@ const _delegateRetry: Volatile<{ maxRetries: number }> = parsed.delegateRetry;
 const _snapshot: unknown = parsed.skills.get();
 const _snapSchedule = parsed.schedule.get();
 const _batch: number = _snapSchedule.maxParallelBatch;
-// 普通字段仍是值（非 volatile）：councillors / installPresets 等
-const _councillors: unknown[] = parsed.councillors;
+// councillors 同样是 Volatile（设置页可编辑、工具按次取快照）
+const _councillors: Volatile<unknown> = parsed.councillors;
+const _councillorsSnapshot: unknown[] = (parsed.councillors.get() as unknown[]) ?? [];
+// 普通字段仍是值（非 volatile）：installPresets 等
 const _installPresets: boolean = parsed.installPresets;
 
 // ── 公共导出形态（组合行 + 兼容导出）──

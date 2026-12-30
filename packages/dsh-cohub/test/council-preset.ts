@@ -76,7 +76,7 @@ const councillors = [
 async function runCouncil(presetId: string, rejectPreset = false) {
   const made = makeCtx({ presetId, rejectPreset });
   const tool = createCouncilTool({
-    councillors,
+    getCouncillors: () => councillors,
     councilTimeoutMs: 5000,
     councilProvider: "spawn",
     // 纯调度父（co-orchestrator）的判定不依赖团队快照；团队型纯调度父由 index.ts 接入 settings
@@ -152,6 +152,76 @@ group("④ 显式档位被宿主拒绝 → councillor 失败且带真实 id / �
   check("错误里带真实 preset id", r.text.includes(RO_PRESET));
   check("错误里带修复提示（独立子预设 / 不要依赖继承）",
     r.text.includes("独立子预设") || r.text.includes("不要依赖继承"));
+}
+
+// ── ⑤ 动态快照与配置校验：设置页保存后下一次调用即生效 ────────────────────
+group("⑤ councillor 快照 / 校验 / 每次调用实时读取");
+{
+  const run = async (getCouncillors: () => any[], presetId = "co-orchestrator") => {
+    const made = makeCtx({ presetId });
+    const tool = createCouncilTool({
+      getCouncillors,
+      councilTimeoutMs: 5000,
+      councilProvider: "spawn",
+    }, made.ctx);
+    const runCtx: any = { agent: makeParent(), signal: new AbortController().signal };
+    let error = "";
+    let text = "";
+    try {
+      text = String(await tool.execute({ prompt: "要不要重构？" }, runCtx));
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    return { specs: made.specs, text, error };
+  };
+
+  const empty = await run(() => []);
+  check("0 个 councillor：工具调用报错并指到设置页", empty.error.includes("设置 → CoHub 代理 → 多模型共识"));
+  check("0 个 councillor：不发起任何子代理请求", empty.specs.length === 0);
+
+  const one = await run(() => [{ name: "solo", provider: "p1", model: "m1" }]);
+  check("1 个 councillor：旧配置仍可运行", one.error === "" && one.specs.length === 1);
+  check("1 个 councillor：footer 如实显示 1/1", one.text.includes("Council: 1/1 councillors responded"));
+
+  const missing = await run(() => [
+    { name: "ok", provider: "p1", model: "m1" },
+    { name: "bad", provider: " ", model: "m2" },
+  ]);
+  check("缺 provider：在请求前失败并指出第 2 行", missing.error.includes("第 2 个 councillor") && missing.error.includes("provider"));
+  check("缺 provider：不会发起任何请求（先校验整组）", missing.specs.length === 0);
+
+  const duplicate = await run(() => [
+    { name: "same", provider: "p1", model: "m1" },
+    { name: " same ", provider: "p2", model: "m2" },
+  ]);
+  check("去空白后重名：在请求前失败", duplicate.error.includes("名称") && duplicate.error.includes("重复") && duplicate.specs.length === 0);
+
+  // 同一个工具实例，两次调用之间换配置：第二次必须使用新快照
+  let live = [
+    { name: "first-a", provider: "p1", model: "m1" },
+    { name: "first-b", provider: "p2", model: "m2" },
+  ];
+  const made = makeCtx({ presetId: "co-orchestrator" });
+  const tool = createCouncilTool({
+    getCouncillors: () => live,
+    councilTimeoutMs: 5000,
+    councilProvider: "spawn",
+  }, made.ctx);
+  const runCtx: any = { agent: makeParent(), signal: new AbortController().signal };
+  await tool.execute({ prompt: "第一轮" }, runCtx);
+  live = [
+    { name: "second-a", provider: "p3", model: "m3" },
+    { name: "second-b", provider: "p4", model: "m4" },
+  ];
+  await tool.execute({ prompt: "第二轮" }, runCtx);
+  check("首次调用使用初始 2 个模型（m1 / m2）",
+    made.specs.length === 4
+      && made.specs[0]?.agentOptions?.model === "m1"
+      && made.specs[1]?.agentOptions?.model === "m2");
+  check("同一工具实例第二次调用改用新快照（m3 / m4）",
+    made.specs.length === 4
+      && made.specs[2]?.agentOptions?.model === "m3"
+      && made.specs[3]?.agentOptions?.model === "m4");
 }
 
 console.log("");

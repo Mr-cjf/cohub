@@ -216,8 +216,9 @@ let enDict: Record<string, string> = {};
     subscribe: (fn: () => void) => { scopeListeners.push(fn); return () => {}; },
     mutate: (ops: any[], revision: number) => {
       mutations.push({ ops, revision });
-      const set = ops.find((op) => op.op === "set" && op.path?.[0] === "skills");
-      if (set) formState.value = { ...formState.value, skills: set.value };
+      // 配置数组字段（skills / roles / teams / councillors）都走整表 set；测试桩按 path[0] 回写。
+      const set = ops.find((op) => op.op === "set" && Array.isArray(op.path) && op.path.length === 1);
+      if (set) formState.value = { ...formState.value, [set.path[0]]: set.value };
       formState.revision += 1;
       for (const fn of scopeListeners) fn();
       return Promise.resolve(true);
@@ -727,6 +728,108 @@ let enDict: Record<string, string> = {};
   face.discard();
   snapshot = observable.getSnapshot();
   check("冲突后放弃修改：conflicted/dirty 复位", snapshot?.conflicted === false && snapshot?.dirty === false);
+
+  // ── 多模型共识 councillors：草稿 / 校验 / 保存 0、1、多行 / 冲突 ──
+  snapshot = observable.getSnapshot();
+  check("初始 councillors 为空数组且无草稿",
+    Array.isArray(snapshot?.councillors) && snapshot.councillors.length === 0
+    && snapshot?.councillorsDirty === false && snapshot?.councillorErrors?.length === 0);
+  const councilRevision = formState.revision;
+  face.addCouncillor();
+  snapshot = observable.getSnapshot();
+  check("添加 councillor 生成空行并置 dirty",
+    snapshot.councillors.length === 1 && snapshot.councillors[0].name === ""
+    && snapshot.councillors[0].provider === "" && snapshot.councillors[0].model === ""
+    && snapshot.councillorsDirty === true);
+  const councilBeforeInvalid = mutations.length;
+  const invalidCouncil = await face.saveCouncillors();
+  snapshot = observable.getSnapshot();
+  check("空 councillor 保存被拦截且不写配置",
+    invalidCouncil === false && mutations.length === councilBeforeInvalid);
+  check("校验标红缺失的 name/provider/model",
+    snapshot.councillorErrors.length === 1
+    && snapshot.councillorErrors[0].name === "required"
+    && snapshot.councillorErrors[0].provider === "required"
+    && snapshot.councillorErrors[0].model === "required");
+  face.editCouncillor(0, "name", " architect ");
+  face.editCouncillor(0, "provider", "p1");
+  face.editCouncillor(0, "model", "m1");
+  face.editCouncillor(0, "prompt", " 审查边界 ");
+  snapshot = observable.getSnapshot();
+  check("补齐字段后校验错误清零",
+    snapshot.councillorErrors.every((e: any) => e.name === "" && e.provider === "" && e.model === ""));
+  face.editCouncillor(0, "provider", "p2");
+  check("换供应商清空已选 model", observable.getSnapshot().councillors[0].model === "");
+  face.editCouncillor(0, "provider", "p1");
+  face.editCouncillor(0, "model", "m1");
+  face.addCouncillor();
+  face.editCouncillor(1, "name", "reviewer");
+  face.editCouncillor(1, "provider", "p1");
+  face.editCouncillor(1, "model", "m2");
+  const councilMutationsBefore = mutations.length;
+  const savedCouncil = await face.saveCouncillors();
+  snapshot = observable.getSnapshot();
+  check("saveCouncillors 保存成功", savedCouncil === true && mutations.length === councilMutationsBefore + 1);
+  const councilMutation = mutations[mutations.length - 1];
+  check("mutate 提交 path=[\"councillors\"] 且携带原 revision",
+    councilMutation?.ops?.length === 1 && councilMutation.ops[0].op === "set"
+    && JSON.stringify(councilMutation.ops[0].path) === JSON.stringify(["councillors"])
+    && councilMutation.revision === councilRevision);
+  const councilWritten = councilMutation.ops[0].value;
+  check("保存时 trim 字段并省略空 prompt",
+    councilWritten.length === 2
+    && councilWritten[0].name === "architect" && councilWritten[0].provider === "p1"
+    && councilWritten[0].model === "m1" && councilWritten[0].prompt === "审查边界"
+    && councilWritten[1].name === "reviewer" && councilWritten[1].model === "m2"
+    && !("prompt" in councilWritten[1]));
+  check("保存后草稿清空、councillorsDirty=false、councillorsSaved=true",
+    snapshot.councillorsDirty === false && snapshot.councillorsSaved === true
+    && snapshot.councillors.length === 2);
+  face.removeCouncillor(1);
+  snapshot = observable.getSnapshot();
+  check("删除 councillor 后草稿剩 1 行且 dirty",
+    snapshot.councillors.length === 1 && snapshot.councillors[0].name === "architect"
+    && snapshot.councillorsDirty === true);
+  const savedOne = await face.saveCouncillors();
+  snapshot = observable.getSnapshot();
+  check("允许保存 1 个 councillor（运行时仍可用，界面给出警告）",
+    savedOne === true && snapshot.councillors.length === 1 && snapshot.councillorsDirty === false);
+  face.removeCouncillor(0);
+  const savedEmpty = await face.saveCouncillors();
+  check("允许保存 0 个 councillor（清空配置）",
+    savedEmpty === true && JSON.stringify(mutations[mutations.length - 1].ops[0].value) === "[]"
+    && observable.getSnapshot().councillors.length === 0);
+  face.addCouncillor();
+  face.editCouncillor(0, "name", "same");
+  face.editCouncillor(0, "provider", "p1");
+  face.editCouncillor(0, "model", "m1");
+  face.addCouncillor();
+  face.editCouncillor(1, "name", " same ");
+  face.editCouncillor(1, "provider", "p1");
+  face.editCouncillor(1, "model", "m2");
+  const dupBefore = mutations.length;
+  const dupSave = await face.saveCouncillors();
+  snapshot = observable.getSnapshot();
+  check("去空白后重名被拦截并标 duplicate",
+    dupSave === false && mutations.length === dupBefore
+    && snapshot.councillorErrors[0].name === "duplicate"
+    && snapshot.councillorErrors[1].name === "duplicate");
+  face.discardCouncillors();
+  face.addCouncillor();
+  face.editCouncillor(0, "name", "arch");
+  face.editCouncillor(0, "provider", "p1");
+  face.editCouncillor(0, "model", "m1");
+  formState.revision += 1;
+  for (const fn of scopeListeners) fn();
+  snapshot = observable.getSnapshot();
+  check("外部 revision 推进 → councillors conflicted", snapshot.conflicted === true);
+  const conflictBefore = mutations.length;
+  const conflictSave = await face.saveCouncillors();
+  check("冲突态 saveCouncillors 拒绝写入", conflictSave === false && mutations.length === conflictBefore);
+  face.discardCouncillors();
+  snapshot = observable.getSnapshot();
+  check("放弃 councillors 修改后草稿/冲突复位",
+    snapshot.conflicted === false && snapshot.councillorsDirty === false && snapshot.councillors.length === 0);
 }
 
 // ── 层 4：纯函数写回契约（rowsToSkills / rowsFromSkills） ──
@@ -839,6 +942,36 @@ let enDict: Record<string, string> = {};
   }]);
   check("两个队长类型角色同队 → 保存被拦（leadSingle）",
     twoLeads.length === 1 && twoLeads[0].lead === "leadSingle");
+
+  // ── 多模型共识 councillors 写回纯函数 ──
+  const councilRows = internals.rowsFromCouncillors([
+    { name: " architect ", provider: "p1", model: "m1", prompt: " 审查边界 ", extra: "ignored" },
+    { name: "reviewer", provider: "p2" },
+    null,
+    "junk",
+  ]);
+  check("rowsFromCouncillors 跳过多余项并归一字段", councilRows.length === 2
+    && councilRows[0].name === " architect " && councilRows[0].prompt === " 审查边界 "
+    && !("extra" in councilRows[0]) && councilRows[1].model === "" && councilRows[1].prompt === "");
+  check("rowsFromCouncillors 对非数组返回空数组", internals.rowsFromCouncillors(undefined).length === 0);
+  const writtenCouncil = internals.councillorsToConfig(councilRows.concat([
+    { name: "blank", provider: "p1", model: "m1", prompt: "   " },
+  ]));
+  check("councillorsToConfig 去首尾空白并省略空 prompt", writtenCouncil.length === 3
+    && writtenCouncil[0].name === "architect" && writtenCouncil[0].prompt === "审查边界"
+    && writtenCouncil[1].provider === "p2" && writtenCouncil[1].model === ""
+    && !("prompt" in writtenCouncil[1]) && !("prompt" in writtenCouncil[2]));
+  const councilErrors = internals.validateCouncillors([
+    { name: "a", provider: "", model: "m1" },
+    { name: " a ", provider: "p1", model: "m2" },
+    { name: "", provider: "p1", model: "" },
+  ]);
+  check("validateCouncillors 去空白判重并逐字段报错",
+    councilErrors[0].name === "duplicate" && councilErrors[0].provider === "required" && councilErrors[0].model === ""
+    && councilErrors[1].name === "duplicate" && councilErrors[1].provider === ""
+    && councilErrors[2].name === "required" && councilErrors[2].provider === "" && councilErrors[2].model === "required");
+  check("countCouncillorErrors 统计所有标红字段", internals.countCouncillorErrors(councilErrors) === 5);
+  check("validateCouncillors 允许 0 行", internals.countCouncillorErrors(internals.validateCouncillors([])) === 0);
 }
 
 // ── 层 5：组件渲染契约（5 个特殊态 + 状态提示） ──
@@ -881,9 +1014,16 @@ let enDict: Record<string, string> = {};
       effortsByModel: {},
       catalogStatus: "ready",
       catalogError: "",
+      tab: "teams",
+      councillors: [],
+      councillorsDirty: false,
+      councillorsSaved: false,
+      councillorsFailed: false,
+      councillorErrors: [],
       ...overrides,
     };
   }
+  const setTabCalls: string[] = [];
   function render(state: any) {
     // 组件的 React 来自工厂的 require("react")（层 3 传的就是 renderShim），这里只需喂状态。
     return sectionComponent({
@@ -906,6 +1046,12 @@ let enDict: Record<string, string> = {};
       discard: () => {},
       save: () => {},
       retryCatalog: () => {},
+      addCouncillor: () => {},
+      removeCouncillor: () => {},
+      editCouncillor: () => {},
+      discardCouncillors: () => {},
+      saveCouncillors: () => {},
+      setTab: (next: string) => { setTabCalls.push(next); },
     });
   }
   /** 按类名定位元素（一个元素可能有多个类名）。 */
@@ -1131,6 +1277,123 @@ let enDict: Record<string, string> = {};
   roleLibraryFace.setRoleSearch("");
   check("④ 清空搜索恢复全部 18 个内置角色",
     cardsWithDetail(render(baseState({ roles: [], roleSearch: String(liveState().roleSearch ?? "") }))).length === 18);
+
+  // ── 多模型共识设置页（councillors tab / 表单 / 校验 / 只读 / 角色提示）──
+  const councilEmpty = render(baseState({ tab: "councillors" }));
+  const councilTabs = collect(councilEmpty, "button").filter((b) => b.props?.role === "tab");
+  check("设置页渲染团队/角色/多模型共识三个页签，并选中当前页签",
+    councilTabs.length === 3
+    && councilTabs.some((b) => textOf(b) === zhDict["tabCouncillors"] && b.props["aria-selected"] === true)
+    && councilTabs.filter((b) => b.props["aria-selected"] === true).length === 1);
+  const councilPanels = blocksOf(councilEmpty, "cohub-tab-panel");
+  const councillorsPanel = councilPanels.find((el) => el.props.key === "panel-councillors");
+  check("councillors 面板在选中时可见，其余面板 hidden",
+    !!councillorsPanel && councillorsPanel.props.hidden === false
+    && councilPanels.filter((el) => el !== councillorsPanel).every((el) => el.props.hidden === true));
+  check("空态显示引导与添加按钮，不出现 1 个警告",
+    textOf(councilEmpty).includes(zhDict["councillorEmpty"])
+    && collect(councilEmpty, "button").some((b) => textOf(b) === zhDict["councillorAdd"])
+    && !textOf(councilEmpty).includes(zhDict["councillorWarnOne"]));
+  const oneCouncil = render(baseState({
+    tab: "councillors",
+    councillors: [{ name: "architect", provider: "p1", model: "m1", prompt: "" }],
+  }));
+  check("只有 1 个 councillor 时显示不构成多模型共识的警告",
+    textOf(oneCouncil).includes(zhDict["councillorWarnOne"])
+    && !textOf(oneCouncil).includes(zhDict["councillorEmpty"]));
+  const twoCouncils = render(baseState({
+    tab: "councillors",
+    providers: [{ id: "p1", label: "Provider 1" }],
+    modelsByProvider: { p1: [{ id: "m1", label: "Model 1" }] },
+    councillors: [
+      { name: "architect", provider: "p1", model: "m1", prompt: "审查边界" },
+      { name: "legacy", provider: "p9", model: "m9", prompt: "" },
+      { name: "pending", provider: "", model: "", prompt: "" },
+    ],
+  }));
+  const councilNameInputs = collect(twoCouncils, "input")
+    .filter((el) => String(el.props["aria-label"] ?? "").includes(zhDict["councillorName"]));
+  const councilProviderSelects = collect(twoCouncils, "select")
+    .filter((el) => String(el.props["aria-label"] ?? "").endsWith(zhDict["councillorProvider"]));
+  const councilModelSelects = collect(twoCouncils, "select")
+    .filter((el) => String(el.props["aria-label"] ?? "").endsWith(zhDict["councillorModel"]));
+  const councilPromptAreas = collect(twoCouncils, "textarea");
+  check("每个 councillor 渲染名称输入、供应商/模型下拉与审查提示词文本域",
+    councilNameInputs.length === 3 && councilProviderSelects.length === 3
+    && councilModelSelects.length === 3 && councilPromptAreas.length === 3);
+  const providerOptionValues = collect(councilProviderSelects[1], "option").map((o) => o.props.value);
+  const storedModelOptions = collect(councilModelSelects[1], "option").map((o) => o.props.value);
+  const knownModelOptions = collect(councilModelSelects[0], "option").map((o) => o.props.value);
+  check("目录缺失时回显已存 provider/model，不静默丢配置",
+    providerOptionValues.includes("p9") && storedModelOptions.includes("m9"));
+  check("未选供应商时模型下拉禁用，已选时模型选项来自目录",
+    councilModelSelects[2].props.disabled === true
+    && councilModelSelects[0].props.disabled === false
+    && knownModelOptions.includes("m1") && knownModelOptions.includes(""));
+  const councilErrorState = render(baseState({
+    tab: "councillors",
+    councillors: [
+      { name: "same", provider: "", model: "", prompt: "" },
+      { name: "same", provider: "p1", model: "", prompt: "" },
+    ],
+    councillorErrors: [
+      { name: "duplicate", provider: "required", model: "required" },
+      { name: "duplicate", provider: "", model: "required" },
+    ],
+  }));
+  check("字段错误标红并显示重名/必填文案，状态汇总错误数",
+    textOf(councilErrorState).includes(zhDict["councillorErrDuplicate"])
+    && textOf(councilErrorState).includes(zhDict["councillorErrRequired"])
+    && textOf(councilErrorState).includes(String(zhDict["councillorErrSummary"]).replace("{count}", "5")));
+  const councilDirty = render(baseState({
+    tab: "councillors",
+    councillors: [{ name: "architect", provider: "p1", model: "m1", prompt: "" }],
+    councillorsDirty: true,
+  }));
+  const councilSaveButton = collect(councilDirty, "button").find((b) => textOf(b) === zhDict["councillorSavedLabel"]);
+  check("有未保存修改时显示草稿提示且保存按钮可用",
+    textOf(councilDirty).includes(zhDict["councillorDirty"])
+    && !!councilSaveButton && councilSaveButton.props.disabled === false);
+  const councilReadOnly = render(baseState({
+    tab: "councillors",
+    writable: false,
+    councillors: [{ name: "architect", provider: "p1", model: "m1", prompt: "" }],
+  }));
+  const roCouncilPanel = blocksOf(councilReadOnly, "cohub-tab-panel")
+    .find((el) => el.props.key === "panel-councillors");
+  const roCouncilInputs = [
+    ...collect(councilReadOnly, "input"), ...collect(councilReadOnly, "select"), ...collect(councilReadOnly, "textarea"),
+  ].filter((el) => String(el.props["aria-label"] ?? "").includes(zhDict["councillorName"])
+    || String(el.props["aria-label"] ?? "").includes(zhDict["councillorProvider"])
+    || String(el.props["aria-label"] ?? "").includes(zhDict["councillorModel"])
+    || String(el.props["aria-label"] ?? "").includes(zhDict["councillorPrompt"]));
+  check("只读态 councillors 输入/下拉/文本域全部禁用、隐藏 tab 栏并提示只读",
+    roCouncilInputs.length === 4 && roCouncilInputs.every((el) => el.props.disabled === true)
+    && collect(councilReadOnly, "button").filter((b) => b.props?.role === "tab").length === 0
+    && !!roCouncilPanel && textOf(roCouncilPanel).includes(zhDict["readOnly"]));
+  const councilConflicted = render(baseState({
+    tab: "councillors",
+    conflicted: true,
+    councillors: [{ name: "architect", provider: "p1", model: "m1", prompt: "" }],
+    councillorsDirty: true,
+  }));
+  const conflictedSaveButton = collect(councilConflicted, "button")
+    .find((b) => textOf(b) === zhDict["councillorSavedLabel"]);
+  check("冲突态隐藏 tab 栏且 councillors 保存按钮禁用",
+    collect(councilConflicted, "button").filter((b) => b.props?.role === "tab").length === 0
+    && !!conflictedSaveButton && conflictedSaveButton.props.disabled === true);
+  setTabCalls.length = 0;
+  const councilRole = render(baseState({ tab: "roles", expandedRole: "co-council" }));
+  const councilRoleButton = collect(councilRole, "button")
+    .find((b) => textOf(b) === zhDict["councilRoleOpen"]);
+  check("co-council 角色详情提示并展示跳转按钮",
+    textOf(councilRole).includes(zhDict["councilRoleHint"]) && !!councilRoleButton);
+  councilRoleButton?.props.onClick?.();
+  check("点击跳转按钮调用 setTab(\"councillors\")", setTabCalls[0] === "councillors");
+  const councilRoleReadOnly = render(baseState({ tab: "roles", expandedRole: "co-council", writable: false }));
+  const councilRoleReadOnlyButton = collect(councilRoleReadOnly, "button")
+    .find((b) => textOf(b) === zhDict["councilRoleOpen"]);
+  check("只读时 co-council 详情跳转按钮禁用", councilRoleReadOnlyButton?.props.disabled === true);
 }
 
 console.log("");

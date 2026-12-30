@@ -2,6 +2,17 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.27.0] - 2026-12-30
+
+### 新增
+
+- 设置页「设置 → CoHub 代理」新增「多模型共识」tab：可视化添加、修改或移除 `councillors`（名称、供应商、模型、可选提示词）。支持必填与重名校验、切换供应商时清空模型选择、模型目录缺失时回显已保存值、只读连接与 revision 冲突保护；保存写入 volatile 的 `Config.councillors` 并热生效，无需重启。`co-council` 角色卡详情提供跳转到该 tab 的入口。
+
+### 变更
+
+- `councillors` 改为 volatile 配置字段，`council_session` 工具始终注册，每次调用读取最新草稿快照。未配置 councillor 时调用报错并指引到设置页；仅配置 1 个时调用该模型并在页面警告，不构成多模型共识；至少 2 个时并行调用多个 councillor，由 `co-council` 综合响应并评级。`cordis.patch.yml` 中的 `councillors` 仍是组合层初始值。
+- `co-council` 技能与 README 同步：`council_session` 只传 `prompt`（移除未实现的 preset 参数说明），councillor 成功响应少于 2 个时声明样本不足且不评级；未配置时指引用户到设置页，不自行修改 profile 或 YAML。
+
 ## [0.26.1] - 2026-12-30
 
 ### 修复

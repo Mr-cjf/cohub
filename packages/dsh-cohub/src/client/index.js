@@ -390,6 +390,33 @@ window.__ModuleLoader__.load({
       "skill.co-cordis": "Cordis 插件",
       tabTeams: "团队",
       tabRoles: "角色",
+      tabCouncillors: "多模型共识",
+      councillorsTitle: "多模型共识（Councillors）",
+      councillorsDescription: "配置 council_session 并行咨询的模型。至少两个 councillor 才会形成多模型共识；保存后立即生效，无需重启。",
+      councillorEmpty: "还没有 councillor。点击「添加 councillor」开始配置。",
+      councillorAdd: "添加 councillor",
+      councillorRemove: "删除",
+      councillorName: "名称",
+      councillorNamePlaceholder: "例如 architect",
+      councillorProvider: "供应商",
+      councillorProviderDefault: "选择供应商",
+      councillorModel: "模型",
+      councillorModelPickProvider: "先选择供应商",
+      councillorModelPick: "选择模型",
+      councillorModelEmpty: "该供应商没有可用模型",
+      councillorPrompt: "审查提示词（可选）",
+      councillorPromptPlaceholder: "附加给该 councillor 的审查指令，留空则只用主提示词。",
+      councillorErrRequired: "必填",
+      councillorErrDuplicate: "名称重复",
+      councillorWarnOne: "当前只有 1 个 councillor：council_session 只会询问 1 个模型，不构成多模型共识。建议至少添加 2 个。",
+      councillorSavedLabel: "保存 councillors",
+      councillorDiscard: "放弃 councillors 修改",
+      councillorDirty: "councillors 有未保存的修改。",
+      councillorSaved: "councillors 已保存，council_session 立即生效，无需重启。",
+      councillorSaveHint: "保存后 council_session 立即使用新的 councillor 列表，无需重启。",
+      councillorErrSummary: "有 {count} 处不合法，已标红，未保存。",
+      councilRoleHint: "多模型共识使用的模型在「多模型共识」标签页配置；co-council 只负责通过 council_session 发起共识。",
+      councilRoleOpen: "打开多模型共识设置",
       // 列表里有会话、用户还没选：这不是「没有会话」，文案必须给出可操作信息与总数。
       rolesTabHint: "先在这里建角色，再到「团队」里勾选",
       rolesTitle: "角色库",
@@ -641,6 +668,33 @@ window.__ModuleLoader__.load({
       "skill.co-cordis": "Cordis plugins",
       tabTeams: "Teams",
       tabRoles: "Roles",
+      tabCouncillors: "Multi-model consensus",
+      councillorsTitle: "Multi-model consensus (Councillors)",
+      councillorsDescription: "Configure the models council_session consults in parallel. At least two councillors are required for multi-model consensus; changes take effect immediately after saving — no restart needed.",
+      councillorEmpty: "No councillors yet. Click \"Add councillor\" to start.",
+      councillorAdd: "Add councillor",
+      councillorRemove: "Remove",
+      councillorName: "Name",
+      councillorNamePlaceholder: "e.g. architect",
+      councillorProvider: "Provider",
+      councillorProviderDefault: "Choose provider",
+      councillorModel: "Model",
+      councillorModelPickProvider: "Choose provider first",
+      councillorModelPick: "Choose model",
+      councillorModelEmpty: "No models available for this provider",
+      councillorPrompt: "Review prompt (optional)",
+      councillorPromptPlaceholder: "Extra review instructions for this councillor. Leave empty to use only the main prompt.",
+      councillorErrRequired: "Required",
+      councillorErrDuplicate: "Duplicate name",
+      councillorWarnOne: "Only one councillor is configured: council_session asks a single model, which is not multi-model consensus. Add at least two.",
+      councillorSavedLabel: "Save councillors",
+      councillorDiscard: "Discard councillor changes",
+      councillorDirty: "Councillors have unsaved changes.",
+      councillorSaved: "Councillors saved. council_session uses them immediately — no restart needed.",
+      councillorSaveHint: "After saving, council_session uses the new councillor list immediately — no restart needed.",
+      councillorErrSummary: "{count} invalid field(s), highlighted in red. Nothing was saved.",
+      councilRoleHint: "Configure the models used for consensus in the \"Multi-model consensus\" tab; co-council only starts consensus via council_session.",
+      councilRoleOpen: "Open multi-model consensus settings",
       rolesTabHint: "Create roles here first, then tick them inside a team.",
       rolesTitle: "Role library",
       rolesDescription: "Create roles here first, then tick them as members under \"Teams\". The runtime registrar picks changes up in about 1 second — no restart needed.",
@@ -1854,6 +1908,89 @@ window.__ModuleLoader__.load({
       return count;
     }
 
+    /* ── 多模型共识（Config.councillors）：编辑行 / 校验 / 落库 ───────── */
+
+    /** Config.councillors 的一项 → 编辑行（只保留受控字段）。 */
+    function copyCouncillor(item) {
+      return {
+        name: item && typeof item.name === "string" ? item.name : "",
+        provider: item && typeof item.provider === "string" ? item.provider : "",
+        model: item && typeof item.model === "string" ? item.model : "",
+        prompt: item && typeof item.prompt === "string" ? item.prompt : ""
+      };
+    }
+
+    /** Config.councillors → 编辑行；非数组（老配置）返回空数组。 */
+    function rowsFromCouncillors(councillors) {
+      var rows = [];
+      if (!Array.isArray(councillors)) return rows;
+      for (var i = 0; i < councillors.length; i += 1) {
+        var entry = councillors[i];
+        if (!entry || typeof entry !== "object") continue;
+        rows.push(copyCouncillor(entry));
+      }
+      return rows;
+    }
+
+    /** 编辑行 → 待写入的 councillors 数组：去首尾空白，空 prompt 省略。 */
+    function councillorsToConfig(rows) {
+      var out = [];
+      if (!Array.isArray(rows)) return out;
+      for (var i = 0; i < rows.length; i += 1) {
+        var row = rows[i];
+        if (!row || typeof row !== "object") continue;
+        var item = {
+          name: typeof row.name === "string" ? row.name.trim() : "",
+          provider: typeof row.provider === "string" ? row.provider.trim() : "",
+          model: typeof row.model === "string" ? row.model.trim() : ""
+        };
+        var prompt = typeof row.prompt === "string" ? row.prompt.trim() : "";
+        if (prompt !== "") item.prompt = prompt;
+        out.push(item);
+      }
+      return out;
+    }
+
+    /**
+     * councillor 校验（对齐服务端 Council 校验）：name/provider/model 去空白后必填，
+     * name 去空白后不得重名。返回与 rows 等长的错误数组，空串表示合法。
+     */
+    function validateCouncillors(rows) {
+      var list = Array.isArray(rows) ? rows : [];
+      var counts = {};
+      var i;
+      for (i = 0; i < list.length; i += 1) {
+        var row = list[i] || {};
+        var name = typeof row.name === "string" ? row.name.trim() : "";
+        if (name === "") continue;
+        counts[name] = (counts[name] || 0) + 1;
+      }
+      var errors = [];
+      for (i = 0; i < list.length; i += 1) {
+        var item = list[i] || {};
+        var error = { name: "", provider: "", model: "" };
+        var key = typeof item.name === "string" ? item.name.trim() : "";
+        if (key === "") error.name = "required";
+        else if (counts[key] > 1) error.name = "duplicate";
+        if ((typeof item.provider === "string" ? item.provider.trim() : "") === "") error.provider = "required";
+        if ((typeof item.model === "string" ? item.model.trim() : "") === "") error.model = "required";
+        errors.push(error);
+      }
+      return errors;
+    }
+
+    /** councillor 错误表里被标红的字段数（0 = 可以提交）。 */
+    function countCouncillorErrors(errors) {
+      var count = 0;
+      for (var i = 0; i < errors.length; i += 1) {
+        var error = errors[i] || {};
+        if (error.name !== "") count += 1;
+        if (error.provider !== "") count += 1;
+        if (error.model !== "") count += 1;
+      }
+      return count;
+    }
+
     /**
      * 团队卡片标题：只认「字符串且去空白后非空」的 name，其余（"" / undefined / 纯空格 /
      * 非字符串）统一回退「未命名团队」。与角色标题同一口径——不能用 name 是否为空来猜，
@@ -2164,6 +2301,7 @@ window.__ModuleLoader__.load({
       var lastRows = [];
       var lastRoles = [];
       var lastTeams = [];
+      var lastCouncillors = [];
       var lastActiveTeam = "";
       var lastOverrides = [];
       var published = null;
@@ -2226,6 +2364,13 @@ window.__ModuleLoader__.load({
       var expandedTeam = -1;          // 展开编辑的团队行下标，-1 = 全收起
       var teamPreview = -1;           // 展开队长提示词预览的团队行下标，-1 = 全收起
       var expandedRole = "";          // 展开详情的角色名，"" = 全收起（角色库/成员/团队三处共用）
+
+      // 多模型共识草稿：只写 path:["councillors"]。与 skills/roles/teams 共用同一 scope、
+      // 同一 revision 冲突判定和同一个 saving 互斥位。councillorErrors 与行等长。
+      var councillorsDraft = null;    // { rows, revision }
+      var councillorsSaved = false;
+      var councillorsFailed = false;
+      var councillorErrors = [];
 
       // 默认预设（会话未指名预设时组合的那一个）：客户端拿不到「当前会话」的预设，
       // 只能通过 remote 的 agentPresets.list 取默认项。取不到就静默降级成未知文案。
@@ -2347,6 +2492,7 @@ window.__ModuleLoader__.load({
         lastRows = displayRows(rowsFromSkills(snapshot.value && snapshot.value.skills));
         lastRoles = rowsFromCustomRoles(snapshot.value && snapshot.value.customRoles);
         lastTeams = rowsFromTeams(snapshot.value && snapshot.value.teams);
+        lastCouncillors = rowsFromCouncillors(snapshot.value && snapshot.value.councillors);
         lastOverrides = rowsFromOverrides(snapshot.value && snapshot.value.roleOverrides);
         lastActiveTeam = snapshot.value && typeof snapshot.value.activeTeam === "string" ? snapshot.value.activeTeam : "";
       }
@@ -2364,6 +2510,11 @@ window.__ModuleLoader__.load({
       function currentTeams() {
         refreshFromValue();
         return lastTeams;
+      }
+
+      function currentCouncillors() {
+        refreshFromValue();
+        return lastCouncillors;
       }
 
       function currentOverrides() {
@@ -2419,6 +2570,12 @@ window.__ModuleLoader__.load({
           expandedTeam: expandedTeam,
           teamPreview: teamPreview,
           expandedRole: expandedRole,
+          councillors: councillorsDraft !== null ? councillorsDraft.rows : currentCouncillors(),
+          savedCouncillors: currentCouncillors(),
+          councillorsDirty: councillorsDraft !== null,
+          councillorsSaved: councillorsSaved,
+          councillorsFailed: councillorsFailed,
+          councillorErrors: councillorErrors,
           tab: tab,
           presetStatus: presetStatus,
           presetDefault: presetDefault
@@ -2466,6 +2623,12 @@ window.__ModuleLoader__.load({
           && left.expandedTeam === right.expandedTeam
           && left.teamPreview === right.teamPreview
           && left.expandedRole === right.expandedRole
+          && left.councillors === right.councillors
+          && left.savedCouncillors === right.savedCouncillors
+          && left.councillorsDirty === right.councillorsDirty
+          && left.councillorsSaved === right.councillorsSaved
+          && left.councillorsFailed === right.councillorsFailed
+          && left.councillorErrors === right.councillorErrors
           && left.tab === right.tab
           && left.presetStatus === right.presetStatus
           && left.presetDefault === right.presetDefault;
@@ -2482,11 +2645,12 @@ window.__ModuleLoader__.load({
       function onScopeChange() {
         if (disposed) return;
         // 自己的写入进行中不做冲突判定：revision 变化正是本次写入引起的。
-        if (!saving && (draft !== null || rolesDraft !== null || teamsDraft !== null)) {
+        if (!saving && (draft !== null || rolesDraft !== null || teamsDraft !== null || councillorsDraft !== null)) {
           var snapshot = readScope();
           if (draft !== null && snapshot.revision !== draft.revision) conflicted = true;
           if (rolesDraft !== null && snapshot.revision !== rolesDraft.revision) conflicted = true;
           if (teamsDraft !== null && snapshot.revision !== teamsDraft.revision) conflicted = true;
+          if (councillorsDraft !== null && snapshot.revision !== councillorsDraft.revision) conflicted = true;
         }
         publish();
       }
@@ -3510,6 +3674,115 @@ window.__ModuleLoader__.load({
         });
       }
 
+      /* ── 多模型共识：Config.councillors ─────────────────────────── */
+
+      function beginCouncillorsDraft() {
+        if (councillorsDraft !== null) return councillorsDraft;
+        var snapshot = readScope();
+        var source = currentCouncillors();
+        var rows = [];
+        for (var i = 0; i < source.length; i += 1) rows.push(copyCouncillor(source[i]));
+        councillorsDraft = { rows: rows, revision: snapshot.revision };
+        return councillorsDraft;
+      }
+
+      /** 写回 councillor 草稿行并（按需）重算标红。 */
+      function pushCouncillorsRows(rows) {
+        councillorsDraft.rows = rows;
+        councillorErrors = councillorErrors.length > 0 ? validateCouncillors(rows) : [];
+        councillorsSaved = false;
+        councillorsFailed = false;
+        publish();
+      }
+
+      /** 改一个 councillor 的 name/provider/model/prompt；换供应商时清空旧 model。 */
+      function editCouncillor(index, field, value) {
+        if (field !== "name" && field !== "provider" && field !== "model" && field !== "prompt") return;
+        if (!canEdit()) return;
+        var current = beginCouncillorsDraft();
+        if (index < 0 || index >= current.rows.length) return;
+        var text = typeof value === "string" ? value : "";
+        var row = current.rows[index];
+        if (row[field] === text) return;
+        var next = [];
+        for (var i = 0; i < current.rows.length; i += 1) {
+          var copy = copyCouncillor(current.rows[i]);
+          if (i === index) {
+            if (field === "provider" && copy.provider !== text) {
+              copy.provider = text;
+              copy.model = "";
+            } else {
+              copy[field] = text;
+            }
+          }
+          next.push(copy);
+        }
+        pushCouncillorsRows(next);
+      }
+
+      function addCouncillor() {
+        if (!canEdit()) return;
+        var current = beginCouncillorsDraft();
+        var next = [];
+        for (var i = 0; i < current.rows.length; i += 1) next.push(copyCouncillor(current.rows[i]));
+        next.push(copyCouncillor({}));
+        pushCouncillorsRows(next);
+      }
+
+      function removeCouncillor(index) {
+        if (!canEdit()) return;
+        var current = beginCouncillorsDraft();
+        if (index < 0 || index >= current.rows.length) return;
+        var next = [];
+        for (var i = 0; i < current.rows.length; i += 1) {
+          if (i === index) continue;
+          next.push(copyCouncillor(current.rows[i]));
+        }
+        pushCouncillorsRows(next);
+      }
+
+      function discardCouncillors() {
+        if (saving) return;
+        councillorsDraft = null;
+        conflicted = false;
+        councillorsSaved = false;
+        councillorsFailed = false;
+        councillorErrors = [];
+        publish();
+      }
+
+      /** 整表写回 Config.councillors（数组字段整体替换，与 skills / roles / teams 同一契约）。 */
+      function saveCouncillors() {
+        if (disposed || saving || councillorsDraft === null) return Promise.resolve(false);
+        var snapshot = readScope();
+        if (snapshot.status !== "ready" || snapshot.writable !== true || conflicted) return Promise.resolve(false);
+        if (councillorsDraft.revision !== undefined && snapshot.revision !== councillorsDraft.revision) {
+          conflicted = true;
+          publish();
+          return Promise.resolve(false);
+        }
+        var errors = validateCouncillors(councillorsDraft.rows);
+        if (countCouncillorErrors(errors) > 0) {
+          councillorErrors = errors;
+          councillorsSaved = false;
+          councillorsFailed = false;
+          publish();
+          return Promise.resolve(false);
+        }
+        var current = councillorsDraft;
+        councillorsSaved = false;
+        councillorsFailed = false;
+        councillorErrors = [];
+        return commitDraft("councillors", councillorsToConfig(current.rows), current.revision, function () {
+          councillorsDraft = null;
+          councillorsFailed = false;
+          councillorsSaved = true;
+          lastValue = undefined;
+        }, function () {
+          councillorsFailed = true;
+        });
+      }
+
       function loadCatalog() {
         catalogGeneration += 1;
         var generation = catalogGeneration;
@@ -3666,16 +3939,22 @@ window.__ModuleLoader__.load({
         removeTeam: removeTeam,
         discardTeams: discardTeams,
         saveTeams: saveTeams,
+        addCouncillor: addCouncillor,
+        removeCouncillor: removeCouncillor,
+        editCouncillor: editCouncillor,
+        discardCouncillors: discardCouncillors,
+        saveCouncillors: saveCouncillors,
         setTab: setTab
       };
     }
 
     /**
-     * 设置页 tab 归一：只接受 "teams" / "roles" 两个值，其余（含 undefined / null / 脏值）
+     * 设置页 tab 归一：只接受 "teams" / "roles" / "councillors" 三个值，其余（含 undefined / null / 脏值）
      * 一律回落到默认选中项 "teams"。纯函数，便于状态推演与测试。
      */
     function normalizeTab(value) {
-      return value === "roles" ? "roles" : "teams";
+      if (value === "roles" || value === "councillors") return value;
+      return "teams";
     }
 
     /* ── 样式（复用官方 ---dsw-alias-* token，深浅色自动跟随） ─────── */
@@ -4309,6 +4588,19 @@ window.__ModuleLoader__.load({
           ),
           React.createElement("p", { className: "cohub-desc" },
             detail.description !== "" ? detail.description : t("roleDetailNoDescription")),
+          detail.name === "co-council"
+            ? React.createElement("div", { className: "cohub-detail-line" },
+              React.createElement("span", { className: "cohub-desc" }, t("councilRoleHint")),
+              React.createElement("button", {
+                type: "button",
+                className: "cohub-row-reset",
+                disabled: !state.writable || state.saving || state.conflicted,
+                onClick: function () {
+                  if (typeof props.setTab === "function") props.setTab("councillors");
+                }
+              }, t("councilRoleOpen"))
+            )
+            : null,
           React.createElement("div", { className: "cohub-detail-line" },
             React.createElement("span", { className: "cohub-label" }, t("roleDetailModel")),
             React.createElement("span", { className: "cohub-desc cohub-mono" }, modelText)
@@ -5238,6 +5530,197 @@ window.__ModuleLoader__.load({
         teamStatus = t("readOnly");
       }
 
+      /* ── 多模型共识区块：Config.councillors（设置页配置，运行中热生效）──── */
+
+      var councillors = state.councillors || [];
+      var councillorErrorsState = state.councillorErrors || [];
+
+      function councillorErrorText(error) {
+        return error === "duplicate" ? t("councillorErrDuplicate") : t("councillorErrRequired");
+      }
+
+      function councillorFieldError(index, field) {
+        var entry = councillorErrorsState[index];
+        var value = entry && typeof entry === "object" ? entry[field] : "";
+        return typeof value === "string" ? value : "";
+      }
+
+      function renderCouncillorEditor(row, index) {
+        var councillorName = typeof row.name === "string" ? row.name : "";
+        var councillorProvider = typeof row.provider === "string" ? row.provider : "";
+        var councillorModel = typeof row.model === "string" ? row.model : "";
+        var councillorPrompt = typeof row.prompt === "string" ? row.prompt : "";
+        var nameError = councillorFieldError(index, "name");
+        var providerError = councillorFieldError(index, "provider");
+        var modelError = councillorFieldError(index, "model");
+        var rowLabel = t("councillorName") + " " + (index + 1);
+
+        var providerOptions = [React.createElement("option", { key: "__pick", value: "" }, t("councillorProviderDefault"))];
+        var providerKnown = councillorProvider === "";
+        for (var cp = 0; cp < providers.length; cp += 1) {
+          if (providers[cp].id === councillorProvider) providerKnown = true;
+          providerOptions.push(React.createElement("option", { key: providers[cp].id, value: providers[cp].id }, providers[cp].label));
+        }
+        // 目录加载失败 / 已存值不在目录时不丢当前值：补一个回显项，避免 select 显示空白。
+        if (!providerKnown) {
+          providerOptions.push(React.createElement("option", { key: "__stored", value: councillorProvider }, councillorProvider));
+        }
+
+        var councillorModels = councillorProvider !== "" && state.modelsByProvider ? state.modelsByProvider[councillorProvider] : null;
+        var councillorModelKnown = councillorModel === "";
+        var modelPlaceholder = councillorProvider === ""
+          ? t("councillorModelPickProvider")
+          : (Array.isArray(councillorModels) && councillorModels.length > 0 ? t("councillorModelPick") : t("councillorModelEmpty"));
+        var modelOptions = [React.createElement("option", { key: "__pick", value: "" }, modelPlaceholder)];
+        if (Array.isArray(councillorModels)) {
+          for (var cm = 0; cm < councillorModels.length; cm += 1) {
+            if (councillorModels[cm].id === councillorModel) councillorModelKnown = true;
+            modelOptions.push(React.createElement("option", { key: councillorModels[cm].id, value: councillorModels[cm].id },
+              councillorModels[cm].label || councillorModels[cm].id));
+          }
+        }
+        if (!councillorModelKnown) {
+          modelOptions.push(React.createElement("option", { key: "__stored", value: councillorModel }, councillorModel));
+        }
+
+        return React.createElement("li", { key: "councillor-" + index, className: "cohub-row cohub-council-row" },
+          React.createElement("div", { className: "cohub-row-head" },
+            React.createElement("span", { className: "cohub-row-name" }, rowLabel),
+            React.createElement("button", {
+              type: "button",
+              className: "cohub-row-reset",
+              disabled: locked,
+              onClick: function () {
+                props.removeCouncillor(index);
+              }
+            }, t("councillorRemove"))
+          ),
+          React.createElement("div", { className: "cohub-field" },
+            React.createElement("label", { className: "cohub-label" }, t("councillorName")),
+            React.createElement("input", {
+              type: "text",
+              className: nameError !== "" ? "cohub-input cohub-invalid" : "cohub-input",
+              value: councillorName,
+              placeholder: t("councillorNamePlaceholder"),
+              disabled: locked,
+              "aria-label": rowLabel + " · " + t("councillorName"),
+              onChange: function (event) {
+                props.editCouncillor(index, "name", event.target.value);
+              }
+            }),
+            nameError !== ""
+              ? React.createElement("p", { className: "cohub-desc cohub-invalid-label" }, councillorErrorText(nameError))
+              : null
+          ),
+          React.createElement("div", { className: "cohub-model-pair" },
+            React.createElement("div", { className: "cohub-field" },
+              React.createElement("label", { className: "cohub-label" }, t("councillorProvider")),
+              React.createElement("select", {
+                className: providerError !== "" ? "cohub-select cohub-invalid" : "cohub-select",
+                value: councillorProvider,
+                disabled: locked,
+                "aria-label": rowLabel + " · " + t("councillorProvider"),
+                onChange: function (event) {
+                  props.editCouncillor(index, "provider", event.target.value);
+                }
+              }, providerOptions),
+              providerError !== ""
+                ? React.createElement("p", { className: "cohub-desc cohub-invalid-label" }, councillorErrorText(providerError))
+                : null
+            ),
+            React.createElement("div", { className: "cohub-field" },
+              React.createElement("label", { className: "cohub-label" }, t("councillorModel")),
+              React.createElement("select", {
+                className: modelError !== "" ? "cohub-select cohub-invalid" : "cohub-select",
+                value: councillorModel,
+                disabled: locked || councillorProvider === "",
+                "aria-label": rowLabel + " · " + t("councillorModel"),
+                onChange: function (event) {
+                  props.editCouncillor(index, "model", event.target.value);
+                }
+              }, modelOptions),
+              modelError !== ""
+                ? React.createElement("p", { className: "cohub-desc cohub-invalid-label" }, councillorErrorText(modelError))
+                : null
+            )
+          ),
+          React.createElement("div", { className: "cohub-field" },
+            React.createElement("label", { className: "cohub-label" }, t("councillorPrompt")),
+            React.createElement("textarea", {
+              className: "cohub-textarea",
+              rows: 3,
+              value: councillorPrompt,
+              placeholder: t("councillorPromptPlaceholder"),
+              disabled: locked,
+              "aria-label": rowLabel + " · " + t("councillorPrompt"),
+              onChange: function (event) {
+                props.editCouncillor(index, "prompt", event.target.value);
+              }
+            })
+          )
+        );
+      }
+
+      var councillorItems = [];
+      for (var ci = 0; ci < councillors.length; ci += 1) councillorItems.push(renderCouncillorEditor(councillors[ci], ci));
+
+      var councillorErrorCount = countCouncillorErrors(councillorErrorsState);
+      var councillorStatus = null;
+      var councillorStatusClass = "cohub-status";
+      if (state.councillorsFailed) {
+        councillorStatus = t("failed");
+        councillorStatusClass += " cohub-status-error";
+      } else if (councillorErrorCount > 0) {
+        councillorStatus = t("councillorErrSummary", { count: councillorErrorCount });
+        councillorStatusClass += " cohub-status-error";
+      } else if (state.councillorsSaved) {
+        councillorStatus = t("councillorSaved");
+        councillorStatusClass += " cohub-status-ok";
+      } else if (state.councillorsDirty) {
+        councillorStatus = t("councillorDirty");
+      } else if (!state.writable) {
+        councillorStatus = t("readOnly");
+      }
+
+      var councillorsBlock = React.createElement("div", { className: "cohub-roles" },
+        React.createElement("h3", { className: "cohub-subtitle" }, t("councillorsTitle")),
+        React.createElement("p", { className: "cohub-desc" }, t("councillorsDescription")),
+        councillors.length === 0
+          ? React.createElement("p", { className: "cohub-notice" }, t("councillorEmpty"))
+          : React.createElement("ul", { className: "cohub-rows" }, councillorItems),
+        councillors.length === 1
+          ? React.createElement("p", { className: "cohub-notice cohub-notice-warn" }, t("councillorWarnOne"))
+          : null,
+        React.createElement("div", { className: "cohub-actions" },
+          React.createElement("button", {
+            type: "button",
+            className: "cohub-button cohub-button-ghost",
+            disabled: locked,
+            onClick: function () {
+              props.addCouncillor();
+            }
+          }, t("councillorAdd")),
+          councillorStatus !== null ? React.createElement("p", { className: councillorStatusClass }, councillorStatus) : null,
+          React.createElement("button", {
+            type: "button",
+            className: "cohub-button cohub-button-ghost",
+            disabled: !state.councillorsDirty || state.saving,
+            onClick: function () {
+              props.discardCouncillors();
+            }
+          }, t("councillorDiscard")),
+          React.createElement("button", {
+            type: "button",
+            className: "cohub-button cohub-button-primary",
+            disabled: !state.councillorsDirty || !state.writable || state.saving || state.conflicted,
+            onClick: function () {
+              props.saveCouncillors();
+            }
+          }, t(state.saving ? "saving" : "councillorSavedLabel")),
+          React.createElement("p", { className: "cohub-desc" }, t("councillorSaveHint"))
+        )
+      );
+
       // 只读一行：默认预设（remote.agentPresets.list 里 isDefault=true 的那一项）+ 切换入口提示。
       // 客户端拿不到「当前会话」的预设（presetForSession 不是 remote 方法），只能显示默认预设；
       // 取不到（无 remote / 调用失败）就退回「未知」文案，不报错、不阻断页面。
@@ -5397,7 +5880,7 @@ window.__ModuleLoader__.load({
       );
 
       // tab 栏放标题下方：只切渲染分支，不动任何草稿（草稿都在 controller 闭包里）。
-      // 只读 / 保存中 / 冲突态不出 tab 栏：此时页面回到「两块内容平铺」的只读形态，
+      // 只读 / 保存中 / 冲突态不出 tab 栏：此时页面回到「三块内容平铺」的只读形态，
       // 全部内容依然可见，控件依旧全部禁用（不额外造出可点的 tab 按钮）。
       var tabsEnabled = !locked;
       var tabBar = tabsEnabled
@@ -5419,10 +5902,19 @@ window.__ModuleLoader__.load({
             onClick: function () {
               setTab("roles");
             }
-          }, t("tabRoles")))
+          }, t("tabRoles")),
+          React.createElement("button", {
+            type: "button",
+            role: "tab",
+            "aria-selected": activeTab === "councillors",
+            className: activeTab === "councillors" ? "cohub-tab cohub-tab-active" : "cohub-tab",
+            onClick: function () {
+              setTab("councillors");
+            }
+          }, t("tabCouncillors")))
         : null;
 
-      // 两个 tab 各自一套，面板都留在树里、只显示选中的那个（hidden + CSS）：
+      // 三个 tab 各自一套，面板都留在树里、只显示选中的那个（hidden + CSS）：
       // 这样切 tab 不卸载 DOM，草稿与输入焦点都不会丢。
       // 团队侧只有团队动作条；角色侧是「角色库（含模型区）+ 模型保存条」。
       var tabPanels = [
@@ -5439,7 +5931,14 @@ window.__ModuleLoader__.load({
           role: "tabpanel",
           "aria-label": t("tabRoles"),
           hidden: tabsEnabled ? activeTab !== "roles" : false
-        }, rolesBlock, skillsBar)
+        }, rolesBlock, skillsBar),
+        React.createElement("div", {
+          key: "panel-councillors",
+          className: "cohub-tab-panel",
+          role: "tabpanel",
+          "aria-label": t("tabCouncillors"),
+          hidden: tabsEnabled ? activeTab !== "councillors" : false
+        }, councillorsBlock)
       ];
 
       return React.createElement("div", { className: "cohub-section" },
@@ -5699,6 +6198,21 @@ window.__ModuleLoader__.load({
           saveTeams: function () {
             return controller.saveTeams();
           },
+          addCouncillor: function () {
+            controller.addCouncillor();
+          },
+          removeCouncillor: function (index) {
+            controller.removeCouncillor(index);
+          },
+          editCouncillor: function (index, field, value) {
+            controller.editCouncillor(index, field, value);
+          },
+          discardCouncillors: function () {
+            controller.discardCouncillors();
+          },
+          saveCouncillors: function () {
+            return controller.saveCouncillors();
+          },
           setTab: function (next) {
             controller.setTab(next);
           }
@@ -5775,7 +6289,12 @@ window.__ModuleLoader__.load({
       rowsFromOverrides: rowsFromOverrides,
       diffOverrideOf: diffOverrideOf,
       applyOverrideDraft: applyOverrideDraft,
-      builtinRoleOf: builtinRoleOf
+      builtinRoleOf: builtinRoleOf,
+      copyCouncillor: copyCouncillor,
+      rowsFromCouncillors: rowsFromCouncillors,
+      councillorsToConfig: councillorsToConfig,
+      validateCouncillors: validateCouncillors,
+      countCouncillorErrors: countCouncillorErrors
     };
     return module.exports;
   }

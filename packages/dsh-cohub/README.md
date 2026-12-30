@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.26.1。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.27.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -252,15 +252,17 @@ co-editor（事实/逻辑/标点审校，只读）
 
 **DSH 0.2 起**：本插件**注册独立的设置页**「设置 → CoHub 代理」——客户端模块
 （`src/client/index.js`）向 `settings.section` slot 注册一个 section（`order: 12`，插在
-「模型」10 与「插件」15 之间）。页面分「团队」「角色」两个 tab（默认落在「团队」）：
+「模型」10 与「插件」15 之间）。页面分「团队」「角色」「多模型共识」三个 tab（默认落在「团队」）：
 
 - **团队**：查看、新增、修改或删除团队（成员、队长、说明等）；这里的保存只写 `teams`。
 - **角色**：角色库分内置角色与自定义角色。自定义角色可新建、按模板填充并编辑名称 / 职责 / 提示词 / 类型 / 档位 / 绑定工具；内置角色只读展示目录，可点「编辑」修改字段级覆盖，或「以此模板新建」一条自定义角色。
+- **多模型共识**：配置 `council_session` 使用的 councillors（名称、供应商、模型、可选提示词）。可添加或移除多行；名称、供应商、模型必填，去掉首尾空白后名称不能重复；切换供应商会清空模型选择；已保存但当前模型目录里没有的供应商或模型会保留回显。保存写入 `Config.councillors` 并立即热生效，无需重启。0 个 councillor 时 `council_session` 仍注册，但调用会报错并指向本页；1 个时只调用该模型，页面显示警告且不构成多模型共识；至少 2 个才并行调用。`co-council` 角色卡详情提供跳转到本 tab 的入口。
 - **运行模型**：每个角色卡展开（查看详情）或处于编辑态时显示「运行模型」区——供应商下拉 + 模型下拉（可降级手填）、推理强度分段按钮（默认跟随会话）、最大输出数字输入框。「重置本角色模型」只清空该角色的模型草稿。模型配置写的是 `Config.skills` 中按角色名的一条路由，**是独立草稿**。
-- **三条保存路径互不替代**：
+- **四条保存路径互不替代**：
   - 内置角色编辑区的「保存覆盖」只提交 `roleOverrides`；「还原内置默认」立即清除该角色的覆盖字段（不动模型草稿）。
   - 自定义角色区的「保存自定义角色」只提交 `customRoles`；「放弃自定义角色修改」只丢弃这部分草稿。
   - 页面底部「运行模型配置」区的「保存模型路由」只提交 `Config.skills`；「放弃模型修改」只丢弃模型草稿。模型区里的改动**不会**被「保存覆盖」或「保存自定义角色」顺带提交。
+  - 「多模型共识」区的「保存 councillors」只提交 `Config.councillors`；「放弃修改」只丢弃 councillors 草稿。保存冲突（revision 过期）时拒绝覆盖，需先丢弃或重新读取后再改。
 
 页面通过 `configForms` 读写 Config 的 volatile 字段（走 `mutate` 提交，携带读取时的
 revision 做冲突栅栏），因此保存后约 1 秒内生效，无需重启。`reasoningEffort` 就在角色卡的运行模型区用分段按钮选择，档位来自模型目录，留空（默认）表示不覆盖；可填档位见上文
@@ -270,21 +272,22 @@ revision 做冲突栅栏），因此保存后约 1 秒内生效，无需重启�
 `value=""` 继承占位项、目录加载中/失败降级手填、已存值不可用时 disabled 回显、只读连接、
 revision 冲突拒绝保存、只写显式配置的代理等。
 
-生效链路：Config 的 `skills` 等字段标为 `.volatile()`。模型路由经本页 `mutate` 写入 profile patch 后，
+生效链路：Config 的 `skills`、`councillors` 等字段标为 `.volatile()`。配置经本页 `mutate` 写入 profile patch 后，
 由 Loader 以 `loader/volatile-update` 提交到运行中的同一 Volatile 引用（无需重挂载）；
-插件每次 delegate_batch 工具 execute 时 `get()` 当前快照，因此下一次工具调用即见更新，正在执行的一次使用起始快照。
+插件每次 `delegate_batch` / `council_session` 工具 execute 时 `get()` 当前快照，因此下一次工具调用即见更新，正在执行的一次使用起始快照。
 `test/host-integration.ts` 用真实 Loader + `SettingsForms.describe()` 验证了 volatile 字段的投影与提交链路（含提交后 describe 的 value 与 `config.get()` 一致）。
 **不要把「volatile」理解为每个字段都会自动出现在官方设置页**：官方表单只投影它支持的 schema 形状；`nativeTakeover` 三个键在 CoHub 设置页和官方表单中都不渲染，必须按下节在 profile 模板里显式配置。
 
 ## 配置（profile 的 cordis.patch.yml，按行 id "cohub" 覆盖）
 
-最小配置（不开 council）：
+最小配置（多模型共识默认未配置）：
 
 ```yaml
 - id: cohub
   name: 'dsh-cohub'
   config:
-    councillors: []          # 为空则不注册 council_session 工具
+    councillors: []          # 多模型共识：默认空；推荐在设置页「CoHub 代理 → 多模型共识」配置并热生效；
+                             # 为空时 council_session 仍注册，调用会提示先到设置页配置
     councilTimeoutMs: 180000
     skills: []               # delegate_batch 委派路由（DSH 0.2 起由设置页按 profile entry id 投影此 volatile 字段，实时生效）
                              # 每条路由可配 provider/model/maxTokens/reasoningEffort，见下节「skills 字段」
@@ -321,7 +324,11 @@ revision 冲突拒绝保存、只写显式配置的代理等。
                              # 不再参与派发判定。volatile（保留仅为兼容旧配置）。
 ```
 
-**启用 council**（councillors 非空时自动注册 council_session 工具）：
+**配置 council**：推荐在设置页「设置 → CoHub 代理 → 多模型共识」添加至少两个 councillor
+（名称、供应商、模型、可选提示词），保存后立即生效，无需重启。也可以在 profile 的
+`cordis.patch.yml` 写初始值（下方示例）；`councillors` 是 volatile 字段，YAML 只是组合层初始值。
+`council_session` 工具始终注册：0 个 councillor 时调用报错并提示到设置页配置；1 个时只调用该模型并在页面警告，
+不构成多模型共识；至少 2 个才并行调用多个 councillor。
 
 ```yaml
 - id: cohub
@@ -499,7 +506,7 @@ graphify:
 
 ### 排查入口
 
-- 设置页「设置 → CoHub 代理」的「角色」tab 底部可确认模型路由草稿与保存状态；已保存的路由以配置和实际委派回执为准。
+- 设置页「设置 → CoHub 代理」的「角色」tab 底部可确认模型路由草稿与保存状态；「多模型共识」tab 可确认 councillors 草稿、校验错误与保存状态。已保存的路由以配置和实际委派回执为准。
 - 行为异常时先确认宿主 DSH 版本（见「快速开始 → 前置条件」），再查看会话日志定位委派链路。
 
 ## 兼容性
@@ -677,7 +684,7 @@ src/
   text-utils.ts         文本处理小工具
   skills.ts             generate-skills.ts 生成物（禁止手编）
   shared/               主/客户端共享常量
-  client/index.js       客户端模块（设置页「CoHub 代理」section 注册：团队 / 角色双 tab）
+   client/index.js       客户端模块（设置页「CoHub 代理」section 注册：团队 / 角色 / 多模型共识三 tab）
 presets/
   co-orchestrator/          内置 agent preset（纯调度编排与委派工具面）
   cohub-cordis/             内置 agent preset（创造模式 + 中文身份 + 自包含组合创作技能）
