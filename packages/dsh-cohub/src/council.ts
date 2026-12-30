@@ -37,6 +37,8 @@ export interface CouncillorConfig {
   name: string;
   provider: string;
   model: string;
+  /** 可选推理强度；缺省/空串 = 不覆盖模型默认。 */
+  reasoningEffort?: string;
   prompt?: string;
 }
 
@@ -70,6 +72,7 @@ function validateCouncillors(raw: readonly CouncillorConfig[]): CouncillorConfig
     const name = typeof c.name === "string" ? c.name.trim() : "";
     const provider = typeof c.provider === "string" ? c.provider.trim() : "";
     const model = typeof c.model === "string" ? c.model.trim() : "";
+    const reasoningEffort = typeof c.reasoningEffort === "string" ? c.reasoningEffort.trim() : "";
     const row = `第 ${i + 1} 个 councillor`;
     if (!name || !provider || !model) {
       throw new Error(`council_session: ${row} 缺少名称、provider 或 model。请到 设置 → CoHub 代理 → 多模型共识 补全配置。`);
@@ -82,6 +85,7 @@ function validateCouncillors(raw: readonly CouncillorConfig[]): CouncillorConfig
       name,
       provider,
       model,
+      ...(reasoningEffort !== "" ? { reasoningEffort } : {}),
       ...(typeof c.prompt === "string" ? { prompt: c.prompt } : {}),
     });
   }
@@ -135,7 +139,11 @@ export function createCouncilTool(config: CouncilRuntimeConfig, ctx: any) {
           label: `council:${c.name}`,
           prompt: [{ type: "text", text: formatCouncillorPrompt(String(args.prompt), c.prompt) }],
           parent,
-          agentOptions: { provider: c.provider, model: c.model },
+          agentOptions: {
+            provider: c.provider,
+            model: c.model,
+            ...(c.reasoningEffort ? { reasoningEffort: c.reasoningEffort } : {}),
+          },
           // 显式独立只读档位 + 父组合：绝不从纯调度/只读父继承出空壳组合
           agentPreset: councillorPreset,
           parentComposition,

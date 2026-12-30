@@ -108,6 +108,11 @@ const Councillor = z.object({
   name: z.string(),
   provider: z.string(),
   model: z.string(),
+  // 推理强度（DSH 的 ReasoningEffortId）：可选，留空 = 不覆盖。合法值由该
+  // provider+model 的模型目录决定；不写死 union，避免拒掉 adapter 自有档位。
+  reasoningEffort: z.string().description(
+    "推理强度：合法值由该 provider+model 的模型目录决定（models[].reasoning.efforts[].id，常见 low/medium/high，可含 minimal/xhigh 等 adapter 自有档），非跨 provider 固定枚举；留空 = 不覆盖，按模型默认/宿主解析",
+  ),
   // 字段可选：schemastery 3.18 的 default(value) 签名要求 T 或 Partial<S>，
   // 不接受 undefined；object 内字段本就允许缺省（缺省时输出对象不含该键，
   // 消费端按 undefined 处理），故去掉 default(undefined)，运行时语义不变。

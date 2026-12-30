@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.28.0] - 2026-12-30
+
+### 新增
+
+- 多模型共识 councillors 支持可选 `reasoningEffort`（推理强度）：设置页 councillor 行新增分段控件（默认 + 模型目录可用档位，如 low/medium/high），档位来自所选 provider+model 的模型目录；留空表示不覆盖、使用模型默认。切换供应商会同时清空模型与推理强度，切换模型时按目录校正强度；模型不支持强度时禁用档位并提示，目录加载失败时降级为默认/低/中/高字面档位；只读与 revision 冲突保护沿用既有保存路径。
+- `councillors` 配置新增可选 `reasoningEffort` 字段，运行时按次读取快照并 trim 后仅在非空时透传到 councillor 子代理的 `AgentOptions.reasoningEffort`；留空省略该键。`cordis.patch.yml` 与 README 补充该字段及示例。
+
 ## [0.27.0] - 2026-12-30
 
 ### 新增

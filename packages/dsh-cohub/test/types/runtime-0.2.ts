@@ -39,6 +39,9 @@ const _batch: number = _snapSchedule.maxParallelBatch;
 // councillors 同样是 Volatile（设置页可编辑、工具按次取快照）
 const _councillors: Volatile<unknown> = parsed.councillors;
 const _councillorsSnapshot: unknown[] = (parsed.councillors.get() as unknown[]) ?? [];
+const _councillorsList: ReadonlyArray<{ reasoningEffort?: string }> =
+  (parsed.councillors.get() as unknown as ReadonlyArray<{ reasoningEffort?: string }> | undefined) ?? [];
+const _councillorEffort: string | undefined = _councillorsList[0]?.reasoningEffort;
 // 普通字段仍是值（非 volatile）：installPresets 等
 const _installPresets: boolean = parsed.installPresets;
 

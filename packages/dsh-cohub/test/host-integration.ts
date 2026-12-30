@@ -193,7 +193,7 @@ async function registerParentAgent(root: any, id: string) {
   // 真实 entry.update({config})：Loader._commitVolatile 提交 volatile-only 变更（官方实际 API）
   await entry.update({ config: {
     installPresets: false,
-    councillors: [{ name: "expert1", provider: "p1", model: "m1" }],
+    councillors: [{ name: "expert1", provider: "p1", model: "m1", reasoningEffort: "high" }],
     skills: [{ name: "co-fixer", provider: "p1", model: "m1" }, { name: "co-explorer", provider: "p2" }],
     schedule: { maxParallelBatch: 5, wallClockBudgetMs: 111_000 },
     delegateRetry: { maxRetries: 1, retryDelayMs: 1 },
@@ -201,7 +201,8 @@ async function registerParentAgent(root: any, id: string) {
   check("volatile 提交后 skills.get() 见 2 条路由", cfg?.skills?.get?.()?.length === 2 && cfg.skills.get()[1].name === "co-explorer");
   check("volatile 提交后 councillors.get() 见 1 个 councillor",
     cfg?.councillors?.get?.()?.length === 1 && cfg.councillors.get()[0].name === "expert1"
-    && cfg.councillors.get()[0].provider === "p1" && cfg.councillors.get()[0].model === "m1");
+    && cfg.councillors.get()[0].provider === "p1" && cfg.councillors.get()[0].model === "m1"
+    && cfg.councillors.get()[0].reasoningEffort === "high");
   check("volatile 提交后 schedule.get() batch=5", cfg?.schedule?.get?.()?.maxParallelBatch === 5);
   check("volatile 提交后 schedule.get() wall=111000", cfg?.schedule?.get?.()?.wallClockBudgetMs === 111_000);
   check("volatile 提交后 delegateRetry.get() maxRetries=1", cfg?.delegateRetry?.get?.()?.maxRetries === 1);
@@ -336,10 +337,12 @@ async function registerParentAgent(root: any, id: string) {
     JSON.stringify(row?.schema ?? {}).includes("reasoningEffort"));
   check("表单 schema 含 councillors（官方表单据此渲染该字段）",
     JSON.stringify(row?.schema ?? {}).includes("councillors"));
+  check("表单 schema 含 councillors[].reasoningEffort 描述（官方表单据此渲染字段提示）",
+    JSON.stringify(row?.schema ?? {}).includes("推理强度：合法值由该 provider+model 的模型目录决定"));
   // volatile 提交带 reasoningEffort 的路由 → describe 的 value 出现该字段（用户保存即生效）
   await entry.update({ config: {
     installPresets: false,
-    councillors: [{ name: "expert2", provider: "p2", model: "m2" }],
+    councillors: [{ name: "expert2", provider: "p2", model: "m2", reasoningEffort: "low" }],
     skills: [{ name: "co-oracle", provider: "p1", model: "m1", reasoningEffort: "high" }],
   } });
   const rowAfter = root.settings.describe().find(f => f.ns === "cohub");
@@ -349,7 +352,8 @@ async function registerParentAgent(root: any, id: string) {
   check("提交后 describe() 的 value 带 councillors",
     (rowAfter?.value as any)?.councillors?.[0]?.name === "expert2"
     && (rowAfter?.value as any)?.councillors?.[0]?.provider === "p2"
-    && (rowAfter?.value as any)?.councillors?.[0]?.model === "m2");
+    && (rowAfter?.value as any)?.councillors?.[0]?.model === "m2"
+    && (rowAfter?.value as any)?.councillors?.[0]?.reasoningEffort === "low");
   check("提交后 config.councillors.get() 与 describe 一致（同一引用）",
     JSON.stringify((entry.fiber?.effectiveConfig as any)?.councillors?.get?.()) === JSON.stringify((rowAfter?.value as any)?.councillors));
   await root.fiber.dispose();

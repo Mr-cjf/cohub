@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.27.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.28.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -256,7 +256,7 @@ co-editor（事实/逻辑/标点审校，只读）
 
 - **团队**：查看、新增、修改或删除团队（成员、队长、说明等）；这里的保存只写 `teams`。
 - **角色**：角色库分内置角色与自定义角色。自定义角色可新建、按模板填充并编辑名称 / 职责 / 提示词 / 类型 / 档位 / 绑定工具；内置角色只读展示目录，可点「编辑」修改字段级覆盖，或「以此模板新建」一条自定义角色。
-- **多模型共识**：配置 `council_session` 使用的 councillors（名称、供应商、模型、可选提示词）。可添加或移除多行；名称、供应商、模型必填，去掉首尾空白后名称不能重复；切换供应商会清空模型选择；已保存但当前模型目录里没有的供应商或模型会保留回显。保存写入 `Config.councillors` 并立即热生效，无需重启。0 个 councillor 时 `council_session` 仍注册，但调用会报错并指向本页；1 个时只调用该模型，页面显示警告且不构成多模型共识；至少 2 个才并行调用。`co-council` 角色卡详情提供跳转到本 tab 的入口。
+- **多模型共识**：配置 `council_session` 使用的 councillors（名称、供应商、模型、可选推理强度、可选提示词）。可添加或移除多行；名称、供应商、模型必填，去掉首尾空白后名称不能重复；切换供应商会清空模型与推理强度，切换模型时按模型目录校正强度；推理强度可选，默认「不覆盖（使用模型默认）」，档位来自所选模型目录，模型不支持强度时档位禁用并提示；已保存但当前模型目录里没有的供应商或模型会保留回显。保存写入 `Config.councillors` 并立即热生效，无需重启。0 个 councillor 时 `council_session` 仍注册，但调用会报错并指向本页；1 个时只调用该模型，页面显示警告且不构成多模型共识；至少 2 个才并行调用。`co-council` 角色卡详情提供跳转到本 tab 的入口。
 - **运行模型**：每个角色卡展开（查看详情）或处于编辑态时显示「运行模型」区——供应商下拉 + 模型下拉（可降级手填）、推理强度分段按钮（默认跟随会话）、最大输出数字输入框。「重置本角色模型」只清空该角色的模型草稿。模型配置写的是 `Config.skills` 中按角色名的一条路由，**是独立草稿**。
 - **四条保存路径互不替代**：
   - 内置角色编辑区的「保存覆盖」只提交 `roleOverrides`；「还原内置默认」立即清除该角色的覆盖字段（不动模型草稿）。
@@ -265,12 +265,12 @@ co-editor（事实/逻辑/标点审校，只读）
   - 「多模型共识」区的「保存 councillors」只提交 `Config.councillors`；「放弃修改」只丢弃 councillors 草稿。保存冲突（revision 过期）时拒绝覆盖，需先丢弃或重新读取后再改。
 
 页面通过 `configForms` 读写 Config 的 volatile 字段（走 `mutate` 提交，携带读取时的
-revision 做冲突栅栏），因此保存后约 1 秒内生效，无需重启。`reasoningEffort` 就在角色卡的运行模型区用分段按钮选择，档位来自模型目录，留空（默认）表示不覆盖；可填档位见上文
-[按代理配置推理强度](#按代理配置推理强度reasoningeffort)。
+revision 做冲突栅栏），因此保存后约 1 秒内生效，无需重启。`reasoningEffort` 可在角色卡的运行模型区或 councillor 行的推理强度控件中用分段按钮选择，档位来自模型目录，留空（默认）表示不覆盖；技能路由的可填档位见上文
+[按代理配置推理强度](#按代理配置推理强度reasoningeffort)，councillor 的可选值由该 councillor 的 provider+model 决定。
 
 `npm run test:client`（`test/client-runtime-0.2.ts`）覆盖该页的渲染契约、写回契约与原生恢复开关的异步时序（先 `loading` 后 `ready`、describe 失败/重试、开关反复切换、卸载清理）：
 `value=""` 继承占位项、目录加载中/失败降级手填、已存值不可用时 disabled 回显、只读连接、
-revision 冲突拒绝保存、只写显式配置的代理等。
+revision 冲突拒绝保存、只写显式配置的代理、councillors 增删改与推理强度目录降级等。
 
 生效链路：Config 的 `skills`、`councillors` 等字段标为 `.volatile()`。配置经本页 `mutate` 写入 profile patch 后，
 由 Loader 以 `loader/volatile-update` 提交到运行中的同一 Volatile 引用（无需重挂载）；
@@ -325,7 +325,7 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 ```
 
 **配置 council**：推荐在设置页「设置 → CoHub 代理 → 多模型共识」添加至少两个 councillor
-（名称、供应商、模型、可选提示词），保存后立即生效，无需重启。也可以在 profile 的
+（名称、供应商、模型、可选推理强度、可选提示词），保存后立即生效，无需重启。也可以在 profile 的
 `cordis.patch.yml` 写初始值（下方示例）；`councillors` 是 volatile 字段，YAML 只是组合层初始值。
 `council_session` 工具始终注册：0 个 councillor 时调用报错并提示到设置页配置；1 个时只调用该模型并在页面警告，
 不构成多模型共识；至少 2 个才并行调用多个 councillor。
@@ -337,8 +337,10 @@ revision 冲突拒绝保存、只写显式配置的代理等。
     councillors:
       - { name: expert1, provider: deepseek-official, model: deepseek-v4-flash }
       - { name: expert2, provider: pi-ai, model: pi-ai-large }
-      - { name: expert3, provider: deepseek-official, model: deepseek-v4-pro, prompt: 你是首席架构师，先列风险再给结论 }
+      - { name: expert3, provider: deepseek-official, model: deepseek-v4-pro, reasoningEffort: high, prompt: 你是首席架构师，先列风险再给结论 }
 ```
+
+councillor 的 `reasoningEffort` 可选：留空表示不覆盖、按模型默认；合法档位由该 councillor 的 provider+model 在模型目录中的 `models[].reasoning.efforts[].id` 决定，直接透传为 `AgentOptions.reasoningEffort`。设置页只展示目录可用档位，模型不支持时禁用档位并提示；YAML 中写错档位时，该 councillor 调用会失败，其余 councillor 仍照常汇总，失败原因会显示在结果中。
 
 **完整配置**（cordis.patch.yml 第 18 行起所有注释块都是可选 profile 覆盖）：
 
@@ -419,6 +421,8 @@ revision 冲突拒绝保存、只写显式配置的代理等。
 ### 按代理配置推理强度（reasoningEffort）
 
 每条 skill 路由可写的字段：`name`（必填）、`provider`、`model`、`maxTokens`、`reasoningEffort`。
+
+> 多模型共识的 councillors 也支持可选的 `reasoningEffort`（见上文「配置 council」）；该字段透传给 councillor 子代理的 `AgentOptions`，留空不覆盖，档位同样由所选 provider+model 的模型目录决定。
 
 `reasoningEffort` 直接转发为 DSH 的 `AgentOptions.reasoningEffort`（`ReasoningEffortId`，
 adapter 拥有的**不透明字符串**——`dsh-llm` 的 `brand.ts` 明确 "no validation is performed"，

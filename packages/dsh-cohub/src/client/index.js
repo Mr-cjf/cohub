@@ -406,6 +406,8 @@ window.__ModuleLoader__.load({
       councillorModelEmpty: "该供应商没有可用模型",
       councillorPrompt: "审查提示词（可选）",
       councillorPromptPlaceholder: "附加给该 councillor 的审查指令，留空则只用主提示词。",
+      councillorReasoningHint: "留空 = 不覆盖，使用模型默认强度；可选档位由所选模型的目录决定。",
+      councillorEffortDefault: "不覆盖（使用模型默认）",
       councillorErrRequired: "必填",
       councillorErrDuplicate: "名称重复",
       councillorWarnOne: "当前只有 1 个 councillor：council_session 只会询问 1 个模型，不构成多模型共识。建议至少添加 2 个。",
@@ -684,6 +686,8 @@ window.__ModuleLoader__.load({
       councillorModelEmpty: "No models available for this provider",
       councillorPrompt: "Review prompt (optional)",
       councillorPromptPlaceholder: "Extra review instructions for this councillor. Leave empty to use only the main prompt.",
+      councillorReasoningHint: "Empty means no override — the selected model's default effort is used; available levels come from the model catalog.",
+      councillorEffortDefault: "No override (model default)",
       councillorErrRequired: "Required",
       councillorErrDuplicate: "Duplicate name",
       councillorWarnOne: "Only one councillor is configured: council_session asks a single model, which is not multi-model consensus. Add at least two.",
@@ -1916,6 +1920,7 @@ window.__ModuleLoader__.load({
         name: item && typeof item.name === "string" ? item.name : "",
         provider: item && typeof item.provider === "string" ? item.provider : "",
         model: item && typeof item.model === "string" ? item.model : "",
+        reasoningEffort: item && typeof item.reasoningEffort === "string" ? item.reasoningEffort : "",
         prompt: item && typeof item.prompt === "string" ? item.prompt : ""
       };
     }
@@ -1932,7 +1937,7 @@ window.__ModuleLoader__.load({
       return rows;
     }
 
-    /** 编辑行 → 待写入的 councillors 数组：去首尾空白，空 prompt 省略。 */
+    /** 编辑行 → 待写入的 councillors 数组：去首尾空白，空 prompt / 强度省略。 */
     function councillorsToConfig(rows) {
       var out = [];
       if (!Array.isArray(rows)) return out;
@@ -1944,6 +1949,8 @@ window.__ModuleLoader__.load({
           provider: typeof row.provider === "string" ? row.provider.trim() : "",
           model: typeof row.model === "string" ? row.model.trim() : ""
         };
+        var reasoningEffort = typeof row.reasoningEffort === "string" ? row.reasoningEffort.trim() : "";
+        if (reasoningEffort !== "") item.reasoningEffort = reasoningEffort;
         var prompt = typeof row.prompt === "string" ? row.prompt.trim() : "";
         if (prompt !== "") item.prompt = prompt;
         out.push(item);
@@ -3695,9 +3702,9 @@ window.__ModuleLoader__.load({
         publish();
       }
 
-      /** 改一个 councillor 的 name/provider/model/prompt；换供应商时清空旧 model。 */
+      /** 改一个 councillor 的 name/provider/model/reasoningEffort/prompt；换供应商时清空旧 model 与强度。 */
       function editCouncillor(index, field, value) {
-        if (field !== "name" && field !== "provider" && field !== "model" && field !== "prompt") return;
+        if (field !== "name" && field !== "provider" && field !== "model" && field !== "reasoningEffort" && field !== "prompt") return;
         if (!canEdit()) return;
         var current = beginCouncillorsDraft();
         if (index < 0 || index >= current.rows.length) return;
@@ -3711,6 +3718,10 @@ window.__ModuleLoader__.load({
             if (field === "provider" && copy.provider !== text) {
               copy.provider = text;
               copy.model = "";
+              copy.reasoningEffort = "";
+            } else if (field === "model" && copy.model !== text) {
+              copy.model = text;
+              copy.reasoningEffort = reconcileEffort(copy.provider, text, copy.reasoningEffort);
             } else {
               copy[field] = text;
             }
@@ -4267,6 +4278,44 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * 目录驱动的强度选项：默认 + 三个语义槽，槽的真实 id 取自模型目录。
+       * effortsByModel[provider][modelId] 缺失 = 该模型不支持推理强度；
+       * 目录未就绪（loading/error）时不做判断，避免加载中把控件误禁用。
+       */
+      function effortChoicesOf(provider, model) {
+        var effortCatalog = state.effortsByModel || {};
+        var providerEfforts = provider !== "" && effortCatalog[provider] ? effortCatalog[provider] : null;
+        var modelEfforts = providerEfforts !== null && model !== "" && Array.isArray(providerEfforts[model])
+          ? providerEfforts[model]
+          : null;
+        // 四个按钮：默认 + 三个语义槽，槽的真实 id 取自模型目录
+        // （档位 id 由 adapter 决定，点「高」必须写入该 provider 支持的 id，不能硬编码 high）。
+        var choices = [{ id: "", slot: "", labelKey: "effort.default" }];
+        var slots = [["low", "effort.low"], ["medium", "effort.medium"], ["high", "effort.high"]];
+        for (var s = 0; s < slots.length; s += 1) {
+          var slot = slots[s][0];
+          var pick = modelEfforts === null ? slot : "";
+          if (modelEfforts !== null) {
+            for (var i = 0; i < modelEfforts.length; i += 1) {
+              if (effortSlotOf(modelEfforts[i].id) === slot) pick = modelEfforts[i].id;
+            }
+            // 目录里没有这一槽 → 不出按钮，绝不写入 provider 不支持的档位。
+            if (pick === "") continue;
+          }
+          choices.push({ id: pick, slot: slot, labelKey: slots[s][1] });
+        }
+        return { modelEfforts: modelEfforts, choices: choices };
+      }
+
+      /** councillor 的强度展示名（空 = 不覆盖模型默认，不沿用“跟随会话”文案）。 */
+      function councillorEffortLabelOf(value) {
+        if (value === "") return t("councillorEffortDefault");
+        var slot = effortSlotOf(value);
+        if (slot !== "") return t("effort." + slot);
+        return t("roleModelEffortUnknown", { value: value });
+      }
+
+      /**
        * 模型区：供应商（真实目录，取不到只有「继承默认」）→ 模型联动 →
        * 推理强度分段按钮（默认/低/中/高 = ""/low/medium/high）→ 最大输出 → 恢复默认。
        * 写的是 Config.skills（不是 customRoles），内置角色与自定义角色共用同一份渲染。
@@ -4291,33 +4340,14 @@ window.__ModuleLoader__.load({
             modelOptions.push(React.createElement("option", { key: models[m].id, value: models[m].id }, models[m].label));
           }
         }
-        // 模型目录口径：effortsByModel[provider][modelId] 缺失 = 该模型不支持推理强度；
-        // 目录未就绪（loading/error）时不做判断，避免加载中把控件误禁用。
-        var effortCatalog = state.effortsByModel || {};
-        var providerEfforts = provider !== "" && effortCatalog[provider] ? effortCatalog[provider] : null;
-        var modelEfforts = providerEfforts !== null && model !== "" && Array.isArray(providerEfforts[model])
-          ? providerEfforts[model]
-          : null;
+        // 模型目录口径由 effortChoicesOf 统一计算（与 councillor 控件共用）。
+        var effortInfo = effortChoicesOf(provider, model);
+        var modelEfforts = effortInfo.modelEfforts;
         var effortUnsupported = !disabled && provider !== "" && model !== ""
           && state.catalogStatus === "ready"
           && (modelEfforts === null || modelEfforts.length === 0);
         var effortDisabled = disabled || effortUnsupported;
-        // 四个按钮：默认 + 三个语义槽，槽的真实 id 取自模型目录
-        // （档位 id 由 adapter 决定，点「高」必须写入该 provider 支持的 id，不能硬编码 high）。
-        var effortChoices = [{ id: "", slot: "", labelKey: "effort.default" }];
-        var effortSlots = [["low", "effort.low"], ["medium", "effort.medium"], ["high", "effort.high"]];
-        for (var s = 0; s < effortSlots.length; s += 1) {
-          var slot = effortSlots[s][0];
-          var pick = modelEfforts === null ? slot : "";
-          if (modelEfforts !== null) {
-            for (var c = 0; c < modelEfforts.length; c += 1) {
-              if (effortSlotOf(modelEfforts[c].id) === slot) pick = modelEfforts[c].id;
-            }
-            // 目录里没有这一槽 → 不出按钮，绝不写入 provider 不支持的档位。
-            if (pick === "") continue;
-          }
-          effortChoices.push({ id: pick, slot: slot, labelKey: effortSlots[s][1] });
-        }
+        var effortChoices = effortInfo.choices;
         var effortButtons = [];
         for (var e = 0; e < effortChoices.length; e += 1) {
           var choice = effortChoices[e];
@@ -5549,6 +5579,7 @@ window.__ModuleLoader__.load({
         var councillorName = typeof row.name === "string" ? row.name : "";
         var councillorProvider = typeof row.provider === "string" ? row.provider : "";
         var councillorModel = typeof row.model === "string" ? row.model : "";
+        var councillorEffort = effortOf(row);
         var councillorPrompt = typeof row.prompt === "string" ? row.prompt : "";
         var nameError = councillorFieldError(index, "name");
         var providerError = councillorFieldError(index, "provider");
@@ -5581,6 +5612,33 @@ window.__ModuleLoader__.load({
         }
         if (!councillorModelKnown) {
           modelOptions.push(React.createElement("option", { key: "__stored", value: councillorModel }, councillorModel));
+        }
+
+        var councillorEffortInfo = effortChoicesOf(councillorProvider, councillorModel);
+        var councillorEffortUnsupported = !locked && councillorProvider !== "" && councillorModel !== ""
+          && state.catalogStatus === "ready"
+          && (councillorEffortInfo.modelEfforts === null || councillorEffortInfo.modelEfforts.length === 0);
+        var councillorEffortButtons = [];
+        for (var ce = 0; ce < councillorEffortInfo.choices.length; ce += 1) {
+          var ceChoice = councillorEffortInfo.choices[ce];
+          var ceActive = ceChoice.slot === ""
+            ? councillorEffort === ""
+            : (councillorEffort !== "" && effortSlotOf(councillorEffort) === ceChoice.slot);
+          // 不支持强度的模型仍允许点「默认」清除已存值；其余档位禁用。
+          var ceDisabled = locked || (councillorEffortUnsupported && ceChoice.slot !== "");
+          councillorEffortButtons.push(React.createElement("button", {
+            key: ceChoice.slot === "" ? "__default" : ceChoice.slot,
+            type: "button",
+            className: ceActive ? "cohub-tier-chip cohub-tier-chip-on" : "cohub-tier-chip",
+            "aria-pressed": ceActive,
+            value: ceChoice.id,
+            disabled: ceDisabled,
+            onClick: function (value) {
+              return function () {
+                props.editCouncillor(index, "reasoningEffort", value);
+              };
+            }(ceChoice.id)
+          }, t(ceChoice.labelKey)));
         }
 
         return React.createElement("li", { key: "councillor-" + index, className: "cohub-row cohub-council-row" },
@@ -5643,6 +5701,18 @@ window.__ModuleLoader__.load({
                 ? React.createElement("p", { className: "cohub-desc cohub-invalid-label" }, councillorErrorText(modelError))
                 : null
             )
+          ),
+          React.createElement("div", { className: "cohub-field cohub-model-effort" },
+            React.createElement("span", { className: "cohub-label" }, t("roleModelReasoning")),
+            React.createElement("div", { className: "cohub-model-effort-row" },
+              React.createElement("div", { className: "cohub-actions cohub-effort-buttons" }, councillorEffortButtons),
+              React.createElement("p", { className: "cohub-effort-now" },
+                t("roleModelEffortNowPrefix"),
+                React.createElement("strong", null, councillorEffortLabelOf(councillorEffort)))
+            ),
+            councillorEffortUnsupported
+              ? React.createElement("small", { className: "cohub-desc cohub-notice-warn" }, t("roleModelEffortUnsupported"))
+              : React.createElement("small", { className: "cohub-desc" }, t("councillorReasoningHint"))
           ),
           React.createElement("div", { className: "cohub-field" },
             React.createElement("label", { className: "cohub-label" }, t("councillorPrompt")),

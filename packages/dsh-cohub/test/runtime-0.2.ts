@@ -45,6 +45,18 @@ function check(name: string, cond: boolean) {
   // 设置页可热更新的字段是 volatile；其余普通字段仍是值。
   check("councillors 是 Volatile 引用且缺省空数组",
     typeof (parsed.councillors as any).get === "function" && parsed.councillors.get().length === 0);
+  const councillorWithEffort = Config({
+    councillors: [{ name: "expert", provider: "p1", model: "m1", reasoningEffort: "high" }],
+  }).councillors.get()[0];
+  check("councillor 可解析 reasoningEffort",
+    councillorWithEffort?.reasoningEffort === "high");
+  const councillorWithoutEffort = Config({
+    councillors: [{ name: "expert", provider: "p1", model: "m1" }],
+  }).councillors.get()[0];
+  check("未配置 reasoningEffort 的 councillor 不含该键",
+    !Object.prototype.hasOwnProperty.call(councillorWithoutEffort ?? {}, "reasoningEffort"));
+  check("Config schema 含 councillor reasoningEffort 描述（设置页 / YAML 提示）",
+    JSON.stringify(Config.toJSON()).includes("推理强度：合法值由该 provider+model 的模型目录决定"));
   check("installPresets 仍是普通值", parsed.installPresets === true);
 
   // ── SkillRoute.reasoningEffort（按代理差异化推理强度）──
@@ -316,11 +328,12 @@ function check(name: string, cond: boolean) {
   // council 分支：councillors 非空 → 注册 council_session（councilProvider 缺省 spawn）
   const registered2: string[] = [];
   const stubCtx2 = { ...stubCtx, tools: { register: (t: any) => { registered2.push(t?.name ?? "?"); } } };
-  const parsed2 = Config({ councillors: [{ name: "e1", provider: "p1", model: "m1" }] });
+  const parsed2 = Config({ councillors: [{ name: "e1", provider: "p1", model: "m1", reasoningEffort: "high" }] });
   lib.apply(stubCtx2, parsed2);
   check("councillors 非空 → 仍只注册一个 council_session", registered2.filter((n) => n === "council_session").length === 1);
   check("councillors 字段是 Volatile，保存后可取到最新快照",
-    typeof (parsed2.councillors as any).get === "function" && parsed2.councillors.get().length === 1);
+    typeof (parsed2.councillors as any).get === "function" && parsed2.councillors.get().length === 1
+    && parsed2.councillors.get()[0]?.reasoningEffort === "high");
 }
 
 console.log("");

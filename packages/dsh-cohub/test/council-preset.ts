@@ -198,7 +198,7 @@ group("⑤ councillor 快照 / 校验 / 每次调用实时读取");
 
   // 同一个工具实例，两次调用之间换配置：第二次必须使用新快照
   let live = [
-    { name: "first-a", provider: "p1", model: "m1" },
+    { name: "first-a", provider: "p1", model: "m1", reasoningEffort: " high " },
     { name: "first-b", provider: "p2", model: "m2" },
   ];
   const made = makeCtx({ presetId: "co-orchestrator" });
@@ -210,7 +210,7 @@ group("⑤ councillor 快照 / 校验 / 每次调用实时读取");
   const runCtx: any = { agent: makeParent(), signal: new AbortController().signal };
   await tool.execute({ prompt: "第一轮" }, runCtx);
   live = [
-    { name: "second-a", provider: "p3", model: "m3" },
+    { name: "second-a", provider: "p3", model: "m3", reasoningEffort: "low" },
     { name: "second-b", provider: "p4", model: "m4" },
   ];
   await tool.execute({ prompt: "第二轮" }, runCtx);
@@ -222,6 +222,12 @@ group("⑤ councillor 快照 / 校验 / 每次调用实时读取");
     made.specs.length === 4
       && made.specs[2]?.agentOptions?.model === "m3"
       && made.specs[3]?.agentOptions?.model === "m4");
+  check("councillor reasoningEffort trim 后透传到 agentOptions，留空不写该键",
+    made.specs[0]?.agentOptions?.reasoningEffort === "high"
+      && !Object.prototype.hasOwnProperty.call(made.specs[1]?.agentOptions ?? {}, "reasoningEffort"));
+  check("同一工具实例第二次调用改用新 reasoningEffort 快照（low）",
+    made.specs[2]?.agentOptions?.reasoningEffort === "low"
+      && !Object.prototype.hasOwnProperty.call(made.specs[3]?.agentOptions ?? {}, "reasoningEffort"));
 }
 
 console.log("");

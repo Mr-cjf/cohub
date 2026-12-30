@@ -755,13 +755,23 @@ let enDict: Record<string, string> = {};
   face.editCouncillor(0, "provider", "p1");
   face.editCouncillor(0, "model", "m1");
   face.editCouncillor(0, "prompt", " 审查边界 ");
+  face.editCouncillor(0, "reasoningEffort", "high");
   snapshot = observable.getSnapshot();
   check("补齐字段后校验错误清零",
     snapshot.councillorErrors.every((e: any) => e.name === "" && e.provider === "" && e.model === ""));
   face.editCouncillor(0, "provider", "p2");
-  check("换供应商清空已选 model", observable.getSnapshot().councillors[0].model === "");
+  check("换供应商清空已选 model 与 reasoningEffort",
+    observable.getSnapshot().councillors[0].model === ""
+    && observable.getSnapshot().councillors[0].reasoningEffort === "");
   face.editCouncillor(0, "provider", "p1");
   face.editCouncillor(0, "model", "m1");
+  face.editCouncillor(0, "reasoningEffort", "high");
+  face.editCouncillor(0, "model", "m2");
+  check("换到不支持强度的模型清空 reasoningEffort",
+    observable.getSnapshot().councillors[0].model === "m2"
+    && observable.getSnapshot().councillors[0].reasoningEffort === "");
+  face.editCouncillor(0, "model", "m1");
+  face.editCouncillor(0, "reasoningEffort", "high");
   face.addCouncillor();
   face.editCouncillor(1, "name", "reviewer");
   face.editCouncillor(1, "provider", "p1");
@@ -776,12 +786,13 @@ let enDict: Record<string, string> = {};
     && JSON.stringify(councilMutation.ops[0].path) === JSON.stringify(["councillors"])
     && councilMutation.revision === councilRevision);
   const councilWritten = councilMutation.ops[0].value;
-  check("保存时 trim 字段并省略空 prompt",
+  check("保存时 trim 字段并省略空 prompt，写入 reasoningEffort",
     councilWritten.length === 2
     && councilWritten[0].name === "architect" && councilWritten[0].provider === "p1"
     && councilWritten[0].model === "m1" && councilWritten[0].prompt === "审查边界"
+    && councilWritten[0].reasoningEffort === "high"
     && councilWritten[1].name === "reviewer" && councilWritten[1].model === "m2"
-    && !("prompt" in councilWritten[1]));
+    && !("prompt" in councilWritten[1]) && !("reasoningEffort" in councilWritten[1]));
   check("保存后草稿清空、councillorsDirty=false、councillorsSaved=true",
     snapshot.councillorsDirty === false && snapshot.councillorsSaved === true
     && snapshot.councillors.length === 2);
@@ -945,22 +956,26 @@ let enDict: Record<string, string> = {};
 
   // ── 多模型共识 councillors 写回纯函数 ──
   const councilRows = internals.rowsFromCouncillors([
-    { name: " architect ", provider: "p1", model: "m1", prompt: " 审查边界 ", extra: "ignored" },
+    { name: " architect ", provider: "p1", model: "m1", reasoningEffort: " high ", prompt: " 审查边界 ", extra: "ignored" },
     { name: "reviewer", provider: "p2" },
     null,
     "junk",
   ]);
   check("rowsFromCouncillors 跳过多余项并归一字段", councilRows.length === 2
     && councilRows[0].name === " architect " && councilRows[0].prompt === " 审查边界 "
-    && !("extra" in councilRows[0]) && councilRows[1].model === "" && councilRows[1].prompt === "");
+    && councilRows[0].reasoningEffort === " high "
+    && !("extra" in councilRows[0]) && councilRows[1].model === "" && councilRows[1].prompt === ""
+    && councilRows[1].reasoningEffort === "");
   check("rowsFromCouncillors 对非数组返回空数组", internals.rowsFromCouncillors(undefined).length === 0);
   const writtenCouncil = internals.councillorsToConfig(councilRows.concat([
-    { name: "blank", provider: "p1", model: "m1", prompt: "   " },
+    { name: "blank", provider: "p1", model: "m1", reasoningEffort: "  ", prompt: "   " },
   ]));
-  check("councillorsToConfig 去首尾空白并省略空 prompt", writtenCouncil.length === 3
+  check("councillorsToConfig 去首尾空白并省略空 prompt / 空 reasoningEffort", writtenCouncil.length === 3
     && writtenCouncil[0].name === "architect" && writtenCouncil[0].prompt === "审查边界"
+    && writtenCouncil[0].reasoningEffort === "high"
     && writtenCouncil[1].provider === "p2" && writtenCouncil[1].model === ""
-    && !("prompt" in writtenCouncil[1]) && !("prompt" in writtenCouncil[2]));
+    && !("prompt" in writtenCouncil[1]) && !("reasoningEffort" in writtenCouncil[1])
+    && !("prompt" in writtenCouncil[2]) && !("reasoningEffort" in writtenCouncil[2]));
   const councilErrors = internals.validateCouncillors([
     { name: "a", provider: "", model: "m1" },
     { name: " a ", provider: "p1", model: "m2" },
@@ -1024,7 +1039,7 @@ let enDict: Record<string, string> = {};
     };
   }
   const setTabCalls: string[] = [];
-  function render(state: any) {
+  function render(state: any, overrides: Record<string, any> = {}) {
     // 组件的 React 来自工厂的 require("react")（层 3 传的就是 renderShim），这里只需喂状态。
     return sectionComponent({
       t,
@@ -1052,6 +1067,7 @@ let enDict: Record<string, string> = {};
       discardCouncillors: () => {},
       saveCouncillors: () => {},
       setTab: (next: string) => { setTabCalls.push(next); },
+      ...overrides,
     });
   }
   /** 按类名定位元素（一个元素可能有多个类名）。 */
@@ -1354,6 +1370,57 @@ let enDict: Record<string, string> = {};
   check("有未保存修改时显示草稿提示且保存按钮可用",
     textOf(councilDirty).includes(zhDict["councillorDirty"])
     && !!councilSaveButton && councilSaveButton.props.disabled === false);
+  const effortCalls: any[] = [];
+  const councilEffortState = baseState({
+    tab: "councillors",
+    providers: [{ id: "p1", label: "Provider 1" }],
+    modelsByProvider: { p1: [{ id: "m1", label: "Model 1" }, { id: "m2", label: "Model 2" }] },
+    effortsByModel: { p1: { m1: [{ id: "low", label: "低" }, { id: "high", label: "高" }] } },
+    councillors: [{ name: "architect", provider: "p1", model: "m1", reasoningEffort: "high", prompt: "" }],
+  });
+  const councilWithEffort = render(councilEffortState, {
+    editCouncillor: (index: number, field: string, value: string) => { effortCalls.push([index, field, value]); },
+  });
+  const effortButtons = collect(blocksOf(councilWithEffort, "cohub-effort-buttons")[0], "button");
+  check("councillor 强度控件按模型目录渲染默认/低/高，并点亮当前档位",
+    effortButtons.length === 3
+    && effortButtons[0].props.value === "" && effortButtons[0].props["aria-pressed"] === false
+    && effortButtons[1].props.value === "low" && effortButtons[1].props["aria-pressed"] === false
+    && effortButtons[2].props.value === "high" && effortButtons[2].props["aria-pressed"] === true
+    && textOf(effortButtons[0]) === zhDict["effort.default"]
+    && textOf(effortButtons[1]) === zhDict["effort.low"]
+    && textOf(effortButtons[2]) === zhDict["effort.high"]
+    && textOf(blocksOf(councilWithEffort, "cohub-effort-now")[0]).includes(zhDict["effort.high"]));
+  effortButtons[1]?.props.onClick?.();
+  check("点击强度档位调用 editCouncillor(index, reasoningEffort, id)",
+    effortCalls.length === 1 && effortCalls[0][0] === 0
+    && effortCalls[0][1] === "reasoningEffort" && effortCalls[0][2] === "low");
+  const councilUnsupportedEffort = render(baseState({
+    tab: "councillors",
+    providers: [{ id: "p1", label: "Provider 1" }],
+    modelsByProvider: { p1: [{ id: "m1", label: "Model 1" }, { id: "m2", label: "Model 2" }] },
+    effortsByModel: { p1: { m1: [{ id: "low", label: "低" }, { id: "high", label: "高" }] } },
+    councillors: [{ name: "architect", provider: "p1", model: "m2", reasoningEffort: "high", prompt: "" }],
+  }));
+  const unsupportedButtons = collect(blocksOf(councilUnsupportedEffort, "cohub-effort-buttons")[0], "button");
+  check("模型不支持强度时禁用除默认外的档位并提示，仍保留已存值展示",
+    unsupportedButtons.length === 4
+    && unsupportedButtons[0].props.disabled === false
+    && unsupportedButtons.slice(1).every((b) => b.props.disabled === true)
+    && textOf(councilUnsupportedEffort).includes(zhDict["roleModelEffortUnsupported"])
+    && textOf(blocksOf(councilUnsupportedEffort, "cohub-effort-now")[0]).includes(zhDict["effort.high"]));
+  const councilCatalogDown = render(baseState({
+    tab: "councillors",
+    catalogStatus: "error",
+    effortsByModel: {},
+    providers: [{ id: "p1", label: "Provider 1" }],
+    modelsByProvider: { p1: [{ id: "m1", label: "Model 1" }] },
+    councillors: [{ name: "architect", provider: "p1", model: "m1", prompt: "" }],
+  }));
+  const downButtons = collect(blocksOf(councilCatalogDown, "cohub-effort-buttons")[0], "button");
+  check("目录未就绪时强度控件降级为字面档位且不禁用",
+    downButtons.length === 4 && downButtons.every((b) => b.props.disabled === false)
+    && downButtons.map((b) => b.props.value).join(",") === ",low,medium,high");
   const councilReadOnly = render(baseState({
     tab: "councillors",
     writable: false,
@@ -1371,6 +1438,9 @@ let enDict: Record<string, string> = {};
     roCouncilInputs.length === 4 && roCouncilInputs.every((el) => el.props.disabled === true)
     && collect(councilReadOnly, "button").filter((b) => b.props?.role === "tab").length === 0
     && !!roCouncilPanel && textOf(roCouncilPanel).includes(zhDict["readOnly"]));
+  const roEffortButtons = collect(blocksOf(councilReadOnly, "cohub-effort-buttons")[0], "button");
+  check("只读态 councillor 强度按钮全部禁用",
+    roEffortButtons.length >= 1 && roEffortButtons.every((b) => b.props.disabled === true));
   const councilConflicted = render(baseState({
     tab: "councillors",
     conflicted: true,
