@@ -133,8 +133,8 @@ export function appendSharedTaskGuidance(prompt: string, taskId: string): string
   const guidance = [
     "",
     "【DSH 共享任务】本次委派已登记为共享任务 " + taskId + "（Agent Teams）。",
-    "- 启动后先用 team_task_get 读取该任务与最新 revision；如果尚未分配给你，用 team_task_update action=claim 认领。",
-    "- 执行中可用 team_task_update action=edit 追加关键进展；完成后用 team_task_list 或 team_task_get 取最新 revision，再以 action=complete 标记完成（带 expected_revision 语义的最新 revision）。",
+    "- 启动后先用 team_task_get 读取该任务与最新 revision；若任务尚未分配给你（owner 为空），用 team_task_update action=claim 认领。",
+    "- 执行中可用 team_task_update action=edit 追加关键进展；完成后先 team_task_get 取最新 revision，再以 team_task_update action=complete 标记完成。",
     "- 如果当前会话没有 team_task_* 工具（Team 模式未开启或宿主版本不支持），忽略本段，按原要求直接汇报结果。",
   ].join("\n");
   return prompt + guidance;
@@ -160,6 +160,31 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
     return svc;
   };
 
+  /**
+   * 取当前存活的调用方 agent：Agent Teams 的 rootOf 要求 caller 是同 id 的 live 实例；
+   * 后台任务可能跨轮执行，原 parent 句柄可能已被同会话的新实例替换（或会话暂离线）。
+   * 宿主没有 agents 服务（测试桩/极简宿主）时原样返回；明确离线时返回 undefined 跳过更新。
+   */
+  const resolveCaller = (caller: any): any => {
+    if (caller === null || typeof caller !== "object") return undefined;
+    const agents = readService(ctx, "agents");
+    if (agents === undefined || agents === null) return caller;
+    const id = typeof caller.id === "string" ? caller.id : "";
+    try {
+      const live = id.length > 0 && typeof agents.get === "function" ? agents.get(id) : undefined;
+      if (live !== undefined && live !== null) return live;
+    } catch { /* 走 list 兜底 */ }
+    try {
+      const live = listLiveAgents(agents);
+      const sid = caller?.session?.header?.id ?? caller?.session?.id;
+      const found = live.find((agent) => agent === caller
+        || (id.length > 0 && agent?.id === id)
+        || (typeof sid === "string" && sid.length > 0 && matchesSessionId(agent, sid)));
+      if (found !== undefined) return found;
+    } catch { /* 忽略 */ }
+    return undefined;
+  };
+
   const getView = async (caller: any, taskId: string): Promise<any> => {
     const svc = service();
     if (svc === undefined) return undefined;
@@ -169,11 +194,11 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
     }
   };
 
-  /** CAS 更新：读取最新 revision → 由 buildRequest 决定动作（返回 null 表示无需动作）；STALE 重试一次 */
+  /** CAS 更新：读取最新 revision → 由 buildRequest 决定动作（返回 null 表示无需动作）；STALE / 持久化未确认均重读后重试至多 2 次 */
   const update = async (caller: any, taskId: string, buildRequest: (view: any) => any): Promise<any> => {
     const svc = service();
     if (svc === undefined) return undefined;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       const view = await getView(caller, taskId);
       if (view === undefined || view?.status === "deleted") return view;
       const request = buildRequest(view);
@@ -182,7 +207,8 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
         await svc.updateTask(caller, { taskId, expectedRevision: view.revision, ...request });
         return (await getView(caller, taskId)) ?? view;
       } catch (error) {
-        if (attempt === 0 && errorCode(error) === "TEAM_TASK_STALE_REVISION") continue;
+        const code = errorCode(error);
+        if (attempt < 2 && (code === "TEAM_TASK_STALE_REVISION" || code === "TEAM_TASK_PERSISTENCE_UNCONFIRMED")) continue;
         throw error;
       }
     }
@@ -192,7 +218,7 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
   const enqueue = (taskId: string, label: string, op: () => Promise<void>): void => {
     const prev = chains.get(taskId) ?? Promise.resolve();
     const next = prev.catch(() => { /* 前序失败不阻断后续 */ }).then(op).catch((error: any) => {
-      warnOnce(label + ":" + errorCode(error), label + " 失败（已忽略）：" + (error instanceof Error ? error.message : String(error)));
+      warnOnce(label + ":" + taskId + ":" + errorCode(error), label + " 失败（已忽略）：" + (error instanceof Error ? error.message : String(error)));
     }).finally(() => {
       if (chains.get(taskId) === next) chains.delete(taskId);
     });
@@ -215,8 +241,10 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
     async create(caller, request) {
       const svc = service();
       if (svc === undefined) return undefined;
+      const liveCaller = resolveCaller(caller);
+      if (liveCaller === undefined) return undefined;
       try {
-        if (typeof svc.isEnabled === "function" && svc.isEnabled(caller) !== true) return undefined;
+        if (typeof svc.isEnabled === "function" && svc.isEnabled(liveCaller) !== true) return undefined;
       } catch {
         return undefined;
       }
@@ -224,7 +252,7 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
       const description = clip(typeof request?.description === "string" ? request.description : "", 16384);
       if (subject.length === 0 || description.trim().length === 0) return undefined;
       try {
-        const view = await svc.createTask(caller, { subject, description });
+        const view = await svc.createTask(liveCaller, { subject, description });
         const id = typeof view?.id === "string" && view.id.length > 0 ? view.id : undefined;
         return id === undefined ? undefined : { id };
       } catch (error) {
@@ -237,7 +265,9 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
       if (typeof taskId !== "string" || taskId.length === 0) return;
       if (typeof childSessionId !== "string" || childSessionId.length === 0) return;
       enqueue(taskId, "bind", async () => {
-        await update(caller, taskId, (view: any) => {
+        const liveCaller = resolveCaller(caller);
+        if (liveCaller === undefined) { warnOnce("caller-offline", "调用方会话当前不在线，跳过共享任务改派（任务保留在任务板）"); return; }
+        await update(liveCaller, taskId, (view: any) => {
           if (view?.status !== "pending" && view?.status !== "in_progress") return null;
           if (view?.ownerId === childSessionId) return null;
           if (view?.ready !== true) return null;
@@ -251,16 +281,19 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
       const status = outcome?.status ?? "failed";
       const detail = typeof outcome?.detail === "string" ? outcome.detail.replace(/\s+/g, " ").trim() : "";
       enqueue(taskId, "settle", async () => {
+        const liveCaller = resolveCaller(caller);
+        if (liveCaller === undefined) { warnOnce("caller-offline", "调用方会话当前不在线，跳过共享任务结算（任务保留在任务板）"); return; }
+        const activeCaller = liveCaller;
         if (status === "completed") {
-          const first = await getView(caller, taskId);
+          const first = await getView(activeCaller, taskId);
           if (first === undefined || first?.status === "deleted" || first?.status === "completed") return;
           if (first.status === "pending") {
             if (first.ready !== true) {
-              await appendNote(caller, taskId, "\n\n[CoHub] 委派已执行完成，但共享任务存在未完成依赖，无法标记完成。");
+              await appendNote(activeCaller, taskId, "\n\n[CoHub] 委派已执行完成，但共享任务存在未完成依赖，无法标记完成。");
               return;
             }
-            const callerId = callerSessionId(caller);
-            const claimed = await update(caller, taskId, (view: any) => {
+            const callerId = callerSessionId(activeCaller);
+            const claimed = await update(activeCaller, taskId, (view: any) => {
               if (view?.status !== "pending" || view?.ready !== true) return null;
               if (view?.ownerId !== undefined && view.ownerId !== callerId && callerId !== undefined) {
                 return { action: "reassign", owner: callerId };
@@ -269,20 +302,20 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
             });
             if (!claimed || claimed.status !== "in_progress") return;
           }
-          await update(caller, taskId, (view: any) => view?.status === "in_progress" ? { action: "complete" } : null);
+          await update(activeCaller, taskId, (view: any) => view?.status === "in_progress" ? { action: "complete" } : null);
           return;
         }
         // failed / killed / timeout：确保任务回到 pending 并追加未完成说明（保留失败原因供重派者查看）
-        const first = await getView(caller, taskId);
+        const first = await getView(activeCaller, taskId);
         if (first === undefined || first?.status === "deleted") return;
         if (first.status === "completed") {
-          await update(caller, taskId, (view: any) => view?.status === "completed" ? { action: "reopen" } : null);
+          await update(activeCaller, taskId, (view: any) => view?.status === "completed" ? { action: "reopen" } : null);
         } else if (first.status === "in_progress") {
-          await update(caller, taskId, (view: any) => view?.status === "in_progress" ? { action: "release" } : null);
+          await update(activeCaller, taskId, (view: any) => view?.status === "in_progress" ? { action: "release" } : null);
         }
         const label = status === "killed" ? "已取消" : status === "timeout" ? "超时" : "未完成";
         const suffix = detail.length > 0 ? "：" + clip(detail, 400) : "";
-        await appendNote(caller, taskId, "\n\n[CoHub] 本次委派" + label + suffix);
+        await appendNote(activeCaller, taskId, "\n\n[CoHub] 本次委派" + label + suffix);
       });
     },
 
@@ -290,7 +323,9 @@ export function createTeamTasksBridge(ctx: any, logger: any = ctx?.logger): Dele
       if (typeof taskId !== "string" || taskId.length === 0) return;
       enqueue(taskId, "discard", async () => {
         try {
-          await update(caller, taskId, (view: any) => {
+          const liveCaller = resolveCaller(caller);
+          if (liveCaller === undefined) return;
+          await update(liveCaller, taskId, (view: any) => {
             if (view?.status === "deleted") return null;
             return { action: "delete" };
           });
@@ -354,6 +389,12 @@ export function installAgentTeamsAutoEnable(ctx: any, readSnapshot: () => any): 
   };
 
   const onCreated = (payload: any): void => { ensure(payload?.agent ?? payload); };
+  // 服务晚就绪兜底：Cordis 在服务绑定刷新时广播 internal/service，收到 agentTeams 后扫描现存根会话
+  const onService = (...args: any[]): void => {
+    const name = typeof args[0] === "string" ? args[0] : args[1]?.name;
+    if (name !== "agentTeams") return;
+    for (const agent of listLiveAgents(readService(ctx, "agents"))) ensure(agent);
+  };
   const onSessionEvent = (...args: any[]): void => {
     const parsed = parsePresetSelectedEvent(args);
     if (parsed === undefined) return;
@@ -365,15 +406,17 @@ export function installAgentTeamsAutoEnable(ctx: any, readSnapshot: () => any): 
   };
   let offCreated: any;
   let offSelected: any;
+  let offService: any;
   try { offCreated = ctx.on("agent/created", onCreated); } catch { offCreated = undefined; }
   try { offSelected = ctx.on("session/event", onSessionEvent); } catch { offSelected = undefined; }
+  try { offService = ctx.on("internal/service", onService); } catch { offService = undefined; }
   for (const agent of listLiveAgents(readService(ctx, "agents"))) ensure(agent);
 
   let disposed = false;
   return () => {
     if (disposed) return;
     disposed = true;
-    for (const off of [offCreated, offSelected]) {
+    for (const off of [offCreated, offSelected, offService]) {
       try { if (typeof off === "function") off(); } catch { /* 忽略 */ }
     }
   };

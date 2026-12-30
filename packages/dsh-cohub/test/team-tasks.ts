@@ -39,6 +39,7 @@ function createFakeTeam(options: FakeTeamOptions = {}) {
   const tasks = new Map<string, any>();
   const enabled = new Set<any>();
   const staleOnce = new Set<string>();
+  const staleCounts = new Map<string, number>();
   const children = new Set<string>();
   const calls = { create: [] as any[], update: [] as any[], setEnabled: [] as any[] };
   let nextId = 0;
@@ -60,6 +61,7 @@ function createFakeTeam(options: FakeTeamOptions = {}) {
     },
     allowChild(id: string) { children.add(id); },
     staleOnce(id: string) { staleOnce.add(id); },
+    staleTimes(id: string, count: number) { staleCounts.set(id, count); },
     state(id: string) { return tasks.get(id); },
     patch(id: string, patch: any) { const task = tasks.get(id); if (task !== undefined) tasks.set(id, { ...task, ...patch }); },
     async createTask(caller: any, request: any) {
@@ -81,6 +83,11 @@ function createFakeTeam(options: FakeTeamOptions = {}) {
       calls.update.push({ caller: caller?.id, ...request });
       if (staleOnce.has(request.taskId)) {
         staleOnce.delete(request.taskId);
+        throw teamError("TEAM_TASK_STALE_REVISION");
+      }
+      const pendingStale = staleCounts.get(request.taskId) ?? 0;
+      if (pendingStale > 0) {
+        if (pendingStale <= 1) staleCounts.delete(request.taskId); else staleCounts.set(request.taskId, pendingStale - 1);
         throw teamError("TEAM_TASK_STALE_REVISION");
       }
       const task = tasks.get(request.taskId);
@@ -150,6 +157,7 @@ function createFakeTeam(options: FakeTeamOptions = {}) {
     service, tasks, calls, enabled, children, rootId,
     allowChild: (id: string) => service.allowChild(id),
     staleOnce: (id: string) => service.staleOnce(id),
+    staleTimes: (id: string, count: number) => service.staleTimes(id, count),
     state: (id: string) => service.state(id),
     patch: (id: string, patch: any) => service.patch(id, patch),
   };
@@ -260,6 +268,28 @@ async function main(): Promise<void> {
     await bridge.flush();
     check("已绑定任务在 CAS 冲突重试后完成", fake.state(boundTask!.id).status === "completed");
     check("CAS 冲突触发过一次额外更新", fake.calls.update.filter((c) => c.taskId === boundTask!.id).length >= 3);
+    const twiceTask = await bridge.create(caller, { subject: "s1b", description: "d1b" });
+    bridge.onBound(caller, twiceTask!.id, "child-1");
+    await bridge.flush();
+    fake.staleTimes(twiceTask!.id, 2);
+    bridge.onSettled(caller, twiceTask!.id, { status: "completed" });
+    await bridge.flush();
+    check("连续两次 CAS 冲突仍重试成功完成", fake.state(twiceTask!.id).status === "completed");
+    const rawUpdate = fake.service.updateTask;
+    let unconfirmedNext = false;
+    fake.service.updateTask = async (callerArg: any, request: any) => {
+      const result = await rawUpdate(callerArg, request);
+      if (unconfirmedNext) { unconfirmedNext = false; throw teamError("TEAM_TASK_PERSISTENCE_UNCONFIRMED"); }
+      return result;
+    };
+    const unconfirmedTask = await bridge.create(caller, { subject: "s1c", description: "d1c" });
+    bridge.onBound(caller, unconfirmedTask!.id, "child-1");
+    await bridge.flush();
+    unconfirmedNext = true;
+    bridge.onSettled(caller, unconfirmedTask!.id, { status: "completed" });
+    await bridge.flush();
+    fake.service.updateTask = rawUpdate;
+    check("持久化未确认（写已生效）→ 重读后不再重复写入且任务完成", fake.state(unconfirmedTask!.id).status === "completed" && log.warnings.length === 0);
     const pendingTask = await bridge.create(caller, { subject: "s2", description: "d2" });
     bridge.onSettled(caller, pendingTask!.id, { status: "completed" });
     await bridge.flush();
@@ -280,6 +310,42 @@ async function main(): Promise<void> {
     bridge.onSettled(caller, already!.id, { status: "completed" });
     await bridge.flush();
     check("已完成任务不重复更新", fake.calls.update.length === updatesBefore);
+  }
+
+  // ── 用例 4b：调用方存活解析（后台任务跨轮） ──────────────────────────
+  group("用例 4b：调用方句柄失效时改用当前存活实例 / 离线跳过");
+  {
+    const fake = createFakeTeam({ enabled: true });
+    fake.allowChild("child-1");
+    const liveRoot = { id: "lead-root", mark: "live" };
+    const seenCreate: any[] = [];
+    const seenUpdate: any[] = [];
+    const rawCreate = fake.service.createTask;
+    const rawUpdate = fake.service.updateTask;
+    fake.service.createTask = async (caller: any, request: any) => { seenCreate.push(caller); return rawCreate(caller, request); };
+    fake.service.updateTask = async (caller: any, request: any) => { seenUpdate.push(caller); return rawUpdate(caller, request); };
+    const agents = { get: (id: string) => (id === "lead-root" ? liveRoot : undefined), list: () => [liveRoot] };
+    const bridge = createTeamTasksBridge({ agentTeams: fake.service, agents }, makeLogger().logger);
+    const staleCaller = { id: "lead-root", mark: "stale-parent" };
+    const created = await bridge.create(staleCaller, { subject: "s", description: "d" });
+    check("create 使用当前存活的调用方实例", created !== undefined && seenCreate.length > 0 && seenCreate[0] === liveRoot);
+    bridge.onBound(staleCaller, created!.id, "child-1");
+    await bridge.flush();
+    check("onBound 用存活实例改派成功", fake.state(created!.id).status === "in_progress" && fake.state(created!.id).ownerId === "child-1" && seenUpdate.every((c) => c === liveRoot));
+    bridge.onSettled(staleCaller, created!.id, { status: "completed" });
+    await bridge.flush();
+    check("onSettled 用存活实例完成", fake.state(created!.id).status === "completed" && seenUpdate.every((c) => c === liveRoot));
+
+    const offlineFake = createFakeTeam({ enabled: true });
+    const offlineLog = makeLogger();
+    const offlineBridge = createTeamTasksBridge({ agentTeams: offlineFake.service, agents: { get: () => undefined, list: () => [] } }, offlineLog.logger);
+    const offlineCaller = { id: "lead-root" };
+    const offlineMaker = createTeamTasksBridge({ agentTeams: offlineFake.service }, makeLogger().logger);
+    const offlineTask = await offlineMaker.create(offlineCaller, { subject: "offline", description: "d" });
+    offlineBridge.onBound(offlineCaller, offlineTask!.id, "child-1");
+    offlineBridge.onSettled(offlineCaller, offlineTask!.id, { status: "completed" });
+    await offlineBridge.flush();
+    check("调用方离线 → 跳过绑定与结算且只告警一次", offlineFake.state(offlineTask!.id).status === "pending" && offlineLog.warnings.filter((w) => w.includes("不在线")).length === 1);
   }
 
   // ── 用例 5：失败 / 取消 / 超时 ──────────────────────────────────────
@@ -357,7 +423,7 @@ async function main(): Promise<void> {
       return agent;
     };
     const dispose = installAgentTeamsAutoEnable(ctx, () => ({ teams: [] }));
-    check("安装时注册 agent/created 与 session/event", typeof handlers["agent/created"] === "function" && typeof handlers["session/event"] === "function");
+    check("安装时注册 agent/created / session/event / internal/service", typeof handlers["agent/created"] === "function" && typeof handlers["session/event"] === "function" && typeof handlers["internal/service"] === "function");
     const root = makeAgent("lead-root", "co-orchestrator");
     liveAgents.push(root);
     handlers["agent/created"]({ agent: root });
@@ -448,6 +514,28 @@ async function main(): Promise<void> {
     lateHandlers["agent/created"]?.({ agent: lateRoot });
     await waitFor(() => lateFake.enabled.has("late-root"));
     check("agentTeams 服务就绪后由后续事件触发开启", lateFake.enabled.has("late-root") && lateFake.calls.setEnabled.length === 1);
+    // 服务晚就绪且此后再无 agent/created 或 preset 事件：靠 Cordis internal/service 广播补扫
+    const serviceLateFake = createFakeTeam({ enabled: false });
+    const serviceLateHandlers: Record<string, any> = {};
+    const serviceLateAgents: any[] = [];
+    let serviceLateValue: any = undefined;
+    const serviceLateCtx: any = {
+      logger: { warn: () => {}, info: () => {} },
+      get(name: string) {
+        if (name === "agentTeams") return serviceLateValue;
+        if (name === "agents") return { list: () => serviceLateAgents };
+        return undefined;
+      },
+      on(event: string, handler: any) { serviceLateHandlers[event] = handler; return () => { if (serviceLateHandlers[event] === handler) delete serviceLateHandlers[event]; }; },
+    };
+    installAgentTeamsAutoEnable(serviceLateCtx, () => ({ teams: [] }));
+    serviceLateAgents.push(makeAgent("svc-late-root", "co-orchestrator"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    check("安装时服务缺失 → 存量根会话暂不开启", !serviceLateFake.enabled.has("svc-late-root"));
+    serviceLateValue = serviceLateFake.service;
+    serviceLateHandlers["internal/service"]?.("agentTeams", serviceLateFake.service);
+    await waitFor(() => serviceLateFake.enabled.has("svc-late-root"));
+    check("服务就绪广播 internal/service → 无新事件也补扫开启", serviceLateFake.enabled.has("svc-late-root") && serviceLateFake.calls.setEnabled.length === 1);
     disposeLate();
   }
 
