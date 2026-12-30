@@ -12,7 +12,7 @@
 //      不依赖 engines.dsh 结果，不把 peer 伪装成 engines.dsh，不自行实现 semver。范围须显式允许所需预发布版本
 //      （例如 ^4.1.0 不匹配 4.2.2-alpha.3，必须写出 4.2.2-alpha.3）。
 // 输入缺失、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容一律退出码 1（绝不 SKIP）；全部通过退出码 0。
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -154,6 +154,48 @@ for (const [spec, symbols] of CONTRACTS) {
       missing.length ? "缺少导出: " + missing.join(", ") + "（" + file + "）" : undefined);
   } catch (error) {
     check(spec + " 可解析并加载", false, (error && error.message) || String(error));
+  }
+}
+
+// ── 2b. 预设引用校验：预设（及运行时生成的团队预设源）提到的每个 @deepseek-ai/dsh-* 插件包都必须在 SDK 显式安装 ──
+// 仅校验插件兼容版本还不够：DSH 0.3.0-rc.3 移除了 workflow / Ralph 系列包，旧 preset 仍引用它们时
+// 会在挂载时留下 never started 行，导致整个 preset 加载失败。
+console.log("== 2b. 预设引用插件显式存在校验 ==");
+function collectFiles(path, out = []) {
+  const entries = readdirSync(path, { withFileTypes: true });
+  for (const entry of entries) {
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) collectFiles(child, out);
+    else if (entry.isFile()) out.push(child);
+  }
+  return out;
+}
+// 只扫描真正声明插件的行：presets 下的 YAML 里 `name:` 行（SKILL.md 等文档
+// 会举例引用可选 provider 包，不能当成预设依赖）与 team-presets.ts 的插件字面量。
+const teamPresetsSource = join(packagesDir, "dsh-cohub", "src", "team-presets.ts");
+const presetReferenceFiles = [
+  ...collectFiles(join(packagesDir, "dsh-cohub", "presets")).filter((file) => /\.ya?ml$/i.test(file)),
+  teamPresetsSource,
+];
+const presetReferences = new Map();
+for (const file of presetReferenceFiles) {
+  const text = readFileSync(file, "utf8");
+  const pattern = file === teamPresetsSource
+    ? /\bname:\s*["'](@deepseek-ai\/dsh-[a-z0-9-]+)["']/g
+    : /^[ \t]*(?:-[ \t]+)?name:[ \t]*['"]?(@deepseek-ai\/dsh-[a-z0-9-]+)['"]?[ \t]*(?:#.*)?\r?$/gm;
+  for (const match of text.matchAll(pattern)) {
+    if (!presetReferences.has(match[1])) presetReferences.set(match[1], file);
+  }
+}
+check("预设与团队预设源包含可校验的 DSH 插件引用", presetReferences.size > 0);
+for (const [name, file] of [...presetReferences].sort(([a], [b]) => a.localeCompare(b))) {
+  try {
+    const pkg = sdkInstalled(name);
+    check("预设引用的 " + name + " 显式存在于 SDK（" + file + "）", existsSync(join(pkg.root, "package.json")),
+      existsSync(join(pkg.root, "package.json")) ? undefined : "SDK 内缺少该包；请从预设移除已退役引用或升级 CoHub");
+  } catch (error) {
+    check("预设引用的 " + name + " 显式存在于 SDK（" + file + "）", false,
+      ((error && error.message) || String(error)) + "；请从预设移除已退役引用");
   }
 }
 

@@ -151,7 +151,6 @@ const READ_ONLY_DENY: readonly string[] = [
   "edit",
   SHELL_TOOL,
   "create_worktree",
-  "workflow",
   "delegate_batch",
   "delegate_control",
   "subagent",
@@ -161,7 +160,6 @@ const READ_ONLY_DENY: readonly string[] = [
 /** 写类档位裁剪：能干活的工具都留，只裁「再往下委派」与建工作树（避免无限套娃） */
 const WRITE_DENY: readonly string[] = [
   "create_worktree",
-  "workflow",
   "delegate_batch",
   "delegate_control",
   "subagent",
@@ -217,7 +215,6 @@ export const WRITE_CAPABLE_TOOLS: readonly string[] = [
   "bash",
   "pwsh",
   "create_worktree",
-  "workflow",
   // Config.roleOverrides / customRoles 保存的是插件 id（而不是插件注册出的工具名）。
   // 兼容短 id、包内短名与完整包名；未知 id 仍保持 fail-closed，只读处理。
   "tool-fs",

@@ -91,6 +91,9 @@ for (const name of presetNames) {
   const rows = rowsOf(text);
   check("能解析出顶层条目", rows.length > 0);
   check("不含制表符缩进（YAML 非法）", !/^\t/m.test(text));
+  check("不引用 DSH 0.3.0-rc.3 已退役的 workflow / ralph 插件包",
+    !/@deepseek-ai\/dsh-(?:workflow-ptc|tool-workflow|tool-ralph)\b/.test(text));
+  check("不声明已退役的 workflowEngine 隔离", !/^\s*workflowEngine\s*:/m.test(text));
 
   const byId = new Map(rows.map((r) => [r.id, r.block]));
 
@@ -167,7 +170,7 @@ for (const name of presetNames) {
   }
 
   if (name === CORDIS_EXECUTOR_PRESET) {
-    for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-workflow", "workflow-ptc", "tool-goal", "command-goal", "tool-ask-user"]) {
+    for (const id of ["delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-goal", "command-goal", "tool-ask-user"]) {
       check(`Cordis 执行 preset 不挂递归调度行 ${id}`, !byId.has(id));
     }
     check("Cordis 执行 preset 保留 co-cordis-plugin", byId.has("co-cordis-plugin"));

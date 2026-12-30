@@ -3,7 +3,7 @@
 # 背景：此前 cohub 的 delegate 只传 toolFilter（per-child 收窄），子代理仍完整继承
 # 父 preset co-orchestrator —— 于是每个子代理都背着一份「你是主调度者、绝不亲自
 # 操作文件」的 persona（实测每子代理白烧 ≈2.4k tokens），且工具表里还带着
-# delegate / delegate_batch / subagent / subagent_fork / workflow 等委派类工具。
+# delegate / delegate_batch / subagent / subagent_fork 等委派类工具。
 #
 # 修复：DSH 0.2.1 的 SubagentStartRequest.agentPreset 是一等字段，child 创建时走
 # presets.mount(childCtx, id)（见 dsh-subagent lib/types/child-agent.js
@@ -58,7 +58,7 @@
   name: '@deepseek-ai/dsh-skill-filesystem'
 
 # 不挂（与 write 版一致）：delegation / delegation-subagents / tool-subagent* /
-# tool-workflow / tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
+# tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
 # 不挂 shell：只读代理不需要执行命令（真正的只读保证）。
 
 # ── 上下文压缩（参数照 co-orchestrator 现有值）─────────────────────────────

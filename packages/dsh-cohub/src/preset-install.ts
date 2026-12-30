@@ -69,6 +69,8 @@ export interface PresetInstallResult {
   removed: string[];
   /** 本次被就地关闭自动压缩（compaction-basic.auto=false）的 preset id */
   autoDisabled?: string[];
+  /** 本次从本地组合中移除已退役 workflow / Ralph 插件引用的 preset id */
+  retiredReferencesRemoved?: string[];
   /** 台账损坏 / 读写失败等降级原因（有值表示台账不可用） */
   degraded?: string;
 }
@@ -313,6 +315,7 @@ export function installShippedPresets(
         logger?.warn?.(`cohub: 移除废弃 agent preset ${id} 失败`, error);
       }
     }
+    result.retiredReferencesRemoved = migrateInstalledPresetRetiredReferences(userRoot, record, logger);
     result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
     writeRecordSafe(userRoot, record, logger);
     return result;
@@ -407,6 +410,7 @@ export function installShippedPresets(
     }
   }
 
+  result.retiredReferencesRemoved = migrateInstalledPresetRetiredReferences(userRoot, record, logger);
   result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
   writeRecordSafe(userRoot, record, logger);
   return result;
@@ -602,6 +606,156 @@ export function disableAutoCompactionInText(text: string): { text: string; chang
   return { text: changed ? lines.join("\n") : text, changed };
 }
 
+/** DSH 0.3.0-rc.3 起正式移除的 workflow / Ralph 插件包。 */
+const RETIRED_PRESET_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
+  "@deepseek-ai/dsh-workflow-ptc",
+  "@deepseek-ai/dsh-tool-workflow",
+  "@deepseek-ai/dsh-tool-ralph",
+  "@deepseek-ai/dsh-client-ui-workflow-run",
+]);
+
+function isCompositionItem(line: string | undefined): boolean {
+  return line !== undefined && line.trimStart().startsWith("- ");
+}
+
+/** 取某个块序列（preset 顶层 plugins 或 cordis:group 的 config 列表）的直接插件行。 */
+function compositionItems(lines: string[], range: LineRange): LineRange[] {
+  const children = childRanges(lines, range);
+  if (children.length === 0 || !isCompositionItem(lines[children[0]!.start])) return [];
+  return children;
+}
+
+/** 从单行 flow map（如 `{ workflowEngine: true, other: 1 }`）移除指定键。 */
+function removeFlowMapKey(mapText: string, key: string): { text: string; removed: boolean } {
+  if (!mapText.startsWith("{") || !mapText.endsWith("}")) return { text: mapText, removed: false };
+  const inner = mapText.slice(1, -1);
+  const fields: string[] = [];
+  const stack: string[] = [];
+  let quote: string | undefined;
+  let start = 0;
+  for (let i = 0; i <= inner.length; i++) {
+    const char = i < inner.length ? inner[i]! : ",";
+    if (quote) {
+      if (quote === '"' && char === "\\") i++;
+      else if (quote === "'" && char === "'" && inner[i + 1] === "'") i++;
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === '"' || char === "'") quote = char;
+    else if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
+    else if (char === "}" || char === "]") {
+      if (stack.pop() !== char) return { text: mapText, removed: false };
+    } else if (char === "," && stack.length === 0) {
+      fields.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote || stack.length > 0) return { text: mapText, removed: false };
+  const kept: string[] = [];
+  let removed = false;
+  for (const field of fields) {
+    if (!field.trim()) continue;
+    const match = /^[ \t]*(?:(["'])([\w-]+)\1|([\w-]+))[ \t]*:/.exec(field);
+    if (match && (match[2] ?? match[3]) === key) {
+      removed = true;
+      continue;
+    }
+    kept.push(field.trim());
+  }
+  if (!removed) return { text: mapText, removed: false };
+  return { text: kept.length > 0 ? "{ " + kept.join(", ") + " }" : "", removed: true };
+}
+
+function mergeLineRanges(ranges: LineRange[]): LineRange[] {
+  const sorted = ranges
+    .filter((range) => range.end > range.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: LineRange[] = [];
+  for (const range of sorted) {
+    const last = merged.at(-1);
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ start: range.start, end: range.end });
+  }
+  return merged;
+}
+
+/**
+ * 收集清理动作：删除退役插件行 / 从 isolate 移除 workflowEngine；
+ * 若 cordis:group 的直接插件行全部被删，则整组一并移除（避免留下空 group）。
+ */
+function collectRetiredReferenceCleanup(
+  lines: string[],
+  range: LineRange,
+  deletions: LineRange[],
+  replacements: Map<number, string>,
+): void {
+  for (const row of compositionItems(lines, range)) {
+    const name = scalar(findField(lines, row, "name"));
+    if (name !== undefined && RETIRED_PRESET_PLUGIN_PACKAGES.has(name)) {
+      deletions.push(row);
+      continue;
+    }
+
+    const isolate = findField(lines, row, "isolate");
+    if (isolate) {
+      const isolateIsBlock = isolate.value === "" || isolate.value.startsWith("#");
+      if (isolateIsBlock) {
+        const field = findField(lines, isolate, "workflowEngine", false);
+        if (field) {
+          const siblings = childRanges(lines, isolate).filter((item) => item.start !== field.line);
+          deletions.push({ start: field.line, end: field.end });
+          if (siblings.length === 0) deletions.push({ start: isolate.line, end: isolate.line + 1 });
+        }
+      } else {
+        const mapText = scalar(isolate);
+        if (mapText?.startsWith("{")) {
+          const next = removeFlowMapKey(mapText, "workflowEngine");
+          if (next.removed) {
+            const raw = lines[isolate.line]!;
+            const at = raw.lastIndexOf(mapText);
+            if (at >= 0) {
+              if (next.text === "") deletions.push({ start: isolate.line, end: isolate.line + 1 });
+              else replacements.set(isolate.line, raw.slice(0, at) + next.text + raw.slice(at + mapText.length));
+            }
+          }
+        }
+      }
+    }
+
+    if (name === "cordis:group") {
+      const config = findField(lines, row, "config");
+      if (config && isBlock(config)) {
+        const children = compositionItems(lines, config);
+        if (children.length > 0) {
+          collectRetiredReferenceCleanup(lines, config, deletions, replacements);
+          const allRemoved = children.every((child) =>
+            deletions.some((deleted) => deleted.start <= child.start && deleted.end >= child.end));
+          if (allRemoved) deletions.push(row);
+        }
+      }
+    }
+  }
+}
+
+/** 仅移除已退役的 workflow / Ralph 插件引用与 workflowEngine 隔离，保留其它自定义内容。 */
+export function removeRetiredPluginReferencesInText(text: string): { text: string; changed: boolean } {
+  const lines = text.split("\n");
+  let changed = false;
+  for (let pass = 0; pass < 16; pass++) {
+    const deletions: LineRange[] = [];
+    const replacements = new Map<number, string>();
+    collectRetiredReferenceCleanup(lines, { start: 0, end: lines.length }, deletions, replacements);
+    if (deletions.length === 0 && replacements.size === 0) break;
+    changed = true;
+    for (const [line, next] of replacements) lines[line] = next;
+    const merged = mergeLineRanges(deletions);
+    for (let i = merged.length - 1; i >= 0; i--) {
+      lines.splice(merged[i]!.start, merged[i]!.end - merged[i]!.start);
+    }
+  }
+  return { text: changed ? lines.join("\n") : text, changed };
+}
+
 function writeMigration(file: string, original: string, next: string): void {
   const mode = lstatSync(file).mode & 0o777;
   const temporary = `${file}.cohub-${randomUUID()}.tmp`;
@@ -633,6 +787,32 @@ function migrateInstalledPresetAutoCompaction(userRoot: string, record: InstallR
       changed.push(id);
     } catch (error) {
       logger?.warn?.(`cohub: 关闭 preset "${id}" 的自动压缩失败（下次启动会重试）`, error);
+    }
+  }
+  return changed;
+}
+
+/** 每次安装检查都执行：旧版写入的本地组合可能仍引用 DSH 已移除的 workflow / Ralph 插件。 */
+function migrateInstalledPresetRetiredReferences(userRoot: string, record: InstallRecord, logger?: any): string[] {
+  const changed: string[] = [];
+  for (const [id, entry] of Object.entries(record.presets)) {
+    const dir = join(userRoot, id);
+    const file = join(dir, PRESET_COMPOSITION);
+    try {
+      if (!existsSync(file) || !lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) continue;
+      const original = readFileSync(file, "utf8");
+      const patched = removeRetiredPluginReferencesInText(original);
+      if (!patched.changed) continue;
+      const tracked = entry.files[PRESET_COMPOSITION] === hashContent(original);
+      writeMigration(file, original, patched.text);
+      // 仅维护未自定义文件的基线；自定义文件仍沿用旧基线，后续升级继续保留本地内容。
+      if (tracked) entry.files[PRESET_COMPOSITION] = hashContent(patched.text);
+      changed.push(id);
+      logger?.warn?.(
+        `cohub: 已从 preset "${id}" 移除 DSH 已退役的 workflow / Ralph 插件引用（其它本地自定义内容保留）`,
+      );
+    } catch (error) {
+      logger?.warn?.(`cohub: 清理 preset "${id}" 的退役 workflow / Ralph 引用失败（下次启动会重试）`, error);
     }
   }
   return changed;

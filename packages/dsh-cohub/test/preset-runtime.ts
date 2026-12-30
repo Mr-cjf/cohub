@@ -158,7 +158,7 @@ check("Cordis 执行 preset 带专用执行工具与技能工具", [
   "tool-fs", "tool-fs-search", "tool-bash", "tool-pwsh", "co-cordis-plugin", "skill-filesystem", "tool-skill",
 ].every((id) => executorPluginIds.has(id)));
 check("Cordis 执行 preset 不带主调度入口", [
-  "delegation", "tool-workflow", "tool-goal", "tool-ask-user", "tool-jobs", "tool-web", "present",
+  "delegation", "delegation-subagents", "tool-subagent", "tool-subagent-fork", "tool-goal", "tool-ask-user", "tool-jobs", "tool-web", "present",
 ].every((id) => !executorPluginIds.has(id)));
 check("co-cordis 实际派发映射到执行 preset",
   resolveSkillAgentPreset("co-cordis") === "cohub-cordis-executor");

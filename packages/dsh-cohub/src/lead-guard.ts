@@ -59,7 +59,7 @@ import { isDispatchOnlyPresetId, PRIMARY_AGENT_ROLE } from "./roles.ts";
  *     `tools/pre-execute` 之后裁决「工具调用」，两者都够不到传输通道内部的 JS / Node API；
  *   · 所以把 run_code 当「调度传输」放行 = 把整条执行后门留在主代理手里。
  *
- * 派发能力不受影响：主代理用原生 `delegate` / `delegate_batch`（以及 subagent / workflow）
+ * 派发能力不受影响：主代理通过 CoHub 的 `delegate` / `delegate_batch` 与原生子代理工具
  * 委派，不需要 run_code。若将来要放开，必须先在本仓核实宿主提供**无 Node API** 的受限
  * runtime（例如禁止 `import` 的沙箱 worker），否则不得放行。
  */

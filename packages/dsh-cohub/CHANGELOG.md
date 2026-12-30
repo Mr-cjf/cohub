@@ -2,6 +2,15 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.26.1] - 2026-12-30
+
+### 修复
+
+- 移除 `cohub-cordis` 与 `co-orchestrator` 预设中对 DSH `0.3.0-rc.3` 起已移除的 `@deepseek-ai/dsh-workflow-ptc` / `@deepseek-ai/dsh-tool-workflow` / `@deepseek-ai/dsh-tool-ralph` 插件及 `workflowEngine` 隔离的引用，修复在 DSH 0.4.0-rc.2 下预设卡片显示「加载失败」且上述插件为 `never started` 的问题；团队预设生成逻辑同步不再输出 `workflowEngine` 隔离。
+- 升级已安装的 preset 时就地清理本地组合中残留的退役插件行、仅含退役插件的空 `cordis:group` 与 `workflowEngine` 隔离，保留其它本地自定义内容；未纳入安装台账的目录不改动。
+- 主代理调度白名单、`orchestrator` 技能与角色档位的工具裁剪表移除已退役的 `workflow` / `ralph` 工具说明或残留项，避免对未知工具名告警或误引用。
+- 兼容门禁 `test:dsh-compat` 新增检查：预设 YAML 的 `name:` 声明与团队预设生成的 `@deepseek-ai/dsh-*` 插件必须在目标 SDK 中显式存在（SKILL.md 等文档示例不计入）；预设、白名单、团队预设、迁移测试补充对应回归断言。宿主兼容范围不变。
+
 ## [0.26.0] - 2026-12-30
 
 ### 变更

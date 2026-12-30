@@ -7,7 +7,7 @@
 //      **普通 fork（只带 session.header.parentSession）不是子代理，必须照裁**。
 //   ② 白名单：LEAD_SCHEDULER_TOOL_ALLOW 是精确名字集合，不含任何执行工具、不含通配；
 //      调度面（delegate / delegate_batch / todo_write / skill / job_* / ask_user_question /
-//      目标 / 压缩 / 子代理控制 / workflow / present …）一个都不少；
+//      目标 / 压缩 / 子代理控制 / present …）一个都不少；
 //      **历史会话检索（session_search / session_event_* / session_trace）不在放行集**
 //      ——只读排查派 co-explorer，确认要写入才派 co-fixer（拒绝文案必须写清这条分工）。
 //   ③ 施加：`restrict({ allow })` 是唯一形态；被拒时按错误里的可裁清单求交集重试；
@@ -179,10 +179,11 @@ function makePluginCtx(presetId: string | undefined) {
     "delegate_batch", "delegate_control", ...panelTools, "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
-    "workflow", "ralph", "present",
+    "present",
     "compress", "decompress", "search_context", "acp_status", "acp_cache",
   ]) {
     check("调度类工具在白名单：" + name, allow.has(name));
+  }
   // 联网检索：主代理**不得**亲自联网（查事实是 co-librarian 的本职）。三处必须同时成立：
   // ① 不在白名单（restrict 会把它裁掉）；② isSchedulerToolName 为 false（dispatch 守卫会拒）；
   // ③ 拒绝文案明确指向 delegate_batch → co-librarian（模型知道下一步该派谁）。
@@ -201,6 +202,9 @@ function makePluginCtx(presetId: string | undefined) {
   check("联网拒绝名单与白名单零交集", LEAD_DENIED_WEB_TOOL_NAMES.every(name => !allow.has(name)));
   check("联网工具同时登记在执行黑名单（诊断日志能点出被裁掉的联网工具）",
     LEAD_DENIED_WEB_TOOL_NAMES.every(name => deny.has(name)));
+  for (const name of ["workflow", "ralph"]) {
+    check("已退役的编排工具不在白名单：" + name, !allow.has(name));
+    check("isSchedulerToolName(" + name + ") → false", isSchedulerToolName(name) === false);
   }
   // 历史会话检索：主代理**不得**亲自查会话库（会话历史同样是证据源，不是调度能力）。
   // 三处必须同时成立：① 不在白名单（restrict 裁掉）；② isSchedulerToolName 为 false

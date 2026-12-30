@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.26.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.26.1。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上。
@@ -41,6 +41,8 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 ### 2. 安装
 
 桌面版在插件管理中安装或更新 `dsh-cohub`。如果升级到 DSH `0.3.0-rc.2` 后只剩内置预设，请将插件更新到 `0.13.36` 或更高的兼容版本，按宿主提示重新加载。
+
+如果升级到 DSH `0.3.0-rc.3` 及以上后预设卡片显示加载失败（`workflow-ptc` / `tool-workflow` / `tool-ralph` 为 `never started`），请将插件更新到 `0.26.1` 或更高版本；旧版预设引用了这些宿主已移除的插件。升级后首次启动会就地清理已安装 preset 组合里残留的退役插件行与 `workflowEngine` 隔离，并保留其它本地自定义内容；若仍失败，可删除或还原本机 `~/.dsh/.agent-presets/` 下对应的 `agent.cordis.yml`。
 
 Web 版使用以下命令安装。
 
@@ -538,7 +540,7 @@ npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路�
 ```
 
 - 脚本参数：`--sdk` 必须指向独立安装 `@deepseek-ai/dsh` 后的 `node_modules` **绝对路径**，`--version` 必须是完整精确版本号（不接受范围或前缀）；例如验证 `0.4.0-alpha.1` 时，`--version` 写 `0.4.0-alpha.1`，`--sdk` 写该独立安装目录下的 `node_modules` 绝对路径。
-- 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出。
+- 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出；并校验预设 YAML 的 `name:` 声明与团队预设生成的插件包均在该 SDK 中显式存在（文档示例中的包名不计入）。
 - 宿主兼容判定分两套：调用传入 SDK 的 app-boot `getDshRuntimeVersion` / `evaluatePluginCompatibility`，**仅判定** `dsh-cohub` 与 `dsh-cohub-office` 两个插件的 `engines.dsh`（不用于 peer 判定）；两包每条直接 `peerDependencies`（含可选 peer、`dsh-client-locale`、独立版本的 `cordis` / `schemastery`）则从该 SDK 显式安装清单读取实际版本，直接用标准 npm `semver.satisfies` 的默认 prerelease 语义逐条独立判定，不开启 `includePrerelease`、不依赖 `engines.dsh` 的结果，也不把 peer 伪装成 `engines.dsh`。范围须显式允许所需预发布版本（例如 `^4.1.0` 不匹配 `4.2.2-alpha.3`，必须写出 `4.2.2-alpha.3`）。
 - **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不替代宿主加载插件时的版本校验。
 

@@ -2,6 +2,7 @@
 // 用法：node test/role-tool-id-compat.ts（node >= 24 类型剥离）；由 scripts/test-all.mjs 自动发现。
 // roleOverrides.tools 兼容旧配置中的插件 id，同时保持未知工具与显式低权限 fail-closed。
 import {
+  SHELL_TOOL,
   TIER_TOOLS,
   resolveRolePolicy,
   resolveSkillSnapshot,
@@ -61,7 +62,8 @@ const lowTierPolicy = resolveRolePolicy("co-fixer", {
   roleOverrides: [{ name: "co-fixer", tier: "ro", tools: fixerPluginIds }],
 });
 check("显式 ro 档位不会被含写能力的插件 id 提升", lowTierPolicy.tier === "ro" && lowTierPolicy.readOnly);
-check("只读裁剪仍拒绝 write / edit / bash", ["write", "edit", "bash"].every((name) => TIER_TOOLS.ro.deny.includes(name)));
+check("只读裁剪仍拒绝 write / edit / 当前平台 shell",
+  ["write", "edit", SHELL_TOOL].every((name) => TIER_TOOLS.ro.deny.includes(name)));
 check("快照保留原始 tools，后续解析使用相同来源",
   lowTierRole.ok && JSON.stringify(lowTierRole.role.tools) === JSON.stringify(fixerPluginIds));
 

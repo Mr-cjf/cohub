@@ -97,6 +97,7 @@ function collectIds(lines: any[]): string[] {
   return lines.flatMap((line) => [line.id, ...(Array.isArray(line.config) ? collectIds(line.config) : [])]);
 }
 const allPluginIds = collectIds(sample.plugins);
+const delegationGroup = sample.plugins.find((line: any) => line.id === "delegation-subagents");
 console.log("  样例 register 参数：", JSON.stringify({
   id: sample.id,
   name: sample.name,
@@ -107,6 +108,7 @@ console.log("  样例 register 参数：", JSON.stringify({
   personaFirstLine: sample.plugins.find((l: any) => l.id === "persona").config.prefix.split("\n")[0],
 }));
 check("order 在档位 preset 之后（≥ " + TEAM_PRESET_ORDER_BASE + "）", sample.order >= TEAM_PRESET_ORDER_BASE);
+check("团队预设委派组不再携带已退役的 workflowEngine isolation", delegationGroup?.isolate === undefined);
 check("内置团队 order 40/41、用户团队 50/51", defs1[0]!.order === BUILTIN_TEAM_ORDER_BASE && defs1[1]!.order === BUILTIN_TEAM_ORDER_BASE + 1 && defs1[2]!.order === TEAM_PRESET_ORDER_BASE && defs1[3]!.order === TEAM_PRESET_ORDER_BASE + 1);
 check("description 含队长与成员", sample.description.includes("队长 co-orchestrator") && sample.description.includes("co-fixer"));
 check("persona 首行是团队身份", sample.plugins[0].id === "persona" && sample.plugins[0].config.prefix.startsWith("你是 cohub 团队「写作团队」的主代理"));

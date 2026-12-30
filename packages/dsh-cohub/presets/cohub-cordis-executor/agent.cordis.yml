@@ -1,7 +1,7 @@
 # cohub-cordis-executor agent preset —— co-cordis 专用执行子代理。
 #
 # 与 cohub-cordis 主调度 preset 的边界：保留 Cordis 动态工具、文件读写、搜索、Shell
-# 与随 preset 携带的两项技能；人格改为执行者，且不挂 delegation / workflow / goal 等
+# 与随 preset 携带的两项技能；人格改为执行者，且不挂 delegation / goal 等
 # 调度入口，避免 co-cordis 子代理再次委派或因继承主调度人格拒绝执行任务。
 
 # ── 身份（执行者）─────────────────────────────────────────────────────────

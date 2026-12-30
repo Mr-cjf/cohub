@@ -189,7 +189,7 @@
         headChars: 4096
         tailChars: 1024
 
-# ── delegation and workflows ────────────────────────────────────────────────
+# ── delegation ──────────────────────────────────────────────────────────────
 
 # The `subagents` registry and its spawn/fork backends live in the HOST
 # composition: the registry is a process singleton whose cross-session queries
@@ -197,17 +197,11 @@
 # registered once. This preset contributes the delegation TOOLS, which resolve
 # that host registry.
 #
-# `workflows` is different — nothing outside an agent reads it — so every row
-# that reaches it shares one entry-local realm here, and a consumer left
-# outside would resolve a host registry this preset does not populate.
-#
 # cohub 的 delegate / delegate_batch 由 dsh-cohub bundle 在 host plane 注册，
 # 与 preset 解耦，因此不需要在这里追加工具行。
 - id: delegation
   name: cordis:group
   group: true
-  isolate:
-    workflowEngine: true
   config:
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
@@ -248,22 +242,6 @@
         provider: claude-code
         toolName: subagent_claude_code
         maxDepth: provider-managed
-
-    # 0.2.1 无 dsh-workflow-worker-thread（asar 内 0 条目）；引擎包名是 dsh-workflow-ptc。
-    # config.provider 已核实为 workflow-ptc Config 的合法键（z.string().default("spawn")）。
-    - id: workflow-ptc
-      name: '@deepseek-ai/dsh-workflow-ptc'
-      config:
-        provider: spawn
-
-    - id: tool-workflow
-      name: '@deepseek-ai/dsh-tool-workflow'
-
-    - id: tool-ralph
-      name: '@deepseek-ai/dsh-tool-ralph'
-      config:
-        subagentProvider: spawn
-        maxRounds: 64
 
 # ── remaining model-facing rows ─────────────────────────────────────────────
 

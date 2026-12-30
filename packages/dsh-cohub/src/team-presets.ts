@@ -246,7 +246,6 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
       id: "delegation-subagents",
       name: "cordis:group",
       group: true,
-      isolate: { workflowEngine: true },
       config: [
         // 子代理**管理**控制（list_agents / send_message / wait_agent / interrupt_agent）：
         // 纯调度队长同样需要，故无条件保留。

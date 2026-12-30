@@ -32,24 +32,6 @@
       无 job 跟踪则前台串行；禁止在单个执行单元里并行启动全部 delegate；
       全程 Native 模式：用 persona 软约束主代理不亲自操作文件；批内并行由同条消息的多 tool_use 块承载，批间按依赖拓扑与写冲突串行。
 
-# ── 委派与调度工具面 ────────────────────────────────────────────────────
-# subagents 注册表与 spawn/fork 后端在宿主组合（host plane）；本 preset 提供委派工具。
-- id: delegation
-  name: cordis:group
-  group: true
-  isolate:
-    workflowEngine: true
-  config:
-    # 0.2.1 无 dsh-workflow-worker-thread（asar 内 0 条目）；引擎包名是 dsh-workflow-ptc。
-    # config.provider 已核实为 workflow-ptc Config 的合法键（z.string().default("spawn")）。
-    - id: workflow-ptc
-      name: '@deepseek-ai/dsh-workflow-ptc'
-      config:
-        provider: spawn
-
-    - id: tool-workflow
-      name: '@deepseek-ai/dsh-tool-workflow'
-
 # ── 技能（co-* 技能目录由 dsh-cohub 全局注册，本 preset 只需加载工具） ──
 # 注意：0.2.1 的 dsh-tool-skill 没有关闭技能目录注入的配置项
 # （Config 仅 catalogDescriptionMaxLength）。技能目录每轮都会注入，这是既定成本；
@@ -75,15 +57,11 @@
 - id: tool-goal
   name: '@deepseek-ai/dsh-tool-goal'
 
-# ── 子代理委派（修复：让 co-orchestrator 真正能 spawn co-* 子代理）───────────
-# 原 delegation group 仅挂 tool-workflow（编排多 agent 脚本），缺 spawn/fork 委派行。
-# 这里追加 spawn / fork / control / list-agents / ralph，让 subagent() / subagent_fork()
-# 等工具真正出现在主代理面前；persona「全部委派给专职子代理」才能落地。
+# ── 子代理委派（让 co-orchestrator 真正能 spawn co-* 子代理）────────────────
+# 只保留子代理管理控制；原生创建入口按下方注释关闭，派活走 cohub 的 delegate。
 - id: delegation-subagents
   name: cordis:group
   group: true
-  isolate:
-    workflowEngine: true
   config:
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'

@@ -2,8 +2,7 @@
  * 纯调度主代理**允许**持有的工具（精确白名单，`tools.restrict({ allow })` 的唯一输入）。
  *
  * 分组说明（每一组都必须能在「不亲自操作」的前提下完成调度）：
- *   · 委派面：delegate_batch（cohub 派发，0.16.0 起单任务也用 tasks 单元素）、council_session（多模型共识）、
- *     workflow / ralph（宿主原生编排）；
+ *   · 委派面：delegate_batch（cohub 派发，0.16.0 起单任务也用 tasks 单元素）、council_session（多模型共识）；
  *   · 子代理控制：list_agents / send_message / wait_agent / interrupt_agent /
  *     list_subagent_models；
  *   · 任务与目标：Timeline 五个任务工具、todo_write、create_goal / get_goal / update_goal、
@@ -37,15 +36,11 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "delegate_batch",
   "delegate_control",
   "council_session",
-  // 宿主原生编排（preset 已挂 workflow）
-  //
   // T3 包B：**不含** subagent / subagent_fork。宿主 dsh-tool-subagent 的模型参数 agent_preset
   // 只有在 preset 行配置 allowedAgentPresets 时才启用；纯调度 lead-only 组合没有配置，
   // 模型省略该参数 → 宿主按「继承父当前 preset」复制父组合。纯调度父没有执行工具可继承，
   // 派出的子代理是空壳（连 read 都没有），所以这两个精确创建入口既不在 preset 里注册，
   // 也不在白名单里放行（见 lead-guard.ts 的 NATIVE_SPAWN_TOOL_SET）。
-  "workflow",
-  "ralph",
   // 子代理控制
   "list_agents",
   "send_message",

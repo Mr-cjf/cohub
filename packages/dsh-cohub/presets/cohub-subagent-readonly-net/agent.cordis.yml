@@ -9,7 +9,7 @@
 #   · tool-fs 显式 `write: false` / `edit: false` —— @deepseek-ai/dsh-tool-fs 的 apply()
 #     在两者皆 false 时根本不注册 write / edit 工具（连 FsSandboxController 都不构造）；
 #   · Shell 工具行（tool-pwsh / tool-bash）整行不挂 —— 联网能力不等于能执行命令；
-#   · delegation / delegation-subagents / tool-subagent* / tool-workflow / tool-goal /
+#   · delegation / delegation-subagents / tool-subagent* / tool-goal /
 #     tool-ask-user / tool-jobs / tool-cordis / mcp-github 一律不挂，断掉「子代理再套娃」。
 #
 # 工具行集合严格抄自 presets/cohub-subagent-readonly/agent.cordis.yml，未引入任何新插件名。
@@ -58,7 +58,7 @@
   name: '@deepseek-ai/dsh-skill-filesystem'
 
 # 不挂（与 readonly / write 版一致）：delegation / delegation-subagents / tool-subagent* /
-# tool-workflow / tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
+# tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
 # 不挂 shell：联网代理不需要执行命令（真正的只读保证）。
 
 # ── 上下文压缩（参数照 co-orchestrator 现有值）─────────────────────────────

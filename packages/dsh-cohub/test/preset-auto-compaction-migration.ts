@@ -15,7 +15,7 @@ import { COHUB_PRESETS_DIR } from "../src/preset-runtime.ts";
 const presetId = "cohub-subagent-write";
 const composition = "agent.cordis.yml";
 const shippedComposition = readFileSync(join(COHUB_PRESETS_DIR, presetId, composition), "utf8");
-const legacyComposition = shippedComposition.replace("        auto: false\n", "");
+const legacyComposition = shippedComposition.replace(/        auto: false\r?\n/, "");
 const enabledComposition = shippedComposition.replace("auto: false", "auto: true");
 
 test("无台账与已有同版本台账的旧目录都迁移，自定义内容和未认领目录保留", (t) => {
@@ -40,7 +40,10 @@ test("无台账与已有同版本台账的旧目录都迁移，自定义内容�
   const first = installShippedPresets(COHUB_PRESETS_DIR, userRoot, version);
   const expected = legacyComposition
     .replace("thresholdRatio: 0.5", "thresholdRatio: 0.25")
-    .replace("      config:\n        # 关闭全部自动触发", "      config:\n        auto: false\n        # 关闭全部自动触发") + custom;
+    .replace(/      config:\r?\n        # 关闭全部自动触发/, (match) => {
+      const eol = match.includes("\r\n") ? "\r\n" : "\n";
+      return `      config:${eol}        auto: false${eol}        # 关闭全部自动触发`;
+    }) + custom;
   assert.deepEqual(first.autoDisabled, [presetId]);
   assert.equal(readFileSync(installed, "utf8"), expected);
   assert.equal(readFileSync(foreign, "utf8"), enabledComposition);
