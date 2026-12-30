@@ -15,7 +15,15 @@ export interface JobRecord {
   status: TaskStatus;
   background: boolean;      // 是否是后台任务
   terminalReconciled: boolean;
-  createdAt: number;        // Date.now()
+  createdAt: number;        // Date.now()（follow-up 改绑时会重置：终态消息的新鲜度边界）
+  /**
+   * 首次注册时间（Date.now()）：不随 running follow-up 改绑重置，首次 rebind 时才写入；
+   * 旧记录可缺省（消费侧按 `registeredAt ?? createdAt` 兼容）。
+   * 原生 job.updated 的代次守卫以此为准：运行中 follow-up 保留原 time.started
+   * （可能早于重置后的 createdAt，但不会早于首次注册）；结束后续作的新 started
+   * 则落在新 job 的 registeredAt 之后，旧轮事件因 started < registeredAt 被忽略。
+   */
+  registeredAt?: number;
   /** 此子代理的上下文策略 */
   contextStrategy?: ContextStrategy;
   /** 依赖的前置任务别名列表 */

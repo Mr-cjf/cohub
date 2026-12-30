@@ -602,15 +602,25 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
       // 新鲜度边界：最新 assistant 消息创建时间早于本轮调用开始 → 旧会话历史，不作为本轮证据
       if (created !== undefined && created < jobCreatedAt) return 'unknown';
 
-      // 消息级最终错误：中止/取消 → cancelled，其余最终错误 → errored
-      if (info.error) return isAbortLikeError(info.error) ? 'cancelled' : 'errored';
+      // 消息级最终错误：中止/取消 → cancelled；可重试错误可能由宿主重试，不假终态
+      if (info.error) {
+        if (isAbortLikeError(info.error)) return 'cancelled';
+        if (isRetryableError(info.error)) return 'unknown';
+        return 'errored';
+      }
 
       const parts = latest.parts;
-      // 未闭合工具轮：tool state 非 completed/error（pending/running/缺失）→ 仍在执行，不终结
+      // 未闭合工具轮：只认工具自身真实 status（state.status / 顶层 status）；
+      // 非 completed/error（pending/running/streaming/缺失）→ 仍在执行，不终结
       const hasOpenTool = parts.some((p) => {
         if (p.type !== 'tool') return false;
-        const st = p.state as Record<string, unknown> | undefined;
-        return st?.status !== 'completed' && st?.status !== 'error';
+        const st = p.state && typeof p.state === 'object' ? (p.state as Record<string, unknown>) : undefined;
+        const status = typeof st?.status === 'string'
+          ? st.status
+          : typeof p.status === 'string'
+            ? p.status
+            : undefined;
+        return status !== 'completed' && status !== 'error';
       });
       if (hasOpenTool) return 'unknown';
 
@@ -623,6 +633,7 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
         if (f === 'tool-calls' || f === 'tool_calls') return 'unknown'; // 中间轮
         if (f === 'abort' || f === 'cancel' || f === 'cancelled') return 'cancelled';
         if (f === 'length' || f === 'content-filter' || f === 'content_filter') return 'errored';
+        if (f === 'error') return 'errored'; // 可重试错误已在 info.error 分支判 unknown
         if (KNOWN_SUCCESS_FINISH.some((m) => m === f)) return 'completed';
         return 'unknown'; // 未知 finish：不臆测成功
       }
@@ -640,6 +651,23 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
   function isAbortLikeError(err: unknown): boolean {
     if (!err || typeof err !== 'object') return false;
     return (err as Record<string, unknown>).name === 'MessageAbortedError';
+  }
+
+  /** 识别可重试错误（宿主可能重试同轮，不作为最终失败终态） */
+  function isRetryableError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as Record<string, unknown>;
+    if (e.isRetryable === true) return true;
+    const data = e.data;
+    return !!data && typeof data === 'object' && (data as Record<string, unknown>).isRetryable === true;
+  }
+
+  /** 原生 subagent job 终态映射（仅精确值）；running/未知状态一律返回 undefined（保守不结算） */
+  function classifyNativeJobStatus(status: unknown): 'completed' | 'errored' | 'cancelled' | undefined {
+    if (status === 'completed') return 'completed';
+    if (status === 'error') return 'errored';
+    if (status === 'cancelled') return 'cancelled';
+    return undefined;
   }
 
   /** 仅诊断开启时追加任务生命周期记录（白名单字段由 appendTaskDiag 内部收紧/截断） */
@@ -677,70 +705,95 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
     return { status: 'unknown' };
   }
 
+  type TerminalVerdict = 'completed' | 'errored' | 'cancelled';
+
+  /**
+   * 同步公共终态提交路径（session.idle / tool.execute.after 补核 / job.updated 共用）：
+   * 竞态复核后复用 finalizeByCall / updateByChildSessionId、生命周期事件、诊断与侧栏同步。
+   * 仅本次实际 running→completed 返回 true；已终态（重复事件）、竞态、非 completed 返回 false。
+   */
+  function commitJobTerminal(
+    snapshot: {
+      parentSessionId: string;
+      callID: string | undefined;
+      alias: string;
+      childSessionId: string;
+      createdAt: number;
+    },
+    verdict: TerminalVerdict,
+  ): boolean {
+    // 竞态复核：await 读取期间绑定对象可能已变更 / job 已被 cancel / 已新开调用
+    const nowJob = snapshot.callID
+      ? tracker.getJobByCall(snapshot.parentSessionId, snapshot.callID)
+      : tracker.getJobBySessionId(snapshot.childSessionId);
+    if (
+      !nowJob || nowJob.alias !== snapshot.alias ||
+      nowJob.sessionId !== snapshot.childSessionId || nowJob.createdAt !== snapshot.createdAt
+    ) {
+      appendSafeLog('event', `收尾竞态：候选已变更，不更新新调用 (session=${snapshot.childSessionId.slice(0, 20)})`);
+      return false; // 未由本次收尾：候选已变更 / 已被其他调用者收尾为终态
+    }
+    // 已终态（含重复事件）：幂等零副作用，不重复刷新、不二次采样
+    if (nowJob.status !== 'running') return false;
+
+    const up = snapshot.callID
+      ? tracker.finalizeByCall(snapshot.parentSessionId, snapshot.callID, snapshot.childSessionId, verdict)
+      : tracker.updateByChildSessionId(snapshot.childSessionId, verdict);
+    syncTrackerState(snapshot.parentSessionId);
+    const alias = up.ok ? up.alias : snapshot.alias;
+    if (up.ok && up.alias && orchestrationLayer) {
+      orchestrationLayer.engine.applyLifecycleEvent(
+        up.alias,
+        verdict === 'completed' ? 'completed' : verdict === 'cancelled' ? 'cancelled' : 'failed',
+      );
+    }
+    taskDiag({
+      t: 'task',
+      session: snapshot.childSessionId.slice(0, 20),
+      alias,
+      event: verdict === 'completed' ? 'task_completed' : verdict === 'cancelled' ? 'task_cancelled' : 'task_failed',
+      status: verdict === 'completed' ? 'completed' : verdict === 'cancelled' ? 'cancelled' : 'failed',
+      durationMs: Date.now() - snapshot.createdAt,
+      lastActivityAt: Date.now(),
+    });
+    // 返回值契约：仅本次实际完成 running→completed 为 true（供调用方唯一捕获）；
+    // finalize 失败 / 非 completed 终态 → false（不触发补捕获、不空耗采样代次）。
+    return verdict === 'completed' && up.ok && up.reason !== 'idempotent';
+  }
+
   /**
    * 共用收尾核验（session.idle 与 tool.execute.after 首次 child 绑定后补核验共用）：
-   * 对候选 job 做一次有界终态证据验证（verifyChildTerminal），再按 (parent,callID)+预期 childID
-   * 竞态复核后落真实终态。保证：
+   * 对候选 job 做一次有界终态证据验证（verifyChildTerminal），再走同步公共提交路径。
    * - 正常 after 时 child 尚未产生终态消息（messages=[]）→ 'unknown' → 保持 running，零副作用；
-   * - 已明确 completed 的任务重复核验 → finalizeByCall 幂等（stats 只记一次）；
-    * - await 读取期间绑定对象变更 / job 已被 cancel / 已新开调用 → 不更新新调用。
-    * 不新增轮询 timer、不缓存事件、不启动第二次 task。
-    * 返回值契约：仅"本次实际完成 running→completed"返回 true（after 据此决定是否补捕获）；
-    * 失败 / 无终态证据保持 running / 非 completed 终态 / 竞态拦截（含已被其他调用者收尾）→ false。
-    * 其他调用者可忽略返回值；调用方不得以本返回替代自身对 job 终态的复核。
-    */
+   * - await 读取期间绑定对象变更 / job 已被 cancel / 已新开调用 → 不更新新调用；
+   * - 不新增轮询 timer、不缓存事件、不启动第二次 task。
+   * 返回值：仅"本次实际完成 running→completed"返回 true（after 据此决定是否补捕获）。
+   */
   async function reconcileJobTerminal(job: JobRecord): Promise<boolean> {
-    const parentAtCall = job.parentSessionId;
-    const callAtCall = job.callID;
-    const aliasAtCall = job.alias;
-    const childId = job.sessionId;
-    if (!childId) return false; // 未绑定 childID 无法做有界核验
+    const snapshot = {
+      parentSessionId: job.parentSessionId,
+      callID: job.callID,
+      alias: job.alias,
+      childSessionId: job.sessionId,
+      createdAt: job.createdAt,
+    };
+    if (!snapshot.childSessionId) return false; // 未绑定 childID 无法做有界核验
 
-    const verdict = await verifyChildTerminal(pluginClient, childId, job.createdAt);
-
-    // 竞态复核：await 读取期间绑定对象可能已变更 / job 已被 cancel / 已新开调用
-    const nowJob = callAtCall ? tracker.getJobByCall(parentAtCall, callAtCall) : tracker.getJobBySessionId(childId);
-    if (!nowJob || nowJob.alias !== aliasAtCall || nowJob.sessionId !== childId || nowJob.status !== 'running') {
-      appendSafeLog('event', `收尾竞态：候选已变更，不更新新调用 (session=${childId.slice(0, 20)})`);
-      return false; // 未由本次收尾：候选已变更 / job 已被 cancel / 已被其他调用者收尾为终态
-    }
-
-    if (verdict === 'completed' || verdict === 'errored' || verdict === 'cancelled') {
-      const term = verdict === 'completed' ? 'completed' : verdict === 'cancelled' ? 'cancelled' : 'errored';
-      const up = callAtCall
-        ? tracker.finalizeByCall(parentAtCall, callAtCall, childId, term)
-        : tracker.updateByChildSessionId(childId, term);
-      syncTrackerState(tracker.currentParentSessionId);
-      const alias = up.ok ? up.alias : aliasAtCall;
-      if (up.ok && up.alias && orchestrationLayer) {
-        orchestrationLayer.engine.applyLifecycleEvent(up.alias, verdict === 'completed' ? 'completed' : verdict === 'cancelled' ? 'cancelled' : 'failed');
-      }
-      taskDiag({
-        t: 'task',
-        session: childId.slice(0, 20),
-        alias,
-        event: verdict === 'completed' ? 'task_completed' : verdict === 'cancelled' ? 'task_cancelled' : 'task_failed',
-        status: verdict === 'completed' ? 'completed' : verdict === 'cancelled' ? 'cancelled' : 'failed',
-        durationMs: Date.now() - job.createdAt,
-        lastActivityAt: Date.now(),
-      });
-      // 返回值契约：仅本次实际完成 running→completed 为 true；finalize 失败（up.ok=false，
-      // 含幂等/ambiguous/no-match）/ 非 completed 终态（cancelled/errored）→ false
-      // （不触发补捕获、不空耗采样代次）。
-      return verdict === 'completed' && up.ok;
-    } else {
+    const verdict = await verifyChildTerminal(pluginClient, snapshot.childSessionId, snapshot.createdAt);
+    if (verdict === 'unknown') {
       // 无终态证据（中间轮 / 未知 finish / 读失败）：保持 running + 诊断，绝不假成功
-      appendSafeLog('event', `无终态证据，保持 running (session=${childId.slice(0, 20)})`);
+      appendSafeLog('event', `无终态证据，保持 running (session=${snapshot.childSessionId.slice(0, 20)})`);
       taskDiag({
         t: 'task',
-        session: childId.slice(0, 20),
-        alias: aliasAtCall,
+        session: snapshot.childSessionId.slice(0, 20),
+        alias: snapshot.alias,
         event: 'state_changed',
         status: 'running',
         lastActivityAt: Date.now(),
       });
-      return false; // 无终态证据保持 running：未完成，不触发补捕获
+      return false;
     }
+    return commitJobTerminal(snapshot, verdict);
   }
 
   /**
@@ -1397,7 +1450,88 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
         const props = e.properties as Record<string, unknown> | undefined;
         const sessionId = extractSessionIdFromEvent(props);
 
-        if (e.type === 'session.idle') {
+        if (e.type === 'experimental.job.updated') {
+          // 2.7+ 原生 subagent job 结构化终态：只消费可信字段，不读消息、不依赖正文；
+          // running 等非终态忽略，旧轮/迟到终态不得结算新轮，重复终态幂等零副作用。
+          const info = props?.info as Record<string, unknown> | undefined;
+          if (!info || info.kind !== 'subagent') return;
+          const parentSessionId = typeof info.sessionID === 'string' && info.sessionID ? info.sessionID : undefined;
+          const childSessionId = typeof info.childSessionID === 'string' && info.childSessionID ? info.childSessionID : undefined;
+          if (!parentSessionId || !childSessionId) return;
+          if (info.id != null && info.id !== '' && info.id !== childSessionId) {
+            appendSafeLog('event', `job.updated child 标识冲突，不结算 (parent=${parentSessionId.slice(0, 20)})`);
+            return;
+          }
+          const term = classifyNativeJobStatus(info.status);
+          if (!term) return; // running 或未知状态：保持 running
+          const time = info.time as Record<string, unknown> | undefined;
+          const started = typeof time?.started === 'number' && Number.isFinite(time.started) ? time.started : undefined;
+          if (started === undefined) {
+            appendSafeLog('event', `job.updated 缺少 started，不结算 (child=${childSessionId.slice(0, 20)})`);
+            return;
+          }
+          const active = tracker.findActiveByChildSessionId(childSessionId);
+          if (!active.ok) {
+            appendSafeLog('event', `job.updated ${active.reason} 不结算 (child=${childSessionId.slice(0, 20)})`);
+            return;
+          }
+          const job = active.job;
+          if (job.parentSessionId !== parentSessionId) {
+            appendSafeLog('event', `job.updated owner 不一致不结算 (child=${childSessionId.slice(0, 20)})`);
+            return;
+          }
+          // 首次注册时间下界：运行中 follow-up 保留原 started 仍可结算；结束后续作的新 started
+          // 才会 >= 新轮 registeredAt，旧轮终态重放被拒绝。
+          if (started < (job.registeredAt ?? job.createdAt)) {
+            appendSafeLog('event', `job.updated 旧轮事件不结算新调用 (child=${childSessionId.slice(0, 20)})`);
+            return;
+          }
+          const eventCreated = typeof props?.eventCreated === 'number' && Number.isFinite(props.eventCreated)
+            ? props.eventCreated
+            : undefined;
+          const completedAt = typeof time?.completed === 'number' && Number.isFinite(time.completed)
+            ? time.completed
+            : undefined;
+          if (
+            (completedAt !== undefined && completedAt < job.createdAt) ||
+            (eventCreated !== undefined && eventCreated < job.createdAt)
+          ) {
+            appendSafeLog('event', `job.updated 迟到终态不结算新调用 (child=${childSessionId.slice(0, 20)})`);
+            return;
+          }
+          const snapshot = {
+            parentSessionId,
+            callID: job.callID,
+            alias: job.alias,
+            childSessionId,
+            createdAt: job.createdAt,
+          };
+          const seqAt = samplingSeq.get(snapshot.alias) ?? 0;
+          const finalizedByThis = commitJobTerminal(snapshot, term);
+          // 成功仅由本次实际 running→completed 唯一触发一次捕获；与 idle/after 共用采样代次守卫
+          if (finalizedByThis && (samplingSeq.get(snapshot.alias) ?? 0) === seqAt) {
+            const nowJob = snapshot.callID
+              ? tracker.getJobByCall(parentSessionId, snapshot.callID)
+              : tracker.getJobBySessionId(childSessionId);
+            if (
+              nowJob && nowJob.status === 'completed' && nowJob.alias === snapshot.alias &&
+              nowJob.sessionId === childSessionId && nowJob.createdAt === snapshot.createdAt
+            ) {
+              const seq = seqAt + 1;
+              samplingSeq.set(snapshot.alias, seq);
+              captureAndWriteBack({
+                alias: snapshot.alias,
+                parentSessionId,
+                callID: snapshot.callID,
+                childSessionId,
+                agent: job.agent,
+                createdAt: snapshot.createdAt,
+                seq,
+              });
+            }
+          }
+          return;
+        } else if (e.type === 'session.idle') {
           if (!sessionId) return;
           // 唯一活动归属定位：已结束历史不参与计数（修复复用场景新调用永不收尾）
           const active = tracker.findActiveByChildSessionId(sessionId);
@@ -1408,6 +1542,14 @@ const CoHubPlugin: Plugin = async (input, options, nativeToolWrapping = true) =>
             return;
           }
           const job = active.job;
+          const eventCreated = typeof props?.eventCreated === 'number' && Number.isFinite(props.eventCreated)
+            ? props.eventCreated
+            : undefined;
+          // v2 事件重放守卫：早于本 alias 当前轮次边界的 idle/execution.succeeded 不得结算新调用
+          if (eventCreated !== undefined && eventCreated < job.createdAt) {
+            appendSafeLog('event', `session.idle 旧轮事件不结算新调用 (session=${sessionId.slice(0, 20)})`);
+            return;
+          }
 
           // 有界终态证据验证 + 竞态复核 + 落真实终态（与 after 绑定后补核验共用同一 reconcile）
           // 代次守卫：每 alias 采样序号递增，仅最新采样请求可提交（未知亦遵守），
