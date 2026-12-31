@@ -48,7 +48,7 @@ function newRoleRouteDraft(value: any): NewRoleRoute {
     role: pick("selectedRole"),
     provider: pick("newProvider"),
     model: pick("newModel"),
-    reasoningEffort: pick("newReasoningEffort"),
+    reasoningEffort: effortFromForm(pick("newReasoningEffort")),
   };
 }
 
@@ -70,7 +70,7 @@ export function addRoleRoute(skills: SkillRoute[], draft: Partial<NewRoleRoute> 
   }
   const route: SkillRoute = { name: role, provider, model };
   // 推理强度留空 = 不指定档位，不写入配置（保持与既有路由字段形状一致）。
-  const reasoningEffort = asText(draft.reasoningEffort).trim();
+  const reasoningEffort = effortFromForm(draft.reasoningEffort).trim();
   if (reasoningEffort) route.reasoningEffort = reasoningEffort;
   return { status: "added", skills: [...skills, route] };
 }
@@ -88,6 +88,8 @@ const MAX_SELECT_OPTIONS = 24;
 const MAX_TOKENS_PLACEHOLDER = "留空使用默认";
 const MAX_TOKENS_HINT = "单次回复最多生成的 token 数；留空用角色默认，默认值由角色决定（例如 co-planner 为 4096），越大回复越长、消耗越多。";
 const EFFORT_DEFAULT_LABEL = "默认（不指定）";
+/** 空字符串选项会被 App 跳过（kit 同样忽略空值），用哨兵值承载「不指定档位」，保存前再映射回 ""。 */
+const EFFORT_DEFAULT_VALUE = "default";
 const NEW_ROUTE_HINT = "Provider 与 Model 选项来自当前可用模型目录。";
 
 type CatalogModel = { id: string; name?: string; efforts?: string[] };
@@ -217,6 +219,18 @@ function hasCatalog(catalog: Catalog | null): catalog is Catalog {
   return Boolean(catalog && catalog.groups.length > 0);
 }
 
+/** 表单里的推理强度：哨兵值（「默认（不指定）」）还原成空串 = 不指定档位。 */
+function effortFromForm(value: unknown): string {
+  const text = normalizeEffort(value);
+  return text === EFFORT_DEFAULT_VALUE ? "" : text;
+}
+
+/** 有目录（下拉）时用哨兵值表示未指定，空串选项在 App 里选不中；没有目录走手输时保持空串。 */
+function effortForForm(catalog: Catalog | null, value: unknown): string {
+  const text = effortFromForm(value);
+  return text.length > 0 ? text : (hasCatalog(catalog) ? EFFORT_DEFAULT_VALUE : "");
+}
+
 function catalogModelIds(catalog: Catalog, provider: string): string[] {
   return catalog.groups.find((candidate) => candidate.id === provider)?.models.map((model) => model.id) ?? [];
 }
@@ -304,10 +318,11 @@ function modelSelectOptions(catalog: Catalog, provider: string, current: string)
 }
 
 function effortSelectOptions(efforts: string[], current: string): SelectOption[] {
-  const trimmed = normalizeEffort(current);
+  const trimmed = effortFromForm(current);
   const values: string[] = [];
   for (const effort of efforts) {
-    const value = normalizeEffort(effort);
+    // 哨兵值不是真实档位，避免与首项「默认（不指定）」重复。
+    const value = effortFromForm(effort);
     if (value.length > 0 && !values.includes(value)) values.push(value);
   }
   if (trimmed.length > 0 && !values.includes(trimmed)) values.push(trimmed);
@@ -317,7 +332,7 @@ function effortSelectOptions(efforts: string[], current: string): SelectOption[]
     capped.push(trimmed);
   }
   return [
-    { label: EFFORT_DEFAULT_LABEL, value: "" },
+    { label: EFFORT_DEFAULT_LABEL, value: EFFORT_DEFAULT_VALUE },
     ...capped.map((value) => ({ label: value, value })),
   ];
 }
@@ -378,8 +393,9 @@ function routeControls(route: SkillRoute, catalog: Catalog | null): any {
       { type: "text", text: `技能：${asText(route.name, "当前路由")}`, tone: "muted" },
       ...(useSelect
         ? [
-          { type: "select", label: "Provider", bind: "data.edit.provider", value: provider, options: { $: "data.providerOptions" }, onChange: "selectProvider" },
-          { type: "select", label: "Model", bind: "data.edit.model", value: model, options: { $: "data.modelOptions" }, onChange: "selectModel" },
+          // 只写 bind：App 2.3.3 对同时带 bind 与 value 的 select 构建失败（整块降级为「这部分无法显示」）。
+          { type: "select", label: "Provider", bind: "data.edit.provider", options: { $: "data.providerOptions" }, onChange: "selectProvider" },
+          { type: "select", label: "Model", bind: "data.edit.model", options: { $: "data.modelOptions" }, onChange: "selectModel" },
         ]
         : [
           { type: "textField", label: "Provider", bind: "data.edit.provider", value: provider },
@@ -396,7 +412,7 @@ function routeControls(route: SkillRoute, catalog: Catalog | null): any {
       },
       { type: "text", text: MAX_TOKENS_HINT, tone: "muted" },
       ...(useSelect
-        ? [{ type: "select", label: "推理强度", bind: "data.edit.reasoningEffort", value: effort, options: { $: "data.effortOptions" } }]
+        ? [{ type: "select", label: "推理强度", bind: "data.edit.reasoningEffort", options: { $: "data.effortOptions" } }]
         : [{
           type: "textField",
           label: "推理强度",
@@ -416,10 +432,10 @@ function newRouteControls(catalog: Catalog | null): any[] {
     ];
   }
   return [
-    { type: "select", label: "Provider", bind: "data.newProvider", value: "", options: { $: "data.newProviderOptions" }, onChange: "selectNewProvider" },
-    { type: "select", label: "Model", bind: "data.newModel", value: "", options: { $: "data.newModelOptions" }, onChange: "selectNewModel" },
+    { type: "select", label: "Provider", bind: "data.newProvider", options: { $: "data.newProviderOptions" }, onChange: "selectNewProvider" },
+    { type: "select", label: "Model", bind: "data.newModel", options: { $: "data.newModelOptions" }, onChange: "selectNewModel" },
     { type: "text", text: NEW_ROUTE_HINT, tone: "muted" },
-    { type: "select", label: "推理强度", bind: "data.newReasoningEffort", value: "", options: { $: "data.newEffortOptions" } },
+    { type: "select", label: "推理强度", bind: "data.newReasoningEffort", options: { $: "data.newEffortOptions" } },
   ];
 }
 
@@ -430,6 +446,11 @@ function routeEdit(route: SkillRoute | undefined): Record<string, unknown> {
     maxTokens: typeof route?.maxTokens === "number" ? route.maxTokens : null,
     reasoningEffort: asText(route?.reasoningEffort),
   };
+}
+
+/** 表单展示用的编辑草稿：有目录时推理强度用哨兵值，下拉才能选中「默认（不指定）」。 */
+function routeEditForForm(route: SkillRoute | undefined, catalog: Catalog | null): Record<string, unknown> {
+  return { ...routeEdit(route), reasoningEffort: effortForForm(catalog, route?.reasoningEffort) };
 }
 
 function selectedRouteIndex(snapshot: ModelConfigSnapshot, selectedRoute: unknown): number {
@@ -516,7 +537,7 @@ function panelData(
     routeOptions,
     selectedRoute: routeOptions[0]?.value ?? "",
     editControls: routeControls(first ?? {}, catalog).children,
-    edit: routeEdit(first),
+    edit: routeEditForForm(first, catalog),
     providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
     modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
     effortOptions: effortSelectOptions(efforts, asText(first?.reasoningEffort)),
@@ -531,7 +552,7 @@ function panelData(
     selectedRole: "",
     newProvider: "",
     newModel: "",
-    newReasoningEffort: "",
+    newReasoningEffort: effortForForm(catalog, ""),
   };
   return data;
 }
@@ -605,7 +626,10 @@ function nextSkills(snapshot: ModelConfigSnapshot, value: any): SkillRoute[] {
       ...route,
       provider: asText(draft?.provider, asText(route.provider)),
       model: asText(draft?.model, asText(route.model)),
-      reasoningEffort: asText(draft?.reasoningEffort, asText(route.reasoningEffort)),
+      // 下拉里选「默认（不指定）」提交的是哨兵值，保存前映射回空串。
+      reasoningEffort: typeof draft?.reasoningEffort === "string"
+        ? effortFromForm(draft.reasoningEffort)
+        : asText(route.reasoningEffort),
     };
     const maxTokens = asMaxTokens(draft?.maxTokens, typeof route.maxTokens === "number" ? route.maxTokens : undefined);
     if (maxTokens === undefined) delete next.maxTokens;
@@ -741,7 +765,7 @@ export function registerModelConfigPanel(ctx: any): void {
             data: {
               selectedRoute: routeKey(index),
               editControls: routeControls(route ?? {}, catalog).children,
-              edit: routeEdit(route),
+              edit: routeEditForForm(route, catalog),
               providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
               modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
               effortOptions: effortSelectOptions(efforts, asText(route?.reasoningEffort)),
@@ -768,7 +792,7 @@ export function registerModelConfigPanel(ctx: any): void {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
-              edit: nextEdit,
+              edit: { ...nextEdit, reasoningEffort: effortForForm(catalog, nextEdit.reasoningEffort) },
               editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
               providerOptions: providerSelectOptions(catalog, provider),
               modelOptions: modelSelectOptions(catalog, provider, asText(nextEdit.model)),
@@ -794,7 +818,7 @@ export function registerModelConfigPanel(ctx: any): void {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
-              edit: nextEdit,
+              edit: { ...nextEdit, reasoningEffort: effortForForm(catalog, nextEdit.reasoningEffort) },
               editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
               modelOptions: modelSelectOptions(catalog, provider, model),
               effortOptions: effortSelectOptions(efforts, asText(nextEdit.reasoningEffort)),

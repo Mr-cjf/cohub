@@ -503,13 +503,14 @@ function softCatalogAssert(label, run) {
     const [, providerField, modelField] = catalogData.editControls;
     assert.equal(providerField.type, "select");
     assert.equal(providerField.bind, "data.edit.provider");
-    assert.equal(providerField.value, "p2");
+    // select 只能写 bind：同时写 value 会让 App 2.3.3 控件构建失败（整块降级为「这部分无法显示」）。
+    assert.equal(providerField.value, undefined);
     assert.deepEqual(providerField.options, { $: "data.providerOptions" });
     assert.equal(providerField.onChange, "selectProvider");
     assert.equal(typeof panel.actions[providerField.onChange], "function");
     assert.equal(modelField.type, "select");
     assert.equal(modelField.bind, "data.edit.model");
-    assert.equal(modelField.value, "m3");
+    assert.equal(modelField.value, undefined);
     assert.deepEqual(modelField.options, { $: "data.modelOptions" });
     assert.equal(modelField.onChange, "selectModel");
     assert.equal(typeof panel.actions[modelField.onChange], "function");
@@ -539,14 +540,45 @@ function softCatalogAssert(label, run) {
     assert.equal(typeof panel.actions.selectNewModel, "function");
   });
 
-  softCatalogAssert("data.effortOptions 首项为默认空值且含当前模型档位", () => {
-    assert.equal(catalogData.effortOptions[0].value, "");
+  softCatalogAssert("data.effortOptions 首项为默认哨兵值且含当前模型档位", () => {
+    // 空串选项会被 App 跳过，默认项用哨兵值承载（保存前映射回空串）。
+    assert.equal(catalogData.effortOptions[0].value, "default");
     assert.match(catalogData.effortOptions[0].label, /默认/);
     assert.deepEqual(catalogData.effortOptions.slice(1), [
       { label: "low", value: "low" },
       { label: "medium", value: "medium" },
       { label: "high", value: "high" },
     ]);
+  });
+
+  // 根因回归：select 同时写 bind 与 value 会让 App 2.3.3 构建失败并降级为「这部分无法显示」。
+  softCatalogAssert("解析后的目录视图：每个 select 都只写 bind，不得同时写 value", () => {
+    const selects = [];
+    const walk = (node) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object") return;
+      if (node.type === "select") selects.push(node);
+      walk(node.children);
+    };
+    walk(resolveView(modelConfigView(), catalogData));
+    assert.equal(selects.length, 8, "目录视图应有 8 个 select（路由 / 角色 / 编辑 3 个 / 新增 3 个）");
+    for (const node of selects) {
+      assert.equal(typeof node.bind, "string", `select「${node.label}」缺少 bind`);
+      assert.equal(node.value, undefined, `select「${node.label}」同时写了 bind 与 value`);
+    }
+  });
+
+  // 现有自测只校验了无目录分支；带目录数据时也必须过 kit 的 panel 校验且零 broken。
+  softCatalogAssert("带目录数据时 kit panel 校验零 broken", () => {
+    if (!checkView) return;
+    // kit 的 resolveBindings 不会二次解析 data 内部嵌套的 { $: ... }，这里先把 data 模板展开，
+    // 让编辑区 / 新增区的 select 选项真正进入校验（与 App 端对 data 的二次解析等价）。
+    const resolvedData = resolveView(catalogData, catalogData);
+    const result = checkView(modelConfigView(), { budget: "panel", data: resolvedData, lang: "zh" });
+    assert.deepEqual(result.issues.filter(({ kind }) => kind === "broken"), []);
+    assert.ok(result.ok, `kit panel check failed: ${JSON.stringify(result.issues)}`);
+    assert.ok(result.components <= 120, `kit panel nodes: ${result.components}`);
+    assert.ok(result.bytes <= 32768, `kit panel bytes: ${result.bytes}`);
   });
 
   // Provider 联动：p2 -> p1，原 model 不在 p1 目录时收敛到 p1 首个模型。
@@ -562,12 +594,14 @@ function softCatalogAssert(label, run) {
     { label: "m2", value: "m2" },
   ]);
   assert.deepEqual(patchP1.data.effortOptions, [
-    { label: "默认（不指定）", value: "" },
+    { label: "默认（不指定）", value: "default" },
     { label: "low", value: "low" },
     { label: "high", value: "high" },
   ], "推理强度选项应随 Provider/模型改为 m1 的档位");
   assert.equal(patchP1.data.editControls[1].type, "select");
-  assert.equal(patchP1.data.editControls[2].value, "m1");
+  assert.equal(patchP1.data.editControls[2].bind, "data.edit.model");
+  assert.equal(patchP1.data.editControls[2].value, undefined, "select 不得同时写 bind 与 value");
+  assert.equal(patchP1.data.edit.model, "m1");
   assert.equal(patchP1.data.revision, undefined, "联动不得改写表单 revision");
   assert.equal(catalogWrites.length, 0, "联动不得写回配置");
 
@@ -595,7 +629,7 @@ function softCatalogAssert(label, run) {
   assert.equal(patchM2.data.edit.reasoningEffort, "high");
   assert.ok(resolvedInfo.includes("p1/m2"), "目录缺 efforts 时应询问 resolveModelInfo");
   assert.deepEqual(patchM2.data.effortOptions, [
-    { label: "默认（不指定）", value: "" },
+    { label: "默认（不指定）", value: "default" },
     { label: "minimal", value: "minimal" },
     { label: "low", value: "low" },
     { label: "high", value: "high" },
@@ -666,6 +700,33 @@ function softCatalogAssert(label, run) {
     assert.equal(catalogWrites.length, 1, `${label}：联动不得写回配置`);
   }
   currentLlm = undefined;
+
+  // 哨兵值回归：下拉里选「默认（不指定）」提交的是哨兵值，保存必须映射回空串，不能把哨兵写进配置。
+  {
+    const effortDefaultValue = catalogData.effortOptions[0].value;
+    assert.equal(effortDefaultValue, "default", "默认项必须是哨兵值，空串选项会被 App 跳过");
+    const beforeEdit = await readPanelData();
+    const savedEffortDefault = await panel.actions.save({}, { value: { revision: beforeEdit.revision, values: {
+      "data.selectedRoute": "route0",
+      "data.edit.provider": "p1",
+      "data.edit.model": "m1",
+      "data.edit.maxTokens": 2048,
+      "data.edit.reasoningEffort": effortDefaultValue,
+    } } });
+    assert.deepEqual(savedEffortDefault, [{ type: "refresh", id: "model-config" }, { type: "toast", text: "模型路由已保存。" }]);
+    assert.equal(catalogWrites.at(-1).skills[0].reasoningEffort, "", "哨兵值必须映射回空串");
+    const beforeAdd = await readPanelData();
+    const savedNewRoleDefault = await panel.actions.save({}, { value: { revision: beforeAdd.revision, values: {
+      "data.selectedRole": "co-explorer",
+      "data.newProvider": "p1",
+      "data.newModel": "m1",
+      "data.newReasoningEffort": effortDefaultValue,
+    } } });
+    assert.deepEqual(savedNewRoleDefault, [{ type: "refresh", id: "model-config" }, { type: "toast", text: "模型路由已保存。" }]);
+    assert.deepEqual(catalogWrites.at(-1).skills.at(-1), { name: "co-explorer", provider: "p1", model: "m1" },
+      "哨兵值不得写进新增路由的推理强度");
+    assert.equal(catalogWrites.length, 3);
+  }
 
   if (catalogViewFailures.length > 0) {
     console.error(`catalog view: ${catalogViewFailures.length} 项不满足（panel.data 未把目录交给 panelData）`);
