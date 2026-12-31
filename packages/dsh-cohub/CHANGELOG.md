@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.1] - 2027-01-01
+
+### 修复
+
+- **DSH Go 模型配置页三处「这部分无法显示」恢复显示。** App 对同时写 `bind` 与 `value` 的 `select` 视图构建失败，整块降级为「这部分无法显示」。`src/dsh-go-model-config.ts` 的 6 个下拉（路由编辑的 Provider / Model / 推理强度，新增路由的 Provider / Model / 推理强度）改为只写 `bind`，选中值由绑定的数据字段提供；`test/dsh-go-model-config.mjs` 补齐 select 不带 `value` 与表单草稿往返的断言。
+- **推理强度「默认（不指定）」选项改用 `default` 哨兵值。** 空字符串选项会被 App 跳过，路由编辑与新增路由的推理强度下拉改用哨兵值承载「不指定档位」，表单草稿读取与保存时映射回空串（`reasoningEffort` 判断非空后才落配置，字段形状不变）。
+
 ## [0.30.0] - 2027-01-01
 
 ### 变更
