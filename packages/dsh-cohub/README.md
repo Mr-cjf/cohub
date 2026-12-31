@@ -33,7 +33,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 `engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> 同时使用办公室插件和 DSH `0.4.0-rc.2` 时，请搭配 `dsh-cohub-office@0.3.0`。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载；但本轮只在 DSH `0.4.0-rc.2` 上做过真实 SDK 门禁验收。
+> 同时使用办公室插件和 DSH `0.4.0-rc.2` 时，请搭配 `dsh-cohub-office@0.4.0`。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载；但本轮只在 DSH `0.4.0-rc.2` 上做过真实 SDK 门禁验收。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -84,7 +84,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 安装办公室插件：
 
 ```bash
-dsh plugin --profile web add dsh-cohub-office@0.3.0
+dsh plugin --profile web add dsh-cohub-office@0.4.0
 ```
 
 办公室包通过内核公开的 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）订阅委派事件，因此需要内核
