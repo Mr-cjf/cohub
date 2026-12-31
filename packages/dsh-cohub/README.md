@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.29.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.30.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -31,9 +31,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ### 1. 前置条件
 
-`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || 0.4.0-rc.2`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2`，**额外仅接受 `0.4.0-alpha.1`、`0.4.0-rc.1` 与 `0.4.0-rc.2` 这三个精确版本**，0.4.0 的其他预发布版不在范围内。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
+`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> 同时使用办公室插件和 DSH `0.4.0-rc.2` 时，请搭配 `dsh-cohub-office@0.3.0`。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。
+> 同时使用办公室插件和 DSH `0.4.0-rc.2` 时，请搭配 `dsh-cohub-office@0.3.0`。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载；但本轮只在 DSH `0.4.0-rc.2` 上做过真实 SDK 门禁验收。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -119,6 +119,7 @@ dsh-go 原生界面可从插件设置中的「CoHub 模型配置」、全部功�
 - 任务面板本身由 DSH 原生能力提供：启用 Timeline 时，工具用法、任务状态语义、派发前的任务树/任务 ID 约定、进度提醒和收尾核对都以系统注入的 Timeline 指引为准；CoHub 的队长 persona 与编排技能不再重写这些步骤，只保留团队分工（主代理维护、队员只汇报）、Todo 回退和 CoHub 自身的批次节奏（验收后立即回写、下一批派发前完成）。CoHub 不重复实现任务树或进度投影。恢复会话时继续使用宿主保存的任务树。
 - 未启用 Timeline 时，主代理用原生 `todo_write` 整表更新当轮待办。DSH 默认在 Timeline 生效时隐藏 Todo。如果宿主启用了 `allowTodo`，六个工具可以同时使用。CoHub 的委派返回提醒与收尾闸门是**可选的恢复入口**：只有 `nativeTakeover.todoReminder: true` 才启用（默认 `false`，由原生提醒接管）；启用后优先按 Timeline 工作，Todo 投影仅在 `todo_write` 可见时生效，同一任务只提醒一次。宿主的 `allowTodo` 设置保持不变。
 - 子代理向主代理汇报结果，主代理负责更新任务面板。任务面板权限不包含文件读写、终端命令或联网检索。CoHub 的薄适配层：`src/task-panel.ts` 按当前可见工具判断面板；`src/lead-tools.ts` 负责队长工具白名单与 Timeline 可选空参数归一化；`src/todo-nudge.ts`（委派返回后提醒回写）与 `src/todo-gate.ts`（turn-stopping 收尾门禁，仅 Todo 面板且残留 `in_progress` 时）仅在 `nativeTakeover.todoReminder: true` 时生效，默认停用。
+- 定时任务由宿主 `schedule` 服务驱动：**运行时探测到宿主提供 `schedule` 服务**（如 `0.4.0-rc.2`）时，团队预设自动挂上 `@deepseek-ai/dsh-tool-schedule` 行（紧跟 `tool-jobs`，与官方 `standard` 预设同位置），主代理可用 `schedule_create` / `schedule_list` / `schedule_view` / `schedule_edit` 排自己的后续回合，这四个名字已在主代理工具白名单内。宿主没有该服务时（如 `0.2.2-rc.1`，不随带该包）该行**不会被输出**——静态 `presets/co-orchestrator/agent.cordis.yml` 也不含它，因为缺包会让宿主 `mountPreset` 直接 throw、整份 preset 变成 broken（不是少 4 个工具）。门控实现见 `src/team-presets.ts` 的 `hostHasScheduleService`。设置页角色工具勾选里不再提供 `tool-schedule`：官方工具拒绝被委派的子代理（`delegationDepth > 0`）。
 
 **自动安装**：preset 的**唯一正源是包内** `presets/<id>/`——本包在 `apply` 时由 `src/preset-runtime.ts` 直接 `agentPresets.register()` 运行时注册（当场生效，不需要重启）。同时还会把内置 preset 复制到 `~/.dsh/.agent-presets/co-orchestrator/`（幂等，不覆盖你已修改的同名 preset），**这份目录副本只为兼容依赖该路径的外部工具/部署脚本**；改副本不会改变实际加载的 preset 内容。`dsh plugin --profile web add dsh-cohub` 装完即可在 GUI 的 agent preset 选择器中切换，无需手动操作。
 
@@ -136,7 +137,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业与定时任务（`schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`）照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -524,8 +525,8 @@ graphify:
 
 ## 兼容性
 
-宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3` 和 `^3.19.0 || 3.20.2-alpha.3`（各自保留原范围，额外仅接受所列精确 alpha 版本）。
-本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0-rc.2` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验。
+宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0` 和 `^3.19.0 || 3.20.2-alpha.3 || ^3.21.0`（各自保留原范围与所列精确 alpha 版本，并额外接受 DSH `0.4.0-rc.2` 随附的 `cordis@4.3.0` / `schemastery@3.21.0`）。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0-rc.2` 与后续 `0.4.x` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验。
 Agent Teams 共享任务通过可选服务探测接入，不新增 peer 依赖；宿主缺少 `agentTeams` 服务（`@deepseek-ai/dsh-agent-team`）时自动降级为不创建共享任务，CoHub 原有派发与提示词保持不变。
 注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
@@ -560,14 +561,14 @@ npm install --prefix <独立空目录> @deepseek-ai/dsh@<版本>
 npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路径> --version <精确版本>
 ```
 
-- 脚本参数：`--sdk` 必须指向独立安装 `@deepseek-ai/dsh` 后的 `node_modules` **绝对路径**，`--version` 必须是完整精确版本号（不接受范围或前缀）；例如验证 `0.4.0-alpha.1` 时，`--version` 写 `0.4.0-alpha.1`，`--sdk` 写该独立安装目录下的 `node_modules` 绝对路径。
+- 脚本参数：`--sdk` 必须指向独立安装 `@deepseek-ai/dsh` 后的 `node_modules` **绝对路径**，`--version` 必须是完整精确版本号（不接受范围或前缀）；例如验证 `0.4.0-rc.2` 时，`--version` 写 `0.4.0-rc.2`，`--sdk` 写该独立安装目录下的 `node_modules` 绝对路径。
 - 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出；并校验预设 YAML 的 `name:` 声明与团队预设生成的插件包均在该 SDK 中显式存在（文档示例中的包名不计入）。
 - 宿主兼容判定分两套：调用传入 SDK 的 app-boot `getDshRuntimeVersion` / `evaluatePluginCompatibility`，**仅判定** `dsh-cohub` 与 `dsh-cohub-office` 两个插件的 `engines.dsh`（不用于 peer 判定）；两包每条直接 `peerDependencies`（含可选 peer、`dsh-client-locale`、独立版本的 `cordis` / `schemastery`）则从该 SDK 显式安装清单读取实际版本，直接用标准 npm `semver.satisfies` 的默认 prerelease 语义逐条独立判定，不开启 `includePrerelease`、不依赖 `engines.dsh` 的结果，也不把 peer 伪装成 `engines.dsh`。范围须显式允许所需预发布版本（例如 `^4.1.0` 不匹配 `4.2.2-alpha.3`，必须写出 `4.2.2-alpha.3`）。
 - **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不替代宿主加载插件时的版本校验。
 
 ### 旧 `test:rc5` 的用途（仅 DSH `0.2.2-rc.5`）
 
-`npm run test:rc5`（`node test/route-receipt-rc5.ts`）是**旧版 `0.2.2-rc.5` 的离线路由回执生命周期验收**，保留用于守住那条宿主生命周期，不是长期兼容门禁，也不验证 `0.4.0-alpha.1`：
+`npm run test:rc5`（`node test/route-receipt-rc5.ts`）是**旧版 `0.2.2-rc.5` 的离线路由回执生命周期验收**，保留用于守住那条宿主生命周期，不是长期兼容门禁，也不验证任何 `0.4.x` 宿主：
 
 - 用安装态 `0.2.2-rc.5` SDK 起一个真实宿主（cordis + sessions + llm + tools + agent-loop + subagent 等），只把模型换成内存脚本 adapter（不发第三方请求），验证快速完成的子任务在 `await run.result` 返回时子会话已被宿主释放的情况下，`RouteEpochObserver` 仍能给出该 child 自己的 `provider` / `model`；并覆盖同模型换 provider、并发、重试、fork 归属与后台 job 回执贯通。
 - SDK 解析：用环境变量 `DSH_COHUB_RC5_SDK` 指向 rc.5 的 `node_modules`（`DSH_COHUB_RC5_VERSION` 可覆盖预期版本，缺省为 `0.2.2-rc.5`）；未设置时从测试文件所在包向上逐级探测已安装的 `node_modules`，仅当其中 `@deepseek-ai/dsh-subagent` 版本正好符合预期才使用。

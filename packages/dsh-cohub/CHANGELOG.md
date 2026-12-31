@@ -2,6 +2,15 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.0] - 2027-01-01
+
+### 变更
+
+- **DSH 0.4.0-rc.2 兼容范围放宽到整条 0.4.x 线。** `engines.dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围由 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || 0.4.0-rc.2` 改为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2`：`0.4.0-alpha.1` 与 `0.4.0-rc.1` 仍显式保留，`^0.4.0-rc.2` 与 `0.4.0` 同 tuple，接受 `0.4.0-rc.2`、`0.4.0-rc.3`、正式版 `0.4.0` 与后续 `0.4.x`；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。`@deepseek-ai/cordis` 的 peer 范围扩展为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0`，`@deepseek-ai/schemastery` 扩展为 `^3.19.0 || 3.20.2-alpha.3 || ^3.21.0`（对应 DSH 0.4.0-rc.2 随附的 `cordis@4.3.0` / `schemastery@3.21.0`）；本地 dev 依赖仍锁 `0.2.2-rc.1`。`package-lock.json` 根 `engines` / `peerDependencies` 同步更新。
+- **主代理工具面新增定时任务（按宿主能力门控）。** 运行时探测到宿主提供 `schedule` 服务时，团队预设挂上 `@deepseek-ai/dsh-tool-schedule` 行（紧跟 `tool-jobs`，与官方 `standard` 预设同位置），主代理工具白名单加入 `schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`。这四个工具由宿主 `schedule` 服务（`@deepseek-ai/dsh-schedule`）驱动：`@deepseek-ai/dsh-tool-schedule` 自 `0.3.0-rc.2` 起随宿主发布，`0.2.2-rc.1` 宿主不随带该包，而缺包会让宿主 `mountPreset` 直接 throw、整份 preset 变成 broken（不是少 4 个工具）——因此 `src/team-presets.ts` 用 `hostHasScheduleService`（`reflect.get('schedule', false)`，与 `agentPresets` 同一非强校验通道）门控该行，静态 `presets/co-orchestrator/agent.cordis.yml` 同步移除该行。设置页角色工具勾选里不再提供 `tool-schedule`：官方工具拒绝被委派的子代理（`delegationDepth > 0` → `subagent_session`），而该勾选写的是子代理角色的 `tools`。
+- `src/todo-nudge.ts` 的类型增广目标由 `@deepseek-ai/dsh-llm` 改为子路径 `@deepseek-ai/dsh-llm/types`（该子路径在 `0.2.2-rc.1` / `0.3.x` / `0.4.0-rc.2` 的 `package.json` exports 中均存在，与 0.4 的类型入口一致）。
+- 测试与文档同步：`test/host-integration.ts` 的兼容矩阵按新语义调整（`0.4.0-rc.3`、`0.4.0`、`0.4.1` 归入 accepted，`0.4.0-alpha.2` 与 `0.5.0` 归入 rejected），`test/client-runtime-0.2.ts` 的 `cordis` / `schemastery` peer 期望同步，`test/team-presets.ts` 与 `test/lead-guard.ts` 补充 `tool-schedule` 与 `schedule_*` 断言；README 同步补充新宿主范围、cordis / schemastery 范围与定时任务工具面。
+
 ## [0.29.0] - 2026-12-30
 
 ### 新增
