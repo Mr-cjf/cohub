@@ -9,6 +9,7 @@ lib/
 
 # 本地缓存与临时文件
 .tmp/
+.plan-mode/
 .local-backup/
 .playwright-mcp/
 *.log
