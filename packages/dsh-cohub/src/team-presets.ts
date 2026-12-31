@@ -194,6 +194,23 @@ export interface BuildTeamPresetPluginsOptions {
    * 该档位独立挂 tool-web 且 fetch:true）。缺省 false（保留，向后兼容）。
    */
   readonly dispatchOnly?: boolean;
+  /**
+   * 宿主是否提供 `schedule` 服务（`@deepseek-ai/dsh-schedule`）：只有它可用时才挂 tool-schedule 行。
+   *
+   * 为什么必须门控（缺包会让**整份 preset** broken）：宿主 `mountPreset` 在任一行导入失败时
+   * 直接 `throw`（dsh-agent-preset-registry/mount.ts：`if (audit.failed.length > 0) throw`），
+   * 于是 preset 进入 `record.broken` 整个不可用，而不是「少几个工具」。`@deepseek-ai/dsh-tool-schedule`
+   * 自 `0.3.0-rc.2` 才随宿主发布，而本包 engines 仍允许 `^0.2.2-rc.1`（该宿主没有这个包）。
+   *
+   * 判定依据为什么是「服务」而不是「包能不能解析」：`dsh-tool-schedule` 本身是
+   * `ctx.inject(['schedule'], registerScheduleTools)`（其 src/index.ts），没有 schedule 服务时
+   * 它不注册任何 `schedule_*` 工具——两者同生共死。而包解析只能从本包 node_modules 出发
+   * （本包 dev 依赖是 0.2.2-rc.1，解析不到），**无法反映宿主安装**，会把新宿主也误判成缺包。
+   *
+   * 缺省 undefined = 未探测（测试 / 无 ctx 的离线组装）→ 保留该行，行为与改动前一致；
+   * 运行时的探测结果由 {@link syncTeamPresets} 显式传入。
+   */
+  readonly toolSchedule?: boolean;
 }
 
 /** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长一律不挂 */
@@ -265,6 +282,18 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
     },
     { id: "tool-todo", name: "@deepseek-ai/dsh-tool-todo", config: { allowParallelInProgress: true } },
     { id: "tool-jobs", name: "@deepseek-ai/dsh-tool-jobs" },
+    // 定时任务（schedule_create / schedule_list / schedule_view / schedule_edit）：
+    // 与 `presets/co-orchestrator/agent.cordis.yml` 同位置（紧跟 tool-jobs，官方
+    // standard.patch.yml 亦如此）。工具由宿主 `schedule` 服务（@deepseek-ai/dsh-schedule）
+    // 驱动——dsh-tool-schedule 是 `ctx.inject(['schedule'], registerScheduleTools)`。
+    //
+    // **门控（P1）**：只有宿主提供 schedule 服务时才挂这一行。`@deepseek-ai/dsh-tool-schedule`
+    // 自 0.3.0-rc.2 才随宿主发布，而本包 engines 仍允许 0.2.2-rc.1；缺包时该行导入失败会让
+    // 宿主 `mountPreset` 直接 throw（`audit.failed.length > 0`）→ **整份 preset broken**，
+    // 不是「少 4 个工具」。缺省 undefined（离线组装 / 未探测）保留该行，行为不变。
+    ...(options.toolSchedule === false
+      ? []
+      : [{ id: "tool-schedule", name: "@deepseek-ai/dsh-tool-schedule" }]),
     { id: "tool-ask-user", name: "@deepseek-ai/dsh-tool-ask-user" },
     { id: "tool-goal", name: "@deepseek-ai/dsh-tool-goal" },
     { id: "tool-skill", name: "@deepseek-ai/dsh-tool-skill",
@@ -293,6 +322,7 @@ function buildTeamDef(
   customRoles: readonly TeamPresetCustomRole[],
   roleOverrides: readonly RoleOverride[] = [],
   allTeams: readonly TeamPresetSource[] = [],
+  toolSchedule?: boolean,
 ): CohubPresetDef {
   const teamId = typeof team.id === "string" ? team.id.trim() : "";
   const members = cleanMembers(team);
@@ -318,7 +348,7 @@ function buildTeamDef(
     description,
     order,
     plugins: buildTeamPresetPlugins(renderTeamPersona(team, members, lead, snapshot), {
-      leadOnly, dispatchOnly,
+      leadOnly, dispatchOnly, toolSchedule,
       // dsh-tool-skill 会拒绝包含无效名称的配置，不能让旧角色名阻断整个预设。
       excludedSkills: leadOnly ? snapshot.names.filter(name => name !== lead && isSkillName(name)) : undefined,
     }),
@@ -338,12 +368,17 @@ function buildTeamDef(
  * 跳过规则（fail-soft，只 warn 不抛）：团队 id 为空 → 无法推断预设 id。
  * 内置团队不读配置，故「Config.teams 清空」不会让它们消失，只有插件 dispose 才统一卸载。
  */
-export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger): CohubPresetDef[] {
+export function buildTeamPresetDefs(
+  config?: TeamPresetConfig,
+  logger?: Logger,
+  options: { readonly toolSchedule?: boolean } = {},
+): CohubPresetDef[] {
   const teams = readList<TeamPresetSource>(config?.teams as never);
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);
   const roleOverrides = readList<RoleOverride>(config?.roleOverrides as never);
   // 纯调度判定的全量团队快照（用户 ∪ 内置）：判定要按 preset id 反查团队，缺一条就会误判
   const allTeams: readonly TeamPresetSource[] = [...teams, ...BUILTIN_TEAMS];
+  const toolSchedule = options.toolSchedule;
 
   // ① 用户团队（先算出 id 集合，供 ② 判冲突）
   const userDefs: CohubPresetDef[] = [];
@@ -360,7 +395,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       continue;
     }
     used.add(id);
-    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
+    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule));
   }
 
   // ② 内置团队（用户优先：id 已被用户占用 → 跳过该条内置团队）
@@ -371,7 +406,7 @@ export function buildTeamPresetDefs(config?: TeamPresetConfig, logger?: Logger):
       logger?.info?.(`cohub: 团队 ${team.id} 已被用户配置的同名团队覆盖（预设 id ${id}），跳过内置版本`);
       continue;
     }
-    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams));
+    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule));
   }
 
   return [...builtinDefs, ...userDefs];
@@ -411,6 +446,33 @@ function resolveRegistry(ctx: any): any {
     return ctx?.agentPresets;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * 宿主是否提供 `schedule` 服务（`@deepseek-ai/dsh-schedule`）→ 能否安全挂 tool-schedule 行。
+ *
+ * 为什么以「服务」为准（而不是「包能否被 require.resolve」）：
+ *   · `@deepseek-ai/dsh-tool-schedule` 自身是 `ctx.inject(['schedule'], registerScheduleTools)`，
+ *     没有 schedule 服务它一个 `schedule_*` 工具都不会注册 —— 服务在不在与该行有没有用完全等价；
+ *   · 包可解析性从**本包**的 node_modules 出发（本包 dev 依赖是 0.2.2-rc.1，没有这个包），
+ *     测出来永远是「缺包」，会把 0.4.0-rc.2 的新宿主也误判成旧宿主。
+ *
+ * 走 `reflect.get(name, false)` 非强校验通道（与 resolveRegistry 同一策略）：本插件 inject 里
+ * 没有 schedule，直接读 ctx.schedule 在 cordis proxy 下会抛；拿不到就返回 false（保守不挂行）。
+ */
+function hostHasScheduleService(ctx: any): boolean {
+  try {
+    const viaReflect = ctx?.reflect?.get?.("schedule", false);
+    if (viaReflect !== undefined && viaReflect !== null) return true;
+  } catch {
+    /* 老宿主无 reflect：继续走属性直读 */
+  }
+  try {
+    const direct = ctx?.schedule;
+    return direct !== undefined && direct !== null;
+  } catch {
+    return false;
   }
 }
 
@@ -636,7 +698,11 @@ export async function syncTeamPresets(ctx: any, logger: Logger | undefined, conf
   }
 
   const state = stateOf(registry);
-  const defs = buildTeamPresetDefs(config, logger);
+  // 定时任务行的门控：只有宿主真的提供 `schedule` 服务才挂 tool-schedule（见 hostHasScheduleService）。
+  // 缺包时该行会让宿主 mountPreset 直接 throw → 整份团队 preset broken（不是少 4 个工具）。
+  // 探测结果进 def.plugins，也就进指纹：宿主升级 / 换机后插件行变化会自动重建预设。
+  const toolSchedule = hostHasScheduleService(ctx);
+  const defs = buildTeamPresetDefs(config, logger, { toolSchedule });
   const wanted = new Set(defs.map((def) => def.id));
   // 自定义角色表：指纹里的 lead 判定要与 buildTeamDef 用同一份（含 kind）
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);

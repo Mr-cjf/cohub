@@ -141,8 +141,46 @@ const excludedRoles = customTeam.plugins.find((line: any) => line.id === "tool-s
 check("自定义队长保留自己的技能，过滤其他角色，跳过旧版非法名称",
   excludedRoles.includes("my-helper") && excludedRoles.includes("co-orchestrator")
   && !excludedRoles.includes("my-lead") && !excludedRoles.includes("old_invalid"));
-check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 技能行",
-  ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-skill"].every((id) => allPluginIds.includes(id)));
+check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 定时任务 / 技能行",
+  ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-schedule", "tool-skill"].every((id) => allPluginIds.includes(id)));
+// 定时任务行必须紧跟 tool-jobs、在 tool-ask-user 之前：与
+// presets/co-orchestrator/agent.cordis.yml 同序（官方 standard.patch.yml 亦如此）。
+check("tool-schedule 排在 tool-jobs 之后、tool-ask-user 之前",
+  allPluginIds.indexOf("tool-schedule") === allPluginIds.indexOf("tool-jobs") + 1
+  && allPluginIds.indexOf("tool-ask-user") === allPluginIds.indexOf("tool-schedule") + 1);
+// P1 门控：宿主没有 schedule 服务（0.2.2-rc.1 无 dsh-tool-schedule 包）时不输出该行，
+// 否则宿主 mountPreset 因行导入失败 throw → 整份 preset broken（不是少 4 个工具）。
+check("toolSchedule=false（旧宿主）→ 不输出 tool-schedule 行",
+  !collectIds(buildTeamPresetDefs({ teams: [writing] }, undefined, { toolSchedule: false })
+    .find((def: any) => def.id === "cohub-team-writing-user")!.plugins).includes("tool-schedule"));
+check("toolSchedule=false 仍保留相邻行（tool-jobs / tool-ask-user 不丢）",
+  ["tool-jobs", "tool-ask-user"].every((id) => collectIds(buildTeamPresetDefs({ teams: [writing] }, undefined, { toolSchedule: false })
+    .find((def: any) => def.id === "cohub-team-writing-user")!.plugins).includes(id)));
+check("toolSchedule 缺省（未探测 / 测试离线组装）→ 保留 tool-schedule 行",
+  collectIds(buildTeamPresetDefs({ teams: [writing] })
+    .find((def: any) => def.id === "cohub-team-writing-user")!.plugins).includes("tool-schedule"));
+// sync 路径的探测：ctx 上没有 schedule 服务（0.2.2-rc.1 宿主形态）→ 注册的 def 不含该行；
+// 有 schedule 服务（0.4.0-rc.2 宿主形态）→ 正常保留。
+{
+  const probeRegistry = makeRegistry();
+  const probeCtx = makeCtx(probeRegistry);
+  let captured: any;
+  const origRegister = probeRegistry.register;
+  probeRegistry.register = async (def: any) => { captured = def; return origRegister(def); };
+  await syncTeamPresets(probeCtx, makeLogger(), { teams: [writing] });
+  check("无 schedule 服务 → 注册的团队预设不含 tool-schedule",
+    captured !== undefined && !collectIds(captured.plugins).includes("tool-schedule"));
+  const withSchedule = makeRegistry();
+  const withCtx = {
+    reflect: { get: (name: string) => (name === "agentPresets" ? withSchedule : name === "schedule" ? { ok: true } : undefined) },
+  };
+  let captured2: any;
+  const orig2 = withSchedule.register;
+  withSchedule.register = async (def: any) => { captured2 = def; return orig2(def); };
+  await syncTeamPresets(withCtx, makeLogger(), { teams: [writing] });
+  check("有 schedule 服务 → 注册的团队预设含 tool-schedule",
+    captured2 !== undefined && collectIds(captured2.plugins).includes("tool-schedule"));
+}
 // T3 包B：纯调度队长（lead=co-orchestrator）不注册宿主原生创建入口——宿主侧未启用
 // agent_preset 模型参数，省略即继承纯调度父组合 → 空壳子代理；派活统一走 cohub delegate。
 check("纯调度队长不挂原生 subagent / subagent_fork",

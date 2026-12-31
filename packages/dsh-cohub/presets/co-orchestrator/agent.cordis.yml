@@ -49,6 +49,14 @@
 - id: tool-jobs
   name: '@deepseek-ai/dsh-tool-jobs'
 
+# 定时任务（schedule_create / schedule_list / schedule_view / schedule_edit）**不在此列**：
+# 该行由运行时路径按宿主能力门控注入（见 src/team-presets.ts 的 hostHasScheduleService 与
+# buildTeamPresetPlugins 的 options.toolSchedule）。理由：`@deepseek-ai/dsh-tool-schedule`
+# 自 0.3.0-rc.2 才随宿主发布，而本包 engines 仍允许 0.2.2-rc.1；静态 YAML 无法条件化，
+# 缺包时这一行会让宿主 mountPreset 直接 throw（audit.failed.length > 0）→ **整份 preset
+# broken**，而不是「少 4 个工具」。本文件是工具面事实源与安装态快照，运行时挂载走团队
+# 预设（见 preset-runtime.ts 的 TEAM_OWNED_PRESET_IDS），故门控放在动态路径即可覆盖。
+
 # ── 用户选项（方案末尾 A/B/C 确认） ────────────────────────────────────
 - id: tool-ask-user
   name: '@deepseek-ai/dsh-tool-ask-user'

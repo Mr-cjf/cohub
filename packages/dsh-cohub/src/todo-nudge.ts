@@ -10,10 +10,14 @@
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { taskPanelFor } from "./task-panel.ts";
 
-// MessageSourceMap 是官方「可合并扩展」的 kind 表（dsh-llm message.d.ts:95-108：
+// MessageSourceMap 是官方「可合并扩展」的 kind 表（dsh-llm message.d.ts：
 // 每个生产者在自己模块里声明 kind，消费方对未知 kind 直接放行）。这里声明本插件
 // 专属 kind，既满足类型又不改变宿主行为——不用 as any 绕类型。
-declare module "@deepseek-ai/dsh-llm" {
+// 增广目标选子路径 `@deepseek-ai/dsh-llm/types`：该子路径在 0.2.2-rc.1 / 0.3.x /
+// 0.4.0-rc.2 的 package.json exports 里都存在（types → lib/types/types.d.ts，再
+// `export type { MessageSourceMap } from './message.ts'`），TS 5.9 实测三种写法
+// （根 / types / message）都能合并进 MessageSourceMap；选 /types 与 0.4 的类型入口一致。
+declare module "@deepseek-ai/dsh-llm/types" {
   interface MessageSourceMap {
     "cohub-todo-nudge": { kind: "cohub-todo-nudge" };
   }

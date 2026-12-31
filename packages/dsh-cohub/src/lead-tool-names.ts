@@ -8,6 +8,8 @@
  *   · 任务与目标：Timeline 五个任务工具、todo_write、create_goal / get_goal / update_goal、
  *     present（交付物呈现）；
  *   · 后台作业：job_list / job_output / job_kill；
+ *   · 定时任务：schedule_create / schedule_edit / schedule_list / schedule_view（宿主
+ *     `schedule` 服务驱动的自建定时任务；主代理只编排，用它排自己的后续回合，不碰文件）；
  *   · 用户交互与技能：ask_user_question、skill；
  *   · **联网检索不放行**：web_search / web_fetch 已从白名单移除（见
  *     lead-guard.ts 的 LEAD_DENIED_WEB_TOOL_NAMES）。主代理亲自联网＝自己「查事实」，与「只编排不操作」
@@ -63,6 +65,14 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "job_list",
   "job_output",
   "job_kill",
+  // 定时任务（宿主 `schedule` 服务 + dsh-tool-schedule 注册；写的是定时条目，
+  // 不是文件 / 命令——与 todo_write / 团队任务板同属「记账类」能力）。
+  // 兼容注记：宿主没有 schedule 服务时该插件行只挂壳、这四个工具根本不会注册，
+  // 本白名单里多写它们无害（restrict 的未知名字自愈逻辑会按实际可裁名字收窄）。
+  "schedule_create",
+  "schedule_edit",
+  "schedule_list",
+  "schedule_view",
   // 用户交互与技能
   "ask_user_question",
   "skill",

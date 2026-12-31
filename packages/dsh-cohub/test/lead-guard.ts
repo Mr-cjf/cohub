@@ -178,6 +178,9 @@ function makePluginCtx(presetId: string | undefined) {
   for (const name of [
     "delegate_batch", "delegate_control", ...panelTools, "skill", "ask_user_question",
     "job_list", "job_output", "job_kill", "create_goal", "get_goal", "update_goal",
+    // 定时任务（宿主 schedule 服务 + dsh-tool-schedule 注册）：写的是定时条目不是文件，
+    // 与 todo_write / 团队任务板同属「记账类」能力，主代理必须放行才能排自己的后续回合。
+    "schedule_create", "schedule_edit", "schedule_list", "schedule_view",
     "list_agents", "send_message", "wait_agent", "interrupt_agent", "list_subagent_models",
     "present",
     "compress", "decompress", "search_context", "acp_status", "acp_cache",

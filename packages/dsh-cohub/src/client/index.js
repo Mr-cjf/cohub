@@ -624,6 +624,7 @@ window.__ModuleLoader__.load({
       "tool.tool-skill": "技能",
       "tool.tool-todo": "待办",
       "tool.tool-jobs": "后台任务",
+      "tool.tool-schedule": "定时任务",
       "tool.tool-goal": "目标",
       "tool.tool-ask-user": "追问用户",
       "tool.tool-delegation": "委派",
@@ -899,6 +900,7 @@ window.__ModuleLoader__.load({
       "tool.tool-skill": "Skills",
       "tool.tool-todo": "Todo",
       "tool.tool-jobs": "Background jobs",
+      "tool.tool-schedule": "Scheduled tasks",
       "tool.tool-goal": "Goal",
       "tool.tool-ask-user": "Ask user",
       "tool.tool-delegation": "Delegation",
@@ -1351,6 +1353,9 @@ window.__ModuleLoader__.load({
           { id: "tool-skill", plugin: "dsh-tool-skill" },
           { id: "tool-todo", plugin: "dsh-tool-todo" },
           { id: "tool-jobs", plugin: "dsh-tool-jobs" },
+          // 不含 tool-schedule：官方 dsh-tool-schedule 拒绝被委派的子代理
+          // （delegationDepthOf(agent) > 0 → code subagent_session），而这里的工具勾选
+          // 写的是 Config.customRoles[].tools，作用对象就是子代理角色——勾了也用不了。
           { id: "tool-goal", plugin: "dsh-tool-goal" },
           { id: "tool-ask-user", plugin: "dsh-tool-ask-user" },
           { id: "tool-delegation", plugin: "dsh-tool-delegation" }
