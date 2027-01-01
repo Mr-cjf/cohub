@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.31.1。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.2。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -463,6 +463,56 @@ skills:
 - 空串与纯空白视为「未配置」；在角色卡运行模型区点选「默认」会清空该字段。
 - 本字段可选、无默认值：不配置时解析结果不含该键，设置页也不会把默认档写回每条路由。
 
+### 中间文件清理（fileRetention）
+
+CoHub 的中间文件（子代理结果/后台任务全文的 spill 落盘）由宿主 `spillStore`
+（`@deepseek-ai/dsh-spill-local`）写到 `${os.tmpdir()}/dsh-spill-XXXXXX/session-<hash>/<file>`。
+宿主自己的 `cleanupPeriodDays` 只在宿主启动时扫一次，长期不重启会持续累积；本插件因此在挂载期间
+自带一份周期清理（`src/spill-gc.ts`），**默认开启、无需配置**：
+
+- **启动时立即清理一次**，之后每 **6 小时**一次（定时器 `timer.unref()`，不阻止宿主进程退出；插件卸载时停定时器并等待在飞清理结束）。
+- **TTL 7 天**：`lastUsed = max(mtime, atime)` 早于 now − 7×86400s 的普通文件删除；新鲜文件（含**刚被读过**的）保留。
+- **总量 512MB 上限**：TTL 删除后剩余总量仍超过 512MB 时，按 mtime **最旧优先**逐个删到 ≤ 上限；但只淘汰**超过 60 分钟没动过**（mtime 早于 now − 60 分钟）的文件——还超限就保留并 warn 一行，等下一轮到点再删（不会删掉刚写的 spill）。
+- **删空目录**：删空的 `session-<12hex>` 子目录与空 spill root 一并 `rmdir`（非空目录、符号链接一律不动）。
+
+**安全边界**：只扫 `os.tmpdir()` 下名称**严格匹配宿主 mkdtemp 形状** `dsh-spill-[A-Za-z0-9]{6}` 的目录，以及宿主
+`spillStore` 暴露的 `root`（自定义 spill 根，经安全校验：非空绝对路径、不是 `/`、不是 homedir / cwd 的祖先）；
+每个根**只处理 `<root>/session-[0-9a-f]{12}/<直接子文件>`**（深度 ≤ 2，不递归子目录）；根与 session 目录做
+宿主同款信任判定（当前用户所有且组/其他人不可写，Windows 放行），拒绝符号链接 root；只用 `lstat` 判定、
+**不跟随符号链接**；只回收普通文件。
+**工作区交付物（如 `.plan-mode/`、任务产物、代码仓库）不在扫描范围内，永不受影响**；
+目录不存在 / 权限错误 / 并发删除全部吞掉并告警，绝不抛异常拖垮宿主。
+宿主 `spillStore` 未挂载（没有活跃 spill root）时**直接跳过并只 warn 一次，绝不退回去扫 `os.tmpdir()`**。
+
+> **提醒**：受管 result 引用的 spill 文件是**临时文件**，按 `retentionDays` 自动清理；需要长期保存的内容请
+> 另存到工作区交付物里，**不要把 locator 当长期链接**。
+
+配置（`Config.fileRetention`，非 volatile：改后重载 CoHub 插件行生效；schema 是默认值的唯一来源）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关；`false` = 完全不清理（不建定时器、不碰文件系统） |
+| `retentionDays` | `7` | 保留天数（0–365，超范围加载期报错）：`lastUsed` 早于 N 天的文件删除；`0` = 不按 TTL 删除（只按总量上限淘汰） |
+| `maxTotalBytes` | `536870912`（512MB） | spill 目录总量上限（≥0）：超限时按 mtime 最旧逐个删到 ≤ 上限（只淘汰超过 60 分钟没动过的）；`0` = 不设上限 |
+| `intervalHours` | `6` | 清理间隔（小时，1–168，超范围加载期报错）：启动时先跑一次，之后每 N 小时一次 |
+
+关闭清理（或调整参数）——写在 profile 的 `cordis.patch.yml` 的 `cohub.config` 下：
+
+```yaml
+- id: cohub
+  name: 'dsh-cohub'
+  config:
+    fileRetention:
+      enabled: false            # 关闭自动清理
+      # retentionDays: 7
+      # maxTotalBytes: 536870912
+      # intervalHours: 6
+```
+
+每次清理完成记一条 info 日志：`[cohub file-retention] 清理完成：删除 N 个文件，释放 X 字节，保留 Y 字节，
+清理空目录 Z 个，耗时 T ms`；单次清理失败只 warn（`[cohub file-retention] …`）不影响宿主。
+单测见 `test/spill-gc.ts`（`node --no-warnings test/spill-gc.ts`）。
+
 ### Graphify 代码图（可选，默认关闭）
 
 把代码库建成可查询的图，让子代理先按语义定位入口再读文件，而不是从头 grep。**默认关闭**（`enabled: false`）——关闭时不 spawn 子进程、不建图、不 watch、不装依赖，行为与未接入时逐字一致。
@@ -672,6 +722,7 @@ node test/schedule-p3.ts   # 调度参数（24 用例）
 node test/env-sig-p3.ts    # 环境契约持久化（50 用例）
 node test/skills-contract.ts # 技能契约：四角色验证纪律 + 证据复用 + 扩大条件（直接读 skills/*.md）
 node test/delegation-without-context-gate.ts # 移除 250K 上下文门控回归（超 250K 仍可单发 / 批量派发）
+node --no-warnings test/spill-gc.ts  # 中间文件清理（fileRetention）：TTL + 总量上限 + 安全边界（不碰工作区交付物）
 npm run test:runtime      # DSH 0.2 运行期契约（真实 schemastery/Volatile/defineTool + cordis 挂载）
 npm run test:host         # DSH 0.2 宿主集成门禁（真实 Loader/SettingsForms/subagents/app-boot preflight）
 npm run test:dsh-compat -- --sdk <独立安装 @deepseek-ai/dsh 后的 node_modules 绝对路径> --version <精确版本>
@@ -703,6 +754,7 @@ src/
   env-signatures.ts     环境契约持久化（EnvSignatureLearner + 缓存）
   chinese.ts            中文身份与提示词文本
   result-budget.ts      子代理输出预算裁剪
+  spill-gc.ts           中间文件自动清理（fileRetention：TTL / 总量上限 / 只扫 dsh-spill-* 临时目录）
   text-utils.ts         文本处理小工具
   skills.ts             generate-skills.ts 生成物（禁止手编）
   shared/               主/客户端共享常量
@@ -724,6 +776,7 @@ test/
   host-integration.ts   宿主集成门禁（真实 Loader / SettingsForms / subagents）
   skills-contract.ts    技能契约（四角色验证纪律 + 证据复用）
   delegation-without-context-gate.ts  移除 250K 上下文门控回归（超 250K 仍可派发）
+  spill-gc.ts           中间文件自动清理（fileRetention：TTL / 总量上限 / 安全边界）
   route-receipt-rc5.ts  旧版 0.2.2-rc.5 路由回执生命周期离线验收（test:rc5）
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）

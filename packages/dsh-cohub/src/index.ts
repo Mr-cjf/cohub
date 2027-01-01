@@ -57,6 +57,8 @@ import { registerTodoGate } from "./todo-gate.ts";
 // 批4 入口瘦身：cohub 自有入口（待办提醒 / 压缩确认 / job_output 自定义视图）的恢复开关真值源；
 // 三个键默认全 false = 由 DSH 原生能力接管，显式置 true 才恢复 cohub 旧入口（见 native-takeover.ts）。
 import { resolveNativeTakeover } from "./native-takeover.ts";
+// 中间文件（spill/partial）自动清理：TTL + 总量上限，只扫 dsh-spill-* 临时目录（见 src/spill-gc.ts）
+import { activeSpillRoots, startSpillGc } from "./spill-gc.ts";
 // 主代理工具面兜底：把「纯调度」从 persona 软约束升级为 scope 级 restrict（见 lead-guard.ts）
 import { installLeadToolGuard } from "./lead-guard.ts";
 import { createTeamTasksBridge, installAgentTeamsAutoEnable } from "./team-tasks.ts";
@@ -409,6 +411,22 @@ const ResultBudgetConfig = z.object({
   warnMessageTokens: z.number().default(DEFAULT_CONTEXT_WARN_TOKENS),
 }).default({});
 
+/** 中间文件（spill/partial）自动清理配置（fileRetention）：默认开启。
+ *  只扫 OS 临时目录下名称严格匹配宿主 mkdtemp 形状的 `dsh-spill-XXXXXX` 目录（宿主 spillStore
+ *  的落盘位置，见 src/spill-gc.ts）与其 `session-<12hex>` 子目录，外加 spillStore 暴露的根目录；
+ *  工作区交付物（如 .plan-mode/）一律不碰。
+ *  非 volatile：改动后需重载插件行才生效（清理调度在挂载时建立一次）。 */
+const FileRetentionConfig = z.object({
+  /** 总开关；默认 true。设 false = 完全不清理（不建定时器、不碰文件系统） */
+  enabled: z.boolean().default(true),
+  /** 保留天数（0–365）：lastUsed 早于 now - N*86400_000 的文件删除；0 = 不按 TTL 删除（只按总量上限淘汰） */
+  retentionDays: z.number().min(0).max(365).default(7),
+  /** spill 目录总量上限（字节，≥0）：TTL 删除后若剩余总量超出，按 mtime 最旧逐个删到 ≤ 上限；0 = 不设上限 */
+  maxTotalBytes: z.number().min(0).default(512 * 1024 * 1024),
+  /** 清理间隔（小时，1–168；上限 168 = 7 天）：启动时先跑一次，之后每 N 小时一次（timer.unref） */
+  intervalHours: z.number().min(1).max(168).default(6),
+}).default({});
+
 // 0.17.0：后台委派为固定默认（delegate / delegate_batch 省略 background 即后台提交并立即返回 jobId；
 // 显式 background:false 仍前台内联等待结果）。原 delegateBackground（enabled/defaultFor）配置键已移除、不再读取。
 
@@ -505,6 +523,10 @@ export const Config = z.object({
   /** 子代理结果预算（P1-3）：单次/批单任务/批总量上限与总开关；默认值即生效。
    *  volatile：见 skills 字段注释（0.2 Loader 投影/提交语义）。 */
   resultBudget: volatileSchema(ResultBudgetConfig),
+  /** 中间文件（spill/partial）自动清理：默认开启（TTL 7 天 + 总量 512MB 上限 + 每 6 小时；
+   *  启动时立即一次）。只扫 dsh-spill-* 临时目录，交付物（.plan-mode/ 等）不受影响；
+   *  enabled=false 完全关闭。非 volatile：改后重载插件行生效。 */
+  fileRetention: FileRetentionConfig,
   /** 0.17.0：delegate_control 与后台委派均为固定能力，不再有 delegateBackground / delegateControl 配置键。
    *  delegate / delegate_batch 缺省后台提交并立即返回 jobId；显式 background:false 前台内联。
    *  delegate_control 默认注册并对非子代理会话（主代理 / 纯调度队长）可见可用；子代理不可见。 */
@@ -538,7 +560,7 @@ export const Config = z.object({
 
 /** 团队的解析后类型（供外部 / 测试引用） */
 export type Team = ReturnType<typeof Team>;
-export { ScheduleConfig, ResultBudgetConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
+export { ScheduleConfig, ResultBudgetConfig, FileRetentionConfig, CustomRole, RoleOverride, Team, CohubSettingsSchema, NativeTakeoverSettingsSchema };
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
@@ -1288,4 +1310,21 @@ export function apply(ctx: any, config: any) {
     });
     return () => installed.dispose();
   }, "cohub.compactConfirm()");
+
+  // ⑫ 中间文件（spill/partial）自动清理（fileRetention）：默认开启（TTL 7 天 + 总量 512MB 上限，
+  //    挂载时立即清理一次 + 每 6 小时定时；timer.unref 不阻止进程退出）。
+  //    只扫 os.tmpdir() 下名称严格匹配 `dsh-spill-XXXXXX` 的目录（及各自的 session-<12hex> 子目录）
+  //    与宿主 spillStore 暴露的 root，不触碰工作区交付物（.plan-mode/ 等）；文件系统错误全部吞掉。
+  //    H4：requireActiveRoot=true——每次运行现查 rootDirs()（activeSpillRoots(ctx)），为空即跳过本轮并只
+  //    warn 一次，绝不 fallback 扫 os.tmpdir()，否则 stub ctx 的 apply() 会真删本机 /tmp 里的 spill 文件。
+  //    enabled=false 时不跑（startSpillGc 直接返回 no-op 句柄）；卸载时 effect dispose 停定时器并等在飞清理。
+  ctx.effect(() => {
+    const handle = startSpillGc({
+      getConfig: () => readVolatile(config.fileRetention),
+      logger: ctx.logger,
+      rootDirs: () => activeSpillRoots(ctx),
+      requireActiveRoot: true,
+    });
+    return () => handle.dispose();
+  }, "cohub.fileRetention()");
 }

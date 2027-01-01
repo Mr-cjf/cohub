@@ -2,6 +2,18 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.2] - 2027-01-02
+
+### 新增
+
+- **中间文件自动清理（`fileRetention`）。** 新增 `src/spill-gc.ts`：宿主 `spillStore`（`@deepseek-ai/dsh-spill-local`）把子代理结果/后台任务全文 spill 到 `${os.tmpdir()}/dsh-spill-XXXXXX/session-<12hex>/<file>`，宿主自身的 `cleanupPeriodDays` 只在启动时扫一次，长期不重启会持续累积；本插件因此在挂载期间自带周期清理，**默认开启、无需配置**。
+  - 配置 `Config.fileRetention`：默认 TTL **7 天**（`retentionDays: 7`）、总量上限 **512MB**（`maxTotalBytes: 536870912`）、**每 6 小时 + 启动时一次**（`intervalHours: 6`）、`enabled: true` 总开关；schema 为默认值唯一来源；非 volatile（改后重载 CoHub 插件行生效）。
+  - 扫描范围：宿主 spill 根（`/tmp/dsh-spill-*/session-<12hex>/`）与宿主 `spillStore` 暴露的 `root`，只处理 `<root>/session-[0-9a-f]{12}/<直接子文件>`（深度 ≤ 2，不递归子目录）；删空的 session 目录与空 spill root 一并 `rmdir`。
+  - 删除策略：只删 TTL 过期（`lastUsed = max(mtime, atime)` 早于 now − 7 天）或总量超限时按 mtime **最旧优先**淘汰的**普通文件**；容量淘汰有 **60 分钟新鲜度地板**（只淘汰超过 60 分钟没动过的文件），仍超限则保留并 warn，等下一轮到点再删；`retentionDays: 0` 只按总量淘汰，`maxTotalBytes: 0` 不设上限。
+  - 无 `spillStore`（没有活跃 spill root）时**直接跳过并只 warn 一次，绝不退回去扫 `os.tmpdir()`**；**不碰工作区交付物**（`.plan-mode/`、任务产物、代码仓库等永不在扫描范围内）。
+  - 安全边界：路径形状严格匹配（`dsh-spill-[A-Za-z0-9]{6}`、`session-[0-9a-f]{12}`）、根与 session 目录做信任位判定（当前用户所有且组/其他人不可写，Windows 放行）、拒绝符号链接 root、只用 `lstat` 判定**不跟随 symlink**；目录不存在 / 权限错误 / 并发删除全部吞掉并告警，不抛异常拖垮宿主。
+  - 测试与文档同步：新增 `test/spill-gc.ts`（`node --no-warnings test/spill-gc.ts`）；README 新增「中间文件清理（fileRetention）」一节，并在测试命令与目录结构章节补 `src/spill-gc.ts` / `test/spill-gc.ts`；`cordis.patch.yml` 补 `fileRetention` 配置注释示例；版本号升至 0.31.2。
+
 ## [0.31.1] - 2027-01-01
 
 ### 变更
