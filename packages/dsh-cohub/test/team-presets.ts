@@ -277,8 +277,8 @@ const pairPersona: string = pairDef.plugins.find((line: any) => line.id === "per
 check("含「团队成员（共 2 人）：」", pairPersona.includes("团队成员（共 2 人）："));
 check("成员行 - co-writer：中文成稿与改稿——按提纲落笔，保持口吻一致（读写）",
   pairPersona.includes("- co-writer：中文成稿与改稿——按提纲落笔，保持口吻一致（读写）"));
-check("成员行 - co-editor：中文审校——事实/逻辑/标点/错别字，给建议（只读）",
-  pairPersona.includes("- co-editor：中文审校——事实/逻辑/标点/错别字，给建议（只读）"));
+check("成员行 - co-editor：中文审校——事实/逻辑/标点/错别字，给建议（可写·默认不改项目文件）",
+  pairPersona.includes("- co-editor：中文审校——事实/逻辑/标点/错别字，给建议（可写·默认不改项目文件）"));
 check("成员行顺序同 team.members",
   pairPersona.indexOf("- co-writer：") < pairPersona.indexOf("- co-editor："));
 // 队长自己在成员里 → 标「（你）」，不重复列一条

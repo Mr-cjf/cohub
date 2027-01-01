@@ -95,6 +95,7 @@ import {
   type Tier,
 } from "./roles.ts";
 import { contentText } from "./text-utils.ts";
+import { formatTruncatedResultHeader, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
 import { evaluateInheritanceGate } from "./delegate-preset-gate.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import { validateTaskScope } from "./granularity.ts";
@@ -683,7 +684,7 @@ export function createDelegateBatchTool(
   async function runBackgroundTask(
     input: BackgroundTaskInput,
   ): Promise<
-    | { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim }
+    | { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim; stopReason?: typeof MAX_TOKENS_STOP_REASON }
     | { status: "failed"; error: string; handoffSuspended?: BackgroundHandoffSuspension }
   > {
     const jobStartedAt = Date.now();
@@ -947,9 +948,11 @@ export function createDelegateBatchTool(
           const sr = value?.stopReason;
           finish(
             sr === "completed" ? "completed"
+              // 输出上限截断同样交付了结果（partial 保留）：办公室记 completed，stopReason 原样透传 "max-tokens"。
               : sr === "aborted" ? "aborted"
                 : sr === "timeout" ? "timeout"
-                  : "failed",
+                  : isTruncatedStopReason(sr) ? "completed"
+                    : "failed",
             typeof sr === "string" ? sr : undefined,
           );
         },
@@ -1243,7 +1246,11 @@ export function createDelegateBatchTool(
         });
       }
       const outcome = await spawnAttempt(input.buildPrompt(undefined, input.handoffContext));
-      if (outcome?.stopReason === "completed") {
+      // 输出上限截断（stopReason="max-tokens"）：不是错误，partial 是真实产出 →
+      // 与 completed 走同一取数 / 契约标记 / 预算（超长 spill 成受管 result）/ 路由回执出口，
+      // 只多一条截断标记（truncated: true + stopReason "max-tokens"）并在终态透传 stopReason。
+      const truncatedByLimit = isTruncatedStopReason(outcome?.stopReason);
+      if (outcome?.stopReason === "completed" || truncatedByLimit) {
         let rawText = contentText(outcome.output);
         rawAssociation.attemptNo = lastDispatch.attemptNo;
         rawAssociation.dispatchId = lastDispatch.dispatchId;
@@ -1254,7 +1261,9 @@ export function createDelegateBatchTool(
           : { ok: true };
         // strict：与前台同一条「一次重写」合同 —— 首次合规绝不重试；重写在**同一个 job 内**完成
         //（同一 route / toolFilter / preset / 预算 / 超时 / 取消），job 接口与管理面不变。
-        if (!check.ok && contractLevel === "strict" && schema !== undefined
+        // 输出上限截断不做 strict 重写：同一 prompt 重写大概率再次撞上限（成本翻倍），
+        // 保留 partial 并按违约标记收口（lite / strict 同一出口）。
+        if (!check.ok && contractLevel === "strict" && !truncatedByLimit && schema !== undefined
           && rawText.length < CONTRACT_REWRITE_MAX_CHARS && interruptReason === undefined) {
           const firstErrors = check.errors ?? ["契约未满足"];
           ctx.logger?.warn?.("[cohub contract] " + input.taskId + " 首次输出未满足契约（strict，job 内重写一次）："
@@ -1347,9 +1356,16 @@ export function createDelegateBatchTool(
             receiptText = formatRouteReceipt(completionReceipt);
           }
         }
-        const completedResult: { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim } = {
+        const completedResult: {
+          status: "completed";
+          result: string;
+          fullResult?: BackgroundFullResultClaim;
+          stopReason?: typeof MAX_TOKENS_STOP_REASON;
+        } = {
           status: "completed",
-          result: resultText + receiptText + contractMark,
+          result: (truncatedByLimit ? formatTruncatedResultHeader() : "") + resultText + receiptText + contractMark,
+          // 截断终态把宿主 stopReason 原样透传；completed 路径不出现该字段（结果逐字不变）。
+          ...(truncatedByLimit ? { stopReason: MAX_TOKENS_STOP_REASON } : {}),
         };
         // 私有引用凭据只走内部返回值 → 结算闭包 → settleTask；绝不拼进 result / 回执 / 事件 / 快照。
         if (fullResultClaim !== undefined) completedResult.fullResult = fullResultClaim;
@@ -2014,6 +2030,8 @@ export function createDelegateBatchTool(
             };
             /** 本 job 完成凭据槽：只在 completed 分支装入，只传给 settleTask；绝不写入 job 输出。 */
             let pendingFullResult: BackgroundFullResultClaim | undefined;
+            /** 截断终态槽：只在「输出上限截断」的 completed 分支装入 → settleTask 的 stopReason 用（透传给父代理）。 */
+            let pendingStopReason: typeof MAX_TOKENS_STOP_REASON | undefined;
             // 整项生命周期（截止 / 取消 / 启动 / 结果 / strict 重写）都在 runBackgroundTask 内闭环
             const body = runBackgroundTask({
               cancelAc: innerCancelAc, taskId, skillName: skill.name, skillTag, route,
@@ -2071,6 +2089,7 @@ export function createDelegateBatchTool(
                 await waitCancelHandoff();
                 if (cancelSettlesAsKilled || innerCancelAc.signal.aborted) {
                   pendingFullResult = undefined;
+                  pendingStopReason = undefined;
                   return { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）" };
                 }
                 if (outcome?.status === "completed") {
@@ -2078,20 +2097,25 @@ export function createDelegateBatchTool(
                   // 渲染正文（写 output → job 完成但恒为 "(no new output)"）
                   // 完整原文引用只转存到结算槽，绝不放进返回给 jobs 的对象。
                   pendingFullResult = outcome.fullResult;
+                  // 输出上限截断的 stopReason 透传（completed 路径恒为 undefined → 行为不变）。
+                  pendingStopReason = outcome.stopReason === MAX_TOKENS_STOP_REASON ? MAX_TOKENS_STOP_REASON : undefined;
                   return { status: "completed", result: String(outcome.result ?? "") };
                 }
                 if (outcome?.handoffSuspended !== undefined) {
                   // M1：已挂起（超时交接成功）：job done 按 timeout 收口（detail=说明、result=有界现场摘要），不是失败也不是强停。
                   pendingFullResult = undefined;
+                  pendingStopReason = undefined;
                   const hs = outcome.handoffSuspended;
                   return { status: "timeout", detail: hs.detail, result: hs.summary };
                 }
                 pendingFullResult = undefined;
+                pendingStopReason = undefined;
                 return { status: "failed", detail: String(outcome?.error ?? "子代理未完成") };
               },
               async (error: any): Promise<any> => {
                 await waitCancelHandoff();
                 pendingFullResult = undefined;
+                pendingStopReason = undefined;
                 const kind = (error as any)?.batchInterrupt;
                 // 原文优先（子会话最后可见错误）：describeJobStartError 只作非 Error 兜底，
                 // 不再把「原文压成首行 + 200 字」当作可见 detail 的唯一来源。
@@ -2118,8 +2142,13 @@ export function createDelegateBatchTool(
               try {
                 if (settled?.status === "completed") {
                   // 仅把完整原文引用随首次 completed 结算交给控制表；由控制表在锁内校验 task/attempt/dispatch。
+                  // 输出上限截断：state/outcome 仍是 completed（结果可交付、受管原文可读），
+                  // 但 stopReason 透传宿主 "max-tokens" + reason 说明，父代理从任务表也能直接看出截断。
+                  const truncated = pendingStopReason === MAX_TOKENS_STOP_REASON;
                   await backgroundTasks.settleTask(bgTask.taskId, {
-                    state: "completed", outcome: "completed", stopReason: "completed",
+                    state: "completed", outcome: "completed",
+                    stopReason: truncated ? MAX_TOKENS_STOP_REASON : "completed",
+                    ...(truncated ? { reason: "子代理输出达到上限被截断（stopReason=max-tokens），partial 已保留" } : {}),
                     ...(pendingFullResult === undefined ? {} : { fullResult: pendingFullResult }),
                   });
                 } else if (settled?.status === "killed") {
@@ -2146,6 +2175,7 @@ export function createDelegateBatchTool(
                 ctx.logger?.warn?.("[cohub background-batch] 控制表终态结算失败（已忽略）：" + describeJobStartError(error));
               } finally {
                 pendingFullResult = undefined;
+                pendingStopReason = undefined;
               }
               if (sharedTask !== undefined && teamTasks !== undefined) {
                 try {

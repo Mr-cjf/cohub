@@ -865,13 +865,17 @@ group("G9 可见性、工具说明、参数面、按需查询");
   const rw: any[] = tiers.rw.deny;
   const rwShell: any[] = tiers["rw-shell"].deny;
   const cordis: any[] = tiers.cordis.deny;
-  for (const name of ["write", "edit", SHELL_TOOL, "delegate_batch", "subagent"]) {
-    check("纯调度只读档（ro/ro-net）仍禁 " + name, ro.includes(name) && roNet.includes(name));
+  for (const name of [SHELL_TOOL, "delegate_batch", "subagent"]) {
+    check("窄权限档（ro/ro-net）仍禁 " + name, ro.includes(name) && roNet.includes(name));
+  }
+  for (const name of ["write", "edit"]) {
+    check("窄权限档（ro/ro-net）不再裁 " + name + "（0.31.0 起子代理可写文件落盘）",
+      !ro.includes(name) && !roNet.includes(name));
   }
   for (const name of ["delegate_batch", "subagent"]) {
     check("读写档（rw/rw-shell/cordis）仍禁再委派工具 " + name, rw.includes(name) && rwShell.includes(name) && cordis.includes(name));
   }
-  check("纯调度仍禁 shell / 写文件（写档不受新增 delegate_control deny 影响）", ro.includes(SHELL_TOOL) && roNet.includes(SHELL_TOOL) && !rw.includes("write") && !rw.includes("edit") && !rwShell.includes("write") && !rwShell.includes("edit") && !cordis.includes("write"));
+  check("窄权限档仍禁 shell（写档不受新增 delegate_control deny 影响）", ro.includes(SHELL_TOOL) && roNet.includes(SHELL_TOOL) && !rw.includes("write") && !rw.includes("edit") && !rwShell.includes("write") && !rwShell.includes("edit") && !cordis.includes("write"));
 }
 {
   const w = world();

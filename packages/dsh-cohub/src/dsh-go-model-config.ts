@@ -86,9 +86,9 @@ function asMaxTokens(value: unknown, fallback: number | undefined): number | und
 }
 
 const MAX_SELECT_OPTIONS = 24;
-/** 路由未配 maxTokens 时没有固定默认值：缺省由角色决定（co-planner 为 4096，其余多数继承 provider 默认）。 */
+/** 路由未配 maxTokens 时没有固定默认值：留空一律继承 provider 默认（0.31.0 起移除 co-planner 4096 硬编码）。 */
 const MAX_TOKENS_PLACEHOLDER = "留空使用默认";
-const MAX_TOKENS_HINT = "单次回复最多生成的 token 数；留空用角色默认，默认值由角色决定（例如 co-planner 为 4096），越大回复越长、消耗越多。";
+const MAX_TOKENS_HINT = "单次回复最多生成的 token 数；留空继承 provider 默认，越大回复越长、消耗越多。";
 const EFFORT_DEFAULT_LABEL = "默认（不指定）";
 /** 空字符串选项会被 App 跳过（kit 同样忽略空值），用哨兵值承载「不指定档位」，保存前再映射回 ""。 */
 const EFFORT_DEFAULT_VALUE = "default";

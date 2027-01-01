@@ -1,4 +1,5 @@
-# cohub-subagent-readonly —— cohub 编排体系的**只读子代理**专用 agent preset。
+# cohub-subagent-readonly —— cohub 编排体系的**无 Shell 子代理**专用 agent preset。
+# （preset id 与档位名 ro 是历史名：0.31.0 起本档位**不再禁止写文件**，只保留「无 shell、无委派」边界。）
 #
 # 背景：此前 cohub 的 delegate 只传 toolFilter（per-child 收窄），子代理仍完整继承
 # 父 preset co-orchestrator —— 于是每个子代理都背着一份「你是主调度者、绝不亲自
@@ -10,10 +11,10 @@
 # applyChildComposition），因此本 preset 以**原生硬隔离**方式决定子代理的人设与工具表，
 # 不再继承父 preset。
 #
-# 只读隔离是**真隔离**：@deepseek-ai/dsh-tool-fs 的 Config 有 write / edit 布尔开关
+# 写盘边界（0.31.0 起放开）：@deepseek-ai/dsh-tool-fs 的 Config 有 write / edit 布尔开关
 # （0.2.1-rc.3 实测：const Config = z.object({ read, readImage, write, edit, readLimit, ... })），
-# 关掉后 apply() 根本不注册 write / edit 工具行（`if (resolved.write || resolved.edit)`
-# 整段跳过，连 FsSandboxController 都不构造）。Shell 工具（tool-pwsh / tool-bash）整行不挂。
+# 这里显式 write: true / edit: true —— 子代理需要把结论/中间产物落盘（co-planner 长计划默认写
+# .plan-mode/plan.md）。真正的边界是无 Shell：Shell 工具（tool-pwsh / tool-bash）整行不挂。
 
 # ── 身份（精简：子代理不需要调度纪律，技能指令已由任务书 brief 注入）──────────
 - id: persona
@@ -36,13 +37,13 @@
   config:
     allowParallelInProgress: true
 
-# ── 文件（只读）/ 搜索 / 外网 ────────────────────────────────────────────
-# write / edit 显式关掉 —— 这是本 preset 与 write 版 preset 的唯一实质差别。
+# ── 文件（可写：默认不改项目文件，需要时落盘输出）/ 搜索 / 外网 ──────────
+# write / edit 显式打开 —— 与 write 版 preset 的实质差别只剩「不挂 shell」。
 - id: tool-fs
   name: '@deepseek-ai/dsh-tool-fs'
   config:
-    write: false
-    edit: false
+    write: true
+    edit: true
 
 - id: tool-fs-search
   name: '@deepseek-ai/dsh-tool-fs-search'
@@ -59,7 +60,7 @@
 
 # 不挂（与 write 版一致）：delegation / delegation-subagents / tool-subagent* /
 # tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
-# 不挂 shell：只读代理不需要执行命令（真正的只读保证）。
+# 不挂 shell：本档位不能执行命令（唯一的执行边界；写文件不受限，别把「无 shell」当「只读」）。
 
 # ── 上下文压缩（参数照 co-orchestrator 现有值）─────────────────────────────
 # 注意：不要在 preset 里再挂 spill-local / spill-policy —— host bundle 已挂且已生效，

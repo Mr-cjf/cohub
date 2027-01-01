@@ -320,7 +320,7 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
   if (leadOnly) plugins.push({ id: "cohub-lead-tools", name: "dsh-cohub/lead-tools" });
   // ── 执行工具行：只有执行型队长才挂（纯调度队长拿不到 read / write / edit / shell）──
   if (!leadOnly) plugins.push(...EXEC_TOOL_LINES);
-  // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（只读+Web 档位 cohub-subagent-readonly-net
+  // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（联网档位 cohub-subagent-readonly-net
   // 独立挂 tool-web 且 fetch:true），主代理自己不需要联网工具；执行型队长仍保留。
   if (!dispatchOnly) plugins.push({ id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } });
   // ── 上下文压缩组（宿主没有 compaction 服务时由团队预设自带）─────────────────

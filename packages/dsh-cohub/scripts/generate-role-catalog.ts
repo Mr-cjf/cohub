@@ -215,6 +215,8 @@ function noteFor(plugin: string, switches: Record<string, string>, gates: readon
   const isWeb = plugin === "dsh-tool-web";
 
   if (isFs) {
+    // 0.31.0 起 ro / ro-net 档也开了 write / edit（子代理可写文件落盘），note 会显示「可写」；
+    // 仍保留「只读」分支，以便将来出现真正关写的 preset 时能如实标注。
     if (switches.write === "false" && switches.edit === "false") bits.push("只读");
     else if (switches.write === "true" || switches.edit === "true") bits.push("可写");
   }
@@ -345,9 +347,16 @@ function main(): void {
     if (entry.preset.length === 0) throw new Error(`❌ 档位 ${tier} 缺 preset`);
     if (entry.tools.length < 3) throw new Error(`❌ 档位 ${tier} 工具项不足 3（当前 ${entry.tools.length}）`);
   }
-  const readonlyTools = catalog.tiers["ro"]!.tools;
-  if (readonlyTools.some((tool) => tool.label === "Shell")) throw new Error("❌ ro 档不应含 Shell");
-  if (!readonlyTools.some((tool) => tool.note.includes("只读"))) throw new Error("❌ ro 档缺少「只读」标注");
+  // ro / ro-net 档（历史名）自 0.31.0 起子代理可写文件落盘：不再要求「只读」标注，改为必须标「可写」；
+  // 硬边界只剩「不含 Shell」。
+  const roTools = catalog.tiers["ro"]!.tools;
+  if (roTools.some((tool) => tool.label === "Shell")) throw new Error("❌ ro 档不应含 Shell");
+  if (roTools.some((tool) => tool.note.includes("只读"))) {
+    throw new Error("❌ ro 档不应标「只读」（子代理可写文件落盘）");
+  }
+  if (!roTools.some((tool) => tool.note.includes("可写"))) throw new Error("❌ ro 档缺少「可写」标注");
+  const roNetTools = catalog.tiers["ro-net"]!.tools;
+  if (roNetTools.some((tool) => tool.label === "Shell")) throw new Error("❌ ro-net 档不应含 Shell");
   const writeTools = catalog.tiers["rw"]!.tools;
   if (!writeTools.some((tool) => tool.label === "Shell")) throw new Error("❌ rw 档应含 Shell");
 

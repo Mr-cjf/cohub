@@ -39,13 +39,14 @@ function group(title: string): void {
   console.log("===== " + title + " =====");
 }
 
-// ── 接线前的旧值（逐字抄自 git HEAD=4eca559 的 src/delegate.ts:206-247 / :332-342） ──────────
+// ── 基准值（逐字抄自 git HEAD=4eca559 的 src/delegate.ts:206-247 / :332-342） ──────────
 // 批 5 追加：delegate_control 与控制面同属「再委派/调度」工具，同时进入 READ_ONLY_DENY 与 WRITE_DENY
-// 0.16.0：delegate 单发工具已移除，本旧值清单同步去掉 delegate（delegate_batch 保留）。
+// 0.16.0：delegate 单发工具已移除，本基准清单同步去掉 delegate（delegate_batch 保留）。
 // 0.26.1：DSH 0.3.0-rc.3 起已移除 workflow 工具，deny 清单同步去掉该项。
-// （位于 delegate_batch 之后、subagent 之前），非 lead 一律不可见。其余项仍逐字对齐接线前旧值。
+// 0.31.0：ro / ro-net 档也开了 write / edit（子代理可写文件落盘），窄权限裁剪表不再含 write / edit。
+// （位于 delegate_batch 之后、subagent 之前），非 lead 一律不可见。
 const OLD_READ_ONLY_DENY: readonly string[] = [
-  "write", "edit", SHELL_TOOL, "create_worktree",
+  SHELL_TOOL, "create_worktree",
   "delegate_batch", "delegate_control", "subagent", "subagent_fork",
 ];
 const OLD_WRITE_DENY: readonly string[] = [
@@ -142,8 +143,8 @@ for (const name of BUILTIN_NAMES) {
 }
 console.log("");
 check("13 个内置角色：preset 与档位表逐项相等（co-orchestrator 不挂）", presetSame === 13);
-check("13 个内置角色 deny 列表全部与接线前逐项相等（含顺序）", denySame === 13);
-check("内置角色 deny 里仍含 shell/write 裁剪差异（ro 裁、rw 不裁）",
+check("13 个内置角色 deny 列表全部与 0.31.0 基准逐项相等（含顺序）", denySame === 13);
+check("内置角色 deny 保留 shell 裁剪差异（窄权限档裁 shell、rw 不裁）",
   resolveSkillToolFilter("co-explorer", true)!.deny.includes(SHELL_TOOL)
   && !resolveSkillToolFilter("co-fixer", true)!.deny.includes("write"));
 check("co-orchestrator 仍不裁剪、不挂 preset（继承父）",
@@ -182,8 +183,8 @@ check("自定义角色工具白名单含 web 检索/抓取（web 工具不在 de
   !customDeny.includes("web_search") && !customDeny.includes("web_fetch"));
 check("自定义角色工具白名单**不含 shell**（本平台 shell 工具在 deny 里）",
   customDeny.includes(SHELL_TOOL));
-check("自定义角色工具白名单**不含写**（write / edit 在 deny 里，read / grep 保留）",
-  customDeny.includes("write") && customDeny.includes("edit")
+check("自定义角色窄权限档不再裁 write / edit（可写文件落盘），read / grep 保留",
+  !customDeny.includes("write") && !customDeny.includes("edit")
   && !customDeny.includes("read") && !customDeny.includes("grep"));
 check("自定义角色仍裁掉再委派工具（不套娃）",
   customDeny.includes("delegate_batch") && !customDeny.includes("delegate"));
@@ -366,11 +367,11 @@ check("delegate_batch co-cordis 也挂 cohub-cordis-executor（顶层 + request 
   batchCordisSpec?.agentPreset === "cohub-cordis-executor"
   && batchCordisSpec?.request?.agentPreset === "cohub-cordis-executor");
 
-// ④ 只读两档的 deny 覆盖 write / edit / shell（裁剪是唯一权限边界）
+// ④ 窄权限两档的 deny 只裁 shell（0.31.0 起不再裁 write / edit：子代理可写文件落盘）
 for (const skill of ["co-explorer", "co-librarian"]) {
   const deny = resolveSkillToolFilter(skill, true)!.deny;
-  check(skill + " 的 deny 同时含 write / edit / shell（" + SHELL_TOOL + "）",
-    deny.includes("write") && deny.includes("edit") && deny.includes(SHELL_TOOL));
+  check(skill + " 的 deny 含 shell（" + SHELL_TOOL + "）且不再裁 write / edit",
+    deny.includes(SHELL_TOOL) && !deny.includes("write") && !deny.includes("edit"));
 }
 // 写类两档：保留 write/edit，不需要 shell 裁（preset 层按平台挂一个 shell，档位表不裁）
 for (const skill of ["co-designer", "co-fixer"]) {

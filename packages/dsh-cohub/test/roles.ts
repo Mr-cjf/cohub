@@ -122,9 +122,10 @@ check("每档 deny 非空且无重复",
     const deny = TIER_TOOLS[tier].deny;
     return deny.length > 0 && new Set(deny).size === deny.length;
   }));
-check("只读档位裁掉 write / edit / shell 与再委派",
-  ["write", "edit", SHELL_TOOL, "delegate_batch", "subagent", "subagent_fork"]
-    .every((tool) => TIER_TOOLS.ro.deny.includes(tool) && TIER_TOOLS["ro-net"].deny.includes(tool)));
+check("窄权限档位裁掉 shell 与再委派、不再裁 write / edit（可写文件落盘）",
+  [SHELL_TOOL, "delegate_batch", "subagent", "subagent_fork"]
+    .every((tool) => TIER_TOOLS.ro.deny.includes(tool) && TIER_TOOLS["ro-net"].deny.includes(tool))
+  && ["write", "edit"].every((tool) => !TIER_TOOLS.ro.deny.includes(tool) && !TIER_TOOLS["ro-net"].deny.includes(tool)));
 check("写类档位保留 write / edit，仅裁再委派与工作树",
   ["write", "edit"].every((tool) => !TIER_TOOLS["rw-shell"].deny.includes(tool))
   && ["delegate_batch", "subagent", "subagent_fork", "create_worktree"]

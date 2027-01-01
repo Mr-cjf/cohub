@@ -177,7 +177,7 @@ const SkillRoute = z.object({
  *   - description / prompt 用 `.min(1)`：空串报 `expected string length >= 1 but got 0`；
  *   - tools 用 `z.array(z.string().min(1)).default([])`：元素空串报
  *     `$.customRoles[0].tools[0] expected string length >= 1 but got 0`；缺省为 []
- *     （= 回退按 tier 取默认组合，tier 也空则视为只读组合）。**不做 id 形状校验**：
+ *     （= 回退按 tier 取默认组合，tier 也空则视为窄权限组合）。**不做 id 形状校验**：
  *     工具插件 id 的存在性与可用性依赖运行时插件表，由注册/派发逻辑 fail-soft 处理；
  *   - tier 可选（不 `.required()`）：非法值仍报
  *     `expected "ro" | "ro-net" | "rw" | "rw-shell" | "cordis" but got "nope"`。
@@ -204,13 +204,13 @@ const CustomRole = z.object({
     .array(z.string().min(1))
     .default([])
     .description(
-      "角色绑定的工具插件 id（如 tool-fs / tool-web / tool-pwsh）；为空 = 回退按 tier 取默认组合（tier 也空则视为只读组合）；id 存在性由运行时校验",
+      "角色绑定的工具插件 id（如 tool-fs / tool-web / tool-pwsh）；为空 = 回退按 tier 取默认组合（tier 也空则视为窄权限组合：可写文件、无 shell、无联网）；id 存在性由运行时校验",
     ),
   /** 工具档位（快捷组合/展示用）：可选；tools 非空时以 tools 为准 */
   tier: z
     .union(["ro", "ro-net", "rw", "rw-shell", "cordis"])
     .description(
-      "工具档位（可选，快捷组合/展示用）：ro=只读 / ro-net=只读+联网 / rw=读写 / rw-shell=读写+shell / cordis=Cordis 插件改写；tools 非空时以 tools 为准，tools 与 tier 都空 = 只读组合",
+      "工具档位（可选，快捷组合/展示用）：ro=窄权限（可写文件、无 shell、无联网）/ ro-net=窄权限+联网（可写文件、无 shell）/ rw=读写 / rw-shell=读写+shell / cordis=Cordis 插件改写；tools 非空时以 tools 为准，tools 与 tier 都空 = 窄权限组合（可写文件、无 shell）",
     ),
   /**
    * 角色类型（队长 / 队员）：决定该角色能否被团队指定成队长（主代理）。
@@ -343,8 +343,9 @@ const DelegateRetry = z.object({
   maxRetries: z.number().default(0),
   /** 重试间隔（毫秒） */
   retryDelayMs: z.number().default(1000),
-  /** 可自动重试的 stopReason 集合；默认仅 "aborted"；未知 reason 一律不重试（保守，跨版本安全） */
-  retryableReasons: z.array(z.string()).default(["aborted"]),
+  /** 可自动重试的 stopReason 集合；默认 "aborted" + "max-tokens"（输出上限截断的 partial 可续跑）；
+   *  其余未知 reason 一律不重试（保守，跨版本安全）。maxRetries 仍默认 0（不重试）。 */
+  retryableReasons: z.array(z.string()).default(["aborted", "max-tokens"]),
   /** N2 停滞检测（P3-1）：默认关闭；启用后从运行期事件在线估计「停滞」并提前中止（复用本重试机制） */
   stall: StallDetector,
 }).default({});
@@ -480,7 +481,7 @@ export const Config = z.object({
   skills: volatileSchema(z.array(SkillRoute).default([])),
   /** 用户自定义团队角色（内置角色之外的扩展）：每项 name/description/prompt 必填、
    *  name 必须 kebab-case；tools 自由绑定工具插件 id（默认 []，优先于 tier）、
-   *  tier 可选（快捷组合/展示用，取自 5 个档位枚举；tools 与 tier 都空 = 只读组合）、
+   *  tier 可选（快捷组合/展示用，取自 5 个档位枚举；tools 与 tier 都空 = 窄权限组合：可写文件、无 shell、无联网）、
    *  kind 可选（lead=队长 / member=队员，缺省 member；只有 lead 能被团队指定为主代理）。
    *  角色专属模型不在这里配，而在 skills 路由里按角色名覆盖 provider/model/maxTokens/reasoningEffort。
    *  默认 []（= 只用内置角色）。

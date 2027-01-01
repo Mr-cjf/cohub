@@ -72,6 +72,7 @@ import {
 } from "./roles.ts";
 import { EnvSignatureLearner, envFingerprint, normalizeErrorSignature, pickEnvContractText, readEnvSignatures, writeEnvSignatures, type EnvContractFacts, type EnvFingerprint, type EnvSignaturesConfig } from "./env-signatures.ts";
 import { contentText } from "./text-utils.ts";
+import { formatTruncatedFailureFooter, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   applyResultBudget,
@@ -460,7 +461,7 @@ export interface SubagentRunHandle {
 // ── P1-1 子代理工具表裁剪 ────────────────────────────────────────────────
 //
 // 每请求约 75 个工具 schema（native 42 个 ≈ 9,014 tokens）被子代理无差别继承，
-// 而只读代理永远用不到 write/pwsh、写类代理也不该再往下委派。
+// 而窄权限代理用不到 shell（pwsh/bash）、任何子代理也不该再往下委派。
 //
 // 机制（cohub 自建）：0.2.2-rc.1 的 SubagentStartRequest 已不含 toolFilter，
 // startActivation 的 composition 也只组装 { agentPreset }，request 里没有可透传的
@@ -670,8 +671,9 @@ export interface SpawnRunSpec {
   parentComposition?: ParentComposition;
   /** 本次子任务解析出的真实档位（`resolveTier(skill)` 的结果；null = 解析不出）。
    *
-   *  只读任务（ro / ro-net）**无论父组合是什么**都不允许隐式继承父 preset：继承执行型父会让
-   *  只读任务凭空拿到写盘 / shell（权限升级）。该字段独立于 `delegateSubagentPreset.enabled`
+   *  窄权限档任务（ro / ro-net；档位名是历史名，0.31.0 起子代理均可写文件）**无论父组合是
+   *  什么**都不允许隐式继承父 preset：继承执行型父会让它凭空拿到 shell / 联网抓取（权限升级；
+   *  写文件不再是升级项）。该字段独立于 `delegateSubagentPreset.enabled`
    *  与 `agentPreset` 是否解析成功——config 关闭时调用方仍能带上目标档位，防住隐式继承。 */
   taskTier?: Tier | null;
   signal?: AbortSignal;
@@ -898,9 +900,9 @@ function sameToolFilter(
  *
  * **preset 的 fail-closed 按父组合分流（T3）**：给了 agentPreset 却被运行时拒绝时，
  * 只有**可证明的执行型父**（`parentComposition === "exec"`）才允许「去掉 id 继承父组合」重试
- * **恰好一次**；纯调度父（co-orchestrator / lead 型团队预设）、只读档位父、以及取不到 preset
+ * **恰好一次**；纯调度父（co-orchestrator / lead 型团队预设）、窄权限档位父、以及取不到 preset
  * 身份的父一律硬失败 —— 去掉 id 会让子代理继承父预设组合，纯调度父代理会得到一个没有任何
- * 执行工具的子代理（改不了代码 / 跑不了测试），只读父则让它连写盘都没有。
+ * 执行工具的子代理（改不了代码 / 跑不了测试），窄权限父则让它连 shell 都没有。
  * 未声明 `parentComposition` 的调用面（council 等）保持改造前的行为，不受影响。
  */
 export async function startSubagentRun(
@@ -909,28 +911,29 @@ export async function startSubagentRun(
   spec: SpawnRunSpec,
 ): Promise<SubagentRunHandle> {
   const composition = spec.parentComposition;
-  // 闸门输入：无 preset / 只读任务的硬拒绝与「去 preset 重试一次」共用同一份判定输入
+  // 闸门输入：无 preset / 窄权限档任务的硬拒绝与「去 preset 重试一次」共用同一份判定输入
   const gateInput = {
     label: spec.label,
     ...(composition === undefined ? {} : { composition }),
     ...(spec.taskTier === undefined ? {} : { taskTier: spec.taskTier }),
     ...(spec.agentPreset === undefined ? {} : { agentPreset: spec.agentPreset }),
   };
-  // 本次子任务是否只读（ro / ro-net）：只读任务的隐式继承**一律禁止**——父组合即使是执行型，
-  // 继承也会让只读子代理凭空拿到写盘 / shell（权限升级）。判定只依据真实 resolved tier 与
-  // 确切只读 preset id，不看 prompt，也不依赖 delegateSubagentPreset 是否开启。
+  // 本次子任务是否窄权限档（ro / ro-net；档位名是历史名）：它的隐式继承**一律禁止**——父组合
+  // 即使是执行型，继承也会让窄权限子代理凭空拿到 shell / 联网抓取（权限升级）。写文件不再受限
+  // （0.31.0 起子代理均有 write/edit）。判定只依据真实 resolved tier 与确切窄权限 preset id，
+  // 不看 prompt，也不依赖 delegateSubagentPreset 是否开启。
   const readOnlyTarget = isReadOnlyTier(spec.taskTier) || isReadOnlyTierPresetId(String(spec.agentPreset ?? ""));
   // 未指定 preset → 旧行为是「继承父组合」。只有父组合可证明是执行型时才允许继承：
-  // 纯调度 / 只读 / 取不到身份三种父组合都会让子代理拿到一份没有执行工具的空壳，
+  // 纯调度 / 窄权限 / 取不到身份三种父组合都会让子代理拿到一份没有执行工具的空壳，
   // 必须在**创建子代理之前**报可操作错误（spawn 之后再报，用户已经白等一次派发）。
   if (spec.agentPreset === undefined) {
-    // ① 父组合不可继承 → 沿用既有 fail-closed 文案（纯调度 / 只读父 / 无身份父）。
+    // ① 父组合不可继承 → 沿用既有 fail-closed 文案（纯调度 / 窄权限父 / 无身份父）。
     if (composition !== undefined && !allowsPresetInheritance(composition)) {
       const blocked = describePresetInheritanceBlocked(composition, spec.label);
       ctx?.logger?.warn?.("[cohub preset] " + blocked);
       throw new PresetUnavailableError(blocked);
     }
-    // ② 只读子任务（显式声明了 ro / ro-net）即使父组合可证明是执行型，也不得继承。
+    // ② 窄权限档子任务（显式声明了 ro / ro-net）即使父组合可证明是执行型，也不得继承。
     if (readOnlyTarget) {
       const blocked = describeReadOnlyTaskBlocked(spec);
       ctx?.logger?.warn?.("[cohub preset] " + blocked);
@@ -949,13 +952,13 @@ export async function startSubagentRun(
     //   ③ 裁剪未能施加 —— 子代理**已经创建**（applyChildToolFilterDirectly 内部已 dispose），
     //      这条通道绝不重试，否则等于对同一次派发重复启动（并掩盖真正的权限边界故障）。
     // 其余**确认是 preset 被拒**的错误不再直接上抛裸宿主错误：能否「去 preset 继承父组合」
-    // 重试一次由 shouldRetryWithoutPreset 判定，不可重试的（只读任务 / 纯调度 / 只读 / 未知父）
+    // 重试一次由 shouldRetryWithoutPreset 判定，不可重试的（窄权限档任务 / 纯调度 / 窄权限 / 未知父）
     // 一律走下面的 fail-closed 分支包装成 PresetUnavailableError（正式失败，不宽权降级）。
     if (aborted || !PRESET_REJECTED.test(message) || isToolFilterEnforced(error)) throw error;
     const reason = describeDegradeReason(error);
-    // ① 可证明的执行型父 + 任务本身不是只读：恢复「去掉 preset 继承父组合」重试，恰好一次。
-    //    只读任务绝不能走这条：去掉只读档位 = 让只读任务继承执行型父的全量写权限。
-    //    纯调度 / 只读 / 取不到身份的父同样不走：继承父组合只会让子代理拿到没有执行工具的空壳。
+    // ① 可证明的执行型父 + 任务本身不是窄权限档：恢复「去掉 preset 继承父组合」重试，恰好一次。
+    //    窄权限档任务绝不能走这条：去掉窄权限档位 = 让它继承执行型父的 shell / 联网抓取能力。
+    //    纯调度 / 窄权限 / 取不到身份的父同样不走：继承父组合只会让子代理拿到没有执行工具的空壳。
     if (shouldRetryWithoutPreset(gateInput, error)) {
       upsertDegradeNote(spec.degradeNotes, {
         id: "preset",
@@ -982,7 +985,7 @@ export async function startSubagentRun(
         );
       }
     }
-    // ② 只读任务 / 纯调度 / 只读父 / 取不到身份 / 未声明 → 硬失败（绝不降级继承父 preset）
+    // ② 窄权限档任务 / 纯调度 / 窄权限父 / 取不到身份 / 未声明 → 硬失败（绝不降级继承父 preset）
     upsertDegradeNote(spec.degradeNotes, {
       id: "preset",
       what: "子代理 preset 不可用",
@@ -997,8 +1000,8 @@ export async function startSubagentRun(
     if (readOnlyTarget) {
       throw new PresetUnavailableError(
         "cohub: 子代理 preset \"" + String(spec.agentPreset) + "\" 不可用，已 fail-closed 终止本次派发（"
-        + "不降级继承父 preset——" + describeReadOnlyTarget(spec) + " 是只读任务，继承执行型父组合会让它"
-        + "凭空多出写盘 / shell 权限；反过来继承纯调度父代理又只会得到一个没有 read/write/edit/shell 的空壳）："
+        + "不降级继承父 preset——" + describeReadOnlyTarget(spec) + " 是窄权限档任务（可写文件、无 shell），"
+        + "继承执行型父组合会让它凭空多出 shell / 联网抓取权限；反过来继承纯调度父代理又只会得到一个没有 read/write/edit/shell 的空壳）："
         + reason + "；修复指引：" + describeReadOnlyTaskRepairHint(spec),
       );
     }
@@ -1027,7 +1030,7 @@ export function describePresetInheritanceBlocked(
   const who = composition === "dispatch-only"
     ? "当前父代理是纯调度主代理（co-orchestrator / lead 型团队预设）"
     : composition === "readonly"
-      ? "当前父代理是只读档位组合（read / grep 系，没有写盘与执行工具）"
+      ? "当前父代理是窄权限档位组合（可写文件，没有 shell 与联网抓取）"
       : "取不到当前父代理的 preset 身份（旧宿主 / preset-free 组合）";
   return "cohub: " + label + " 拒绝隐式继承父组合（" + who + "）——继承只会让子代理拿到一份"
     + "没有 read/write/edit/shell 的空壳，任务一条都执行不了。修复：① 开启独立子预设"
@@ -1049,34 +1052,35 @@ function describePresetRepairHint(composition: ParentComposition | undefined): s
     + "或开启独立子预设 / 换执行型父代理";
 }
 
-/** 只读子任务的目标档位描述（错误文案用） */
+/** 窄权限档子任务的目标档位描述（错误文案用；档位名 ro / ro-net 是历史名，均可写文件） */
 function describeReadOnlyTarget(target: ReadOnlyTaskTarget): string {
   const tier = target.taskTier === "ro-net" ? "ro-net" : target.taskTier === "ro" ? "ro" : "";
   const preset = String(target.agentPreset ?? "");
   if (tier.length > 0 && preset.length > 0) return "目标档位 " + tier + " / preset \"" + preset + "\"";
-  if (preset.length > 0) return "只读 preset \"" + preset + "\"";
-  if (tier.length > 0) return "目标档位 " + tier;
-  return "只读子任务";
+  if (preset.length > 0) return "窄权限档 preset \"" + preset + "\"（可写文件）";
+  if (tier.length > 0) return "目标档位 " + tier + "（窄权限档，可写文件）";
+  return "窄权限档子任务";
 }
 
 /**
- * 只读子任务**禁止隐式继承**父组合时的可操作错误文案。
+ * 窄权限档子任务**禁止隐式继承**父组合时的可操作错误文案。
  *
  * 与 {@link describePresetInheritanceBlocked} 分开：那条讲「父组合没有执行工具，继承会得到空壳」，
- * 这条讲反方向的风险——父组合若是执行型，只读任务继承后会凭空多出写盘 / shell（权限升级）。
+ * 这条讲反方向的风险——父组合若是执行型，窄权限档任务继承后会凭空多出 shell / 联网抓取
+ * （权限升级；0.31.0 起子代理均可写文件，写盘不再是升级项）。
  */
 export function describeReadOnlyTaskBlocked(target: ReadOnlyTaskTarget): string {
-  return "cohub: " + target.label + " 拒绝只读任务隐式继承父组合（" + describeReadOnlyTarget(target)
-    + "）——去掉独立只读预设去继承父组合会让只读任务拿到父代理的写盘 / shell 权限（反过来继承"
+  return "cohub: " + target.label + " 拒绝窄权限档任务隐式继承父组合（" + describeReadOnlyTarget(target)
+    + "）——去掉独立窄权限档 preset 去继承父组合会让它拿到父代理的 shell / 联网抓取权限（反过来继承"
     + "纯调度父又只会得到没有 read/write/edit/shell 的空壳）。修复："
-    + "① 开启独立子预设（config.delegateSubagentPreset.enabled = true，让只读任务挂自己的档位 preset）；"
+    + "① 开启独立子预设（config.delegateSubagentPreset.enabled = true，让窄权限档任务挂自己的档位 preset）；"
     + "② 或确认该角色的档位配置为 ro / ro-net 且对应 preset 已随插件注册；"
-    + "③ 不要依赖继承父组合来绕过只读限制。";
+    + "③ 不要依赖继承父组合来绕过窄权限档位限制。";
 }
 
-/** 只读任务显式 preset 被拒后的修复指引 */
+/** 窄权限档任务显式 preset 被拒后的修复指引 */
 function describeReadOnlyTaskRepairHint(target: ReadOnlyTaskTarget): string {
-  return "只读任务不降级继承父组合：请确认独立子预设已开启（config.delegateSubagentPreset.enabled = true）"
+  return "窄权限档任务不降级继承父组合：请确认独立子预设已开启（config.delegateSubagentPreset.enabled = true）"
     + "且 " + describeReadOnlyTarget(target) + " 已随插件注册；不要依赖继承父组合";
 }
 
@@ -1178,7 +1182,7 @@ function resolveAgentsService(ctx: any): any {
  *
  * 语义：档位子代理现在不再挂独立 preset，权限边界**完全**由 spawn 后的 restrict 决定。
  * 因此 restrict 抛错时不能像旧版那样「记一条降级提示就放行」（那等于让子代理带着父组合的
- * 全量工具跑，只读代理也能写盘/跑 shell）——必须让该次派发失败。
+ * 全量工具跑，窄权限子代理也能拿到 shell / 联网抓取）——必须让该次派发失败。
  *
  * 携带 `code` 便于上层按类型判定（跨 bundle 时 instanceof 可能失效）。
  */
@@ -2156,7 +2160,8 @@ export function normalizeReasoningEffort(value: unknown): string | undefined {
  * 用户已配置的字段**永远优先**——本函数只提供缺省值，绝不覆盖任何显式配置。
  * 依据：统一「高推理档 + 大输出预算」会让只做定位/读图的代理白付延迟与输出预算；
  * 探索类只降推理强度；实施类（co-fixer）不再设输出上限，完全继承 provider 默认 maxTokens；
- * 仅规划类（co-planner）有硬上限，因为其输出本来就短。
+ * 规划类（co-planner）同样**不设输出上限**（0.31.0 起移除 4096 硬编码：长计划改为先写文件
+ * 再回摘要，输出由落盘文件承接），完全继承 provider 默认。
  * 其余代理（oracle / council / designer / rule-*）保持不动（完全继承父会话）。
  *
  * @param skillName 兜底后的 skill 名（COHUB_SKILLS 中的 name）
@@ -2168,8 +2173,6 @@ export function skillTierDefaults(skillName: string | undefined): Record<string,
     case "co-librarian":
     case "co-observer":
       return { reasoningEffort: "low" };
-    case "co-planner":
-      return { maxTokens: 4096 };
     default:
       return undefined;
   }
@@ -2738,6 +2741,10 @@ const DIGEST_EVENT_WINDOW = 200;
 const DIGEST_TOOL_LIMIT = 3;
 /** 摘录读取的墙钟上限（异常路径不能因为一次读取把终态摘要挂死） */
 const DIGEST_READ_TIMEOUT_MS = 1_000;
+/** 截断（max-tokens）partial 落盘的有界等待：超时回落纯裁剪，绝不把失败出口挂死。 */
+const PARTIAL_SPILL_TIMEOUT_MS = 1_000;
+/** 输出上限截断（max-tokens）自动续跑次数上限：最多 1 次（避免同一 prompt 反复撞上限、重复产出）。 */
+const MAX_TOKENS_RETRY_LIMIT = 1;
 
 function digestToolName(raw: unknown): string {
   const clean = String(raw ?? "").replace(/[^A-Za-z0-9._:/-]/g, "").slice(0, 48);
@@ -3539,7 +3546,9 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
     const retry = {
       maxRetries: Math.max(0, Math.trunc(retryCfg?.maxRetries ?? 0)),
       retryDelayMs: Math.max(0, retryCfg?.retryDelayMs ?? 1000),
-      retryableReasons: retryCfg?.retryableReasons ?? ["aborted"],
+      // "max-tokens"（输出上限截断）默认纳入可重试集合：仅当用户显式开 maxRetries>0 才会重试，
+      // 且 max-tokens 另有限次（MAX_TOKENS_RETRY_LIMIT，最多 1 次，避免重复输出）。
+      retryableReasons: retryCfg?.retryableReasons ?? ["aborted", MAX_TOKENS_STOP_REASON],
     };
     // N2（P3-1）：停滞检测配置归一（默认关闭，阈值保守）
     const stallIdleMs = Math.max(0, retryCfg?.stall?.idleMs ?? 600_000);
@@ -3822,6 +3831,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         let lastPartial = "";
         // P1-3：被丢弃的大段 partial 的预算内版本（只进 err.cause，不进 error.message）
         let lastPartialBudget = "";
+        // 输出上限截断（max-tokens）要落盘的是「最终失败那次」的完整 partial：留原文，等重试定局后在 ⑧ 统一落盘一次。
+        let lastPartialRaw = "";
         // 失败出口的「原文回传」素材：最后一次 attempt 的结算对象（含 output / diagnostic / 残留 error）。
         // 必须是可变声明而不是 error.message 内联：循环外（重试耗尽）仍要能读到它。
         let lastOutcome: any;
@@ -3837,6 +3848,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         // 经可变对象带出循环，供失败出口（err.cause / 终态 detail / 终态摘要）与后台 done 使用。
         const handoffState: { terminal?: DelegateHandoffTerminal; suspended?: boolean } = {};
         let retries = 0;
+        // 输出上限截断（max-tokens）的续跑计数：与 retries / maxRetries 分开限次（最多 1 次）。
+        let maxTokensRetries = 0;
         // 整合接线 a：最近一次 attempt 的派发标识。循环内的出口（成功 / 宿主 reject）直接用
         // attemptNo / dispatchId；循环外的失败出口（⑧ 重试耗尽）只能靠这里带出最后一次 attempt。
         const lastDispatch: { attemptNo?: number; dispatchId?: string } = {};
@@ -4659,6 +4672,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               locatorFallback: "未落盘（失败路径不写盘）",
             }).text
             : partialRaw;
+          // 截断路径需要完整 partial 才落盘：留原文，等重试定局后在 ⑧ 落盘（重试中间态不写盘，避免重复落盘）。
+          lastPartialRaw = partialRaw;
           stallState.last = stallInfo;
           // P4：非成功出口 —— 停滞看门狗触发即归为 timeout，其余按 lastReason 判定 aborted/failed
           const attemptOutcome: DelegateAttemptRecord["outcome"] = stallInfo
@@ -4670,6 +4685,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           // N2：停滞触发的中止仅在 recoverable=true 时按可重试中止处理；否则直接失败
           if (stallInfo && !stall.recoverable) break;
           if (!RETRYABLE.has(lastReason) || attempt >= retry.maxRetries) break;
+          // 输出上限截断的续跑最多 MAX_TOKENS_RETRY_LIMIT 次：同一 prompt 再跑大概率再次撞上限。
+          if (isTruncatedStopReason(lastReason)) {
+            if (maxTokensRetries >= MAX_TOKENS_RETRY_LIMIT) break;
+            maxTokensRetries += 1;
+          }
           retries++;
           await new Promise(r => setTimeout(r, retry.retryDelayMs));
         }
@@ -4698,9 +4718,43 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         // 两种情况都按真实 stopReason 输出中止原文；内部诊断仍保留在 cause.diagnostic 供调试。
         // 有真实原文（session / diagnostic(宿主) / error / output）时逐字上抛不变（归因保护）。
         const racedAbortDiagnostic = lastDiagnostic !== undefined && lastDiagnostic.startsWith("raced abort");
-        const errText = lastReason === "aborted" && (failure.source === "fallback" || racedAbortDiagnostic)
+        const errTextBase = lastReason === "aborted" && (failure.source === "fallback" || racedAbortDiagnostic)
           ? failureAbortedText(failure.childSessionId)
           : failure.text;
+        // 输出上限截断（max-tokens）：partial 已在 errText 原文里，补一条截断标注——
+        // 否则父代理看不出这是「没写完」的部分产出（会当成普通失败）。
+        const errText = isTruncatedStopReason(lastReason)
+          ? errTextBase + formatTruncatedFailureFooter()
+          : errTextBase;
+        // 输出上限截断：partial 是唯一产出 → 允许落盘（不再整段丢弃）。只在最终失败出口落盘一次；
+        // 落盘有界等待（PARTIAL_SPILL_TIMEOUT_MS），超时 / 失败回落纯裁剪，绝不挂住失败出口。
+        if (budget.enabled && isTruncatedStopReason(lastReason) && lastPartialRaw.length > budget.partialMaxChars) {
+          let spillTimer: ReturnType<typeof setTimeout> | undefined;
+          const spillPromise = budgetResultWithSpill(ctx, lastPartialRaw, {
+            maxChars: budget.partialMaxChars,
+            scope: "delegate:partial",
+            label: skillTag,
+            toolName: "delegate",
+            sessionId: resolveOwnerSessionId(exec),
+          });
+          // 迟到拒绝已无主：先挂消费（超时分支胜出后它才可能拒绝）
+          void spillPromise.catch(() => { /* 已由竞速消费 */ });
+          const spilled = await Promise.race([
+            spillPromise,
+            new Promise<undefined>((resolve) => {
+              spillTimer = setTimeout(() => resolve(undefined), PARTIAL_SPILL_TIMEOUT_MS);
+            }),
+          ]);
+          if (spillTimer !== undefined) clearTimeout(spillTimer);
+          lastPartialBudget = spilled !== undefined && typeof spilled.text === "string"
+            ? spilled.text
+            : applyResultBudget(lastPartialRaw, {
+              maxChars: budget.partialMaxChars,
+              scope: "delegate:partial",
+              label: skillTag,
+              locatorFallback: "未落盘（落盘超时）",
+            }).text;
+        }
         // 路由回执（失败出口）：失败同样要能回看「预选 vs 实际」，用 dispose 前捕获的同一份快照
         // 按本 run 的 childId 归属。读不到就如实标 unconfirmed，绝不拿预选值冒充「实际值」。
         const failureReceipt = buildRouteReceipt({

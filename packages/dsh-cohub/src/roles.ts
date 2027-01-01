@@ -27,8 +27,10 @@ export const ALL_TIERS: readonly Tier[] = ["ro", "ro-net", "rw", "rw-shell", "co
 /**
  * 档位 → 子代理 preset id（随包安装在 ~/.dsh/.agent-presets/，见 src/preset-install.ts）。
  *
- * - ro      cohub-subagent-readonly      只读：read / grep / glob / read_image，无写、无 shell、无联网
- * - ro-net  cohub-subagent-readonly-net  只读 + 联网检索（librarian 这类要查官方文档的角色）
+ * 档位名 ro / ro-net 是**历史名**：0.31.0 起子代理一律可写文件（write / edit 用于把结论与
+ * 中间产物落盘，除编排主代理 co-orchestrator 外的子代理均可写），档位只表达「有没有 shell / 联网抓取」：
+ * - ro      cohub-subagent-readonly      窄权限（可写文件）：read / grep / glob / read_image，无 shell、无联网抓取
+ * - ro-net  cohub-subagent-readonly-net  窄权限（可写文件）+ 联网检索（librarian 这类要查官方文档的角色）
  * - rw      cohub-subagent-write         读写：write / edit，无 shell
  * - rw-shell cohub-subagent-write-shell  读写 + shell（能跑 build / test / git 的实施类）
  * - cordis  cohub-cordis-executor        Cordis 执行子代理（自带重建产物流程）
@@ -49,16 +51,17 @@ export const TIER_TO_PRESET: Readonly<Record<Tier, string>> = {
  * 派发层对它的处理是「不走档位、继承父 preset」，用 resolveTier 返回 null 会把这两件事
  * 混为一谈，故由调用方先行短路。
  *
- * 归类依据 = 各技能自身声明的能力边界（skills.ts 的「只读 / 读写 / 读写+Bash」）：
- *   - 只读且不需要外网 → ro（explorer 在库内 grep/glob；oracle 审代码；planner 出方案；
+ * 归类依据 = 各技能自身声明的能力边界。**0.31.0 起除编排主代理 co-orchestrator 外的子代理
+ * 都可以写文件（write / edit）把结论与中间产物落盘**，所以档位只按「要不要联网 / 要不要 shell」分：
+ *   - 不需要 shell、不需要外网 → ro（explorer 在库内 grep/glob；oracle 审代码；planner 写计划文件；
  *     council 多模型共识；observer 看图；rule-* 读规则文件；editor 审校文本）
- *   - 只读但要联网 → ro-net（librarian 查官方文档 / GitHub / Web；outliner 选题需外部素材）
+ *   - 不需要 shell、要联网 → ro-net（librarian 查官方文档 / GitHub / Web；outliner 选题需外部素材）
  *   - 读写但不需要 shell → rw（designer 只改样式与组件；writer 只写文本，两者都不跑构建）
  *   - 读写 + shell → rw-shell（fixer 要 build / test / git commit）
  *   - Cordis 专线 → cordis（自建 preset，含插件重建与安装链路）
  */
 export const BUILTIN_ROLE_TIERS: Readonly<Record<string, Tier>> = {
-  // 只读
+  // 窄权限档（可写文件、无 shell）
   "co-explorer": "ro",
   "co-oracle": "ro",
   "co-planner": "ro",
@@ -68,7 +71,7 @@ export const BUILTIN_ROLE_TIERS: Readonly<Record<string, Tier>> = {
   "co-rule-project": "ro",
   "co-rule-app": "ro",
   "co-editor": "ro",
-  // 只读 + 联网
+  // 窄权限档 + 联网
   "co-librarian": "ro-net",
   "co-outliner": "ro-net",
   // 读写
@@ -106,7 +109,7 @@ export const BUILTIN_ROLE_KINDS: Readonly<Record<string, RoleKind>> = {
   // 队长
   "co-orchestrator": "lead",
   "co-team-lead": "lead",
-  // 队员（只读）
+  // 队员（窄权限档：可写文件、无 shell）
   "co-explorer": "member",
   "co-oracle": "member",
   "co-planner": "member",
@@ -116,7 +119,7 @@ export const BUILTIN_ROLE_KINDS: Readonly<Record<string, RoleKind>> = {
   "co-rule-project": "member",
   "co-rule-app": "member",
   "co-editor": "member",
-  // 队员（只读 + 联网）
+  // 队员（窄权限档 + 联网）
   "co-librarian": "member",
   "co-outliner": "member",
   // 队员（读写）
@@ -145,10 +148,12 @@ const UNIVERSAL_DENY: readonly string[] = [
   "video_search",
 ];
 
-/** 只读档位裁剪：写入 / 执行 / 再委派全部裁掉（read、grep、glob、read_image 保留） */
+/**
+ * 窄权限档位裁剪（ro / ro-net）：只裁「执行 / 再委派」。
+ * 0.31.0 起**不再裁 write / edit**——除编排主代理 co-orchestrator 外，子代理都能写文件用于落盘
+ * （co-planner 长计划默认写 .plan-mode/plan.md 就是一条主路径）。变量名保留历史名称。
+ */
 const READ_ONLY_DENY: readonly string[] = [
-  "write",
-  "edit",
   SHELL_TOOL,
   "create_worktree",
   "delegate_batch",
@@ -205,8 +210,9 @@ export const TIER_TOOLS: Readonly<Record<Tier, TierTools>> = {
 };
 
 /**
- * 写 / 执行能力工具名：**复用 READ_ONLY_DENY** 的判定口径（只读档被裁掉的那些工具即写能力）。
- * 显式 tools 集只按此表判定是否具备写权限；表外名字一律不赋予写能力——未知不得借推断扩权。
+ * 写 / 执行能力工具名（**显式 tools 集**的判定口径；已与 TIER_TOOLS 的裁剪表解耦——
+ * 0.31.0 起 ro / ro-net 档不再裁 write / edit，本表仍用于「显式工具集是否声明了写能力」的
+ * fail-closed 收紧判定）。显式 tools 集只按此表判定；表外名字一律不赋予写能力——未知不得借推断扩权。
  * 双平台 shell 名都算：win32 上声明 tool-bash 的角色仍具执行能力。
  */
 export const WRITE_CAPABLE_TOOLS: readonly string[] = [
@@ -250,7 +256,7 @@ export function normalizeToolNames(tools: readonly string[] | undefined): string
   return out;
 }
 
-/** 显式工具集是否含写 / 执行能力（false = 该角色只可能只读） */
+/** 显式工具集是否含写 / 执行能力（false = 显式工具集未声明写 / 执行能力） */
 export function hasWriteCapability(tools: readonly string[] | undefined): boolean {
   return normalizeToolNames(tools).some((tool) => WRITE_CAPABLE_TOOLS.includes(tool));
 }
@@ -269,13 +275,17 @@ export function tierOfExplicitTools(tools: readonly string[] | undefined): Tier 
   return hasWriteCapability(names) ? "rw" : "ro";
 }
 
-/** 一次派发的**单一有效角色判定**：tier / 显式工具集 / 只读 出自同一次解析 */
+/** 一次派发的**单一有效角色判定**：tier / 显式工具集 / 窄权限标记 出自同一次解析 */
 export interface EffectiveRolePolicy {
   /** 生效档位；null = 无法判定（未知角色且无显式工具集），调用方决定兜底还是拒绝 */
   readonly tier: Tier | null;
   /** 生效的显式工具集（customRoles.tools > roleOverrides.tools；空 = 无显式声明） */
   readonly tools?: readonly string[];
-  /** 是否只读目标（档位 ro/ro-net，或显式工具集不含任何写 / 执行能力） */
+  /**
+   * 是否「窄权限档」目标（档位 ro/ro-net，或显式工具集不含任何写 / 执行能力）。
+   * 注意：档位名 ro / ro-net 是历史名——0.31.0 起子代理均可写文件，本标记只用于继承闸门
+   * （禁止「只读任务」继承执行型父组合），**不再表示禁止写盘**。
+   */
   readonly readOnly: boolean;
 }
 
@@ -782,13 +792,13 @@ export function isDispatchOnlyPresetId(presetId: string | undefined, snapshot: D
   return resolveRoleKind(team.lead, snapshot.customRoles, snapshot.roleOverrides) === "lead";
 }
 
-/** 只读档位 preset（继承它只会让子代理连写/执行能力都拿不到） */
+/** 窄权限档位 preset（继承它只会让子代理连执行能力都拿不到；写文件不受限） */
 export function isReadOnlyTierPresetId(presetId: string): boolean {
   const id = (presetId ?? "").trim();
   return id === TIER_TO_PRESET.ro || id === TIER_TO_PRESET["ro-net"];
 }
 
-/** 该档位是否只读（无写盘、无 shell） */
+/** 该档位是否窄权限（无 shell / 无委派；0.31.0 起可写文件，名称历史） */
 export function isReadOnlyTier(tier: Tier | null | undefined): boolean {
   return tier === "ro" || tier === "ro-net";
 }
@@ -797,7 +807,7 @@ export function isReadOnlyTier(tier: Tier | null | undefined): boolean {
  * 可执行档位 preset（rw / rw-shell / cordis）。
  *
  * 只认 {@link TIER_TO_PRESET} 里登记、且随包真实安装的三个档位 preset —— 不做
- * 「cohub-subagent- 前缀」之类的宽匹配：前缀匹配会把只读档位也误判成可执行。
+ * 「cohub-subagent- 前缀」之类的宽匹配：前缀匹配会把窄权限档位也误判成可执行。
  */
 const EXECUTABLE_TIER_PRESETS: readonly string[] = [
   TIER_TO_PRESET.rw,
@@ -835,7 +845,7 @@ export function isExecutableTeamPresetId(
  *
  * - `dispatch-only`：纯调度主代理（{@link isDispatchOnlyPresetId}）—— 继承 = 派出一个没有任何
  *   执行工具的空壳子代理，**禁止隐式继承**；
- * - `readonly`：只读档位 preset —— 继承 = 子代理连写盘/跑测试都没有，同样禁止；
+ * - `readonly`：窄权限档位 preset（名称历史，可写文件）—— 继承 = 子代理连 shell/跑测试都没有，同样禁止；
  * - `unknown`：取不到 preset 身份（旧宿主 / preset-free 组合）—— 无法证明父组合有执行工具，
  *   也不允许静默继承（要求调用方显式声明独立子预设或换执行父）；
  * - `exec`：可证明是执行型组合（普通 fork 的真实 preset）—— 允许继承，也是 preset 被宿主
@@ -860,7 +870,7 @@ export function allowsPresetInheritance(composition: ParentComposition): boolean
  *   · 空 preset → unknown（取不到身份）；
  *   · 未知的非空 id（第三方 / 已卸载 / 拼错的 preset）→ unknown —— 无法证明有执行工具，
  *     宁可 fail-closed 也不静默继承；
- *   · 纯调度 / 只读档位分别归 dispatch-only / readonly。
+ *   · 纯调度 / 窄权限档位分别归 dispatch-only / readonly。
  *
  * @param presetId - 父会话 preset id（`resolveAgentPresetId` 的结果；"" = 取不到）
  * @param snapshot - 与 lead-guard / team-presets 共用的同一份配置快照

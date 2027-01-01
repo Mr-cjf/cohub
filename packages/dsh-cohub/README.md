@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.30.7。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -33,9 +33,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 `engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；新增的 `^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x（含 `0.4.1` 的预发布与正式版）；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。其中 `0.4.1-alpha.1` 已通过真实 SDK 门禁：在隔离目录安装 `@deepseek-ai/dsh@0.4.1-alpha.1` 后运行 `npm run test:dsh-compat -- --sdk <隔离目录>/node_modules --version 0.4.1-alpha.1` 为 88 通过 / 0 失败（PASS），该 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足 peer 范围；`0.4.0-rc.2` 基线门禁同样 88 通过 / 0 失败。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> 同时使用办公室插件和 DSH `0.4.0-rc.2` / `0.4.1-alpha.1` 时，请搭配 `dsh-cohub-office@0.4.2`（与 `dsh-cohub@0.30.6` 配套；上一对 `dsh-cohub-office@0.4.1` 与 `dsh-cohub@0.30.5` 已声明 `0.4.1-alpha.1` 但未在该宿主实装验证，再上一对 `dsh-cohub-office@0.4.0` 与 `dsh-cohub@0.30.0` 不含 `0.4.1-alpha.1` 声明）。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载。**验证矩阵**：DSH `0.4.0-rc.2` 与 `0.4.1-alpha.1` 均已通过真实 SDK 门禁（`test:dsh-compat` PASS，88 通过 / 0 失败）；`0.4.1-alpha.1` 的 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足 peer 范围。
+> 同时使用办公室插件和 DSH `0.4.0-rc.2` / `0.4.1-alpha.1` 时，请搭配 `dsh-cohub-office@0.4.2`（与 `dsh-cohub@0.30.6` 起配套发布；`dsh-cohub@0.31.0` 为内核侧修复，未改办公室包，继续搭配 `0.4.2`；上一对 `dsh-cohub-office@0.4.1` 与 `dsh-cohub@0.30.5` 已声明 `0.4.1-alpha.1` 但未在该宿主实装验证，再上一对 `dsh-cohub-office@0.4.0` 与 `dsh-cohub@0.30.0` 不含 `0.4.1-alpha.1` 声明）。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载。**验证矩阵**：DSH `0.4.0-rc.2` 与 `0.4.1-alpha.1` 均已通过真实 SDK 门禁（`test:dsh-compat` PASS，88 通过 / 0 失败）；`0.4.1-alpha.1` 的 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足 peer 范围。
 
-- 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
+- 子代理工具面硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
 
 ### 2. 安装
@@ -137,7 +137,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「只读代理不写文件」由工具面物理保证，不再只靠提示词。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业与定时任务（`schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`）照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「窄权限档代理不跑 shell」由工具面物理保证，不再只靠提示词（`write` / `edit` 自 0.31.0 起对子代理开放，见下节）。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业与定时任务（`schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`）照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -165,15 +165,16 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 
 > **TRUST**：`cordis_mount` 会对模型写出的 JavaScript 求值并在活动运行时里执行，且本 agent 写出的组合会成为其他会话可挂载的 preset。请把使用本 preset 的会话**等同于 shell 访问权限**对待。
 
-### 子代理 preset（读写硬隔离）
+### 子代理 preset（工具面硬隔离）
 
 `cohub-subagent-readonly` 与 `cohub-subagent-write` 是 0.8.0 起新增的支撑性 preset，服务于委派机制本身，用户不需要也无需手动选择。
-DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_batch` 会按目标技能的读写需求自动挂载对应 preset。
-只读类代理（co-explorer / co-oracle / co-librarian / co-observer / co-rule-* 等）的工具面**不含 write / shell**；只有写类代理（co-fixer / co-designer / co-cordis）才具备文件写入与 build / test 能力。
-因此「只读代理不写文件」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
+DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_batch` 会按目标技能的档位自动挂载对应 preset。
+
+**0.31.0 起权限变化（不兼容变更）**：除编排主代理 `co-orchestrator`（纯调度，仍不可写）外，**所有子代理开放 `write` / `edit`**：`cohub-subagent-readonly` / `cohub-subagent-readonly-net` 的 `tool-fs` 打开 `write: true` / `edit: true`，`src/roles.ts` 的 `READ_ONLY_DENY` 不再裁剪 `write` / `edit`。档位名 `ro` / `ro-net` 保留为历史名，含义变为「窄权限档」——只表达**无 shell**（`ro` 无联网抓取，`ro-net` 可联网），不再表示禁止写文件。研究/审查/分析类角色（co-explorer / co-oracle / co-librarian / co-observer / co-planner / co-council / co-rule-* / co-editor / co-outliner 等）可写文件但**默认不改项目文件**，落盘输出写到任务书指定路径（co-planner 长计划默认 `.plan-mode/plan.md`）；带 shell 的写类角色（co-fixer / co-designer / co-cordis）仍独有 build / test 能力。
+因此「子代理不跑命令」「主代理不亲自操作」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
 手动 `subagent` 委派时也可显式指定这两个 preset 之一，但常规链路无需关心。
 
-**档位独立、失败不降级（0.13.32）**：`delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、只读父、取不到 preset 身份的父，以及**只读任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让只读任务凭空多出写盘权限——两者都不做静默降级。
+**档位独立、失败不降级（0.13.32）**：`delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、窄权限档父（`ro` / `ro-net`）、取不到 preset 身份的父，以及**窄权限档任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让窄权限档任务凭空多出 shell / 联网抓取权限——两者都不做静默降级（写文件自 0.31.0 起不再是权限升级项）。
 
 ### 内部预设
 
@@ -181,14 +182,14 @@ DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_bat
 
 ## 技能清单（数量以 `src/skills.ts` 生成物为准，本文不写死）
 
-co-orchestrator（调度）/ co-planner（方案）/ co-oracle（审查）/
-co-explorer（搜索）/ co-librarian（研究）/ co-observer（视觉）/
-co-fixer（执行）/ co-designer（UI）/ co-council（共识）/
-co-rule-user / co-rule-project / co-rule-app（规范分析）/
+co-orchestrator（调度，不可写）/ co-planner（方案，可写落盘）/ co-oracle（审查，可写·默认不改项目文件）/
+co-explorer（搜索，可写·默认不改项目文件）/ co-librarian（研究，可写+Web·默认不改项目文件）/ co-observer（视觉，可写·默认不改项目文件）/
+co-fixer（执行，读写+Bash）/ co-designer（UI，读写）/ co-council（共识，可写·默认不改项目文件）/
+co-rule-user / co-rule-project / co-rule-app（规范分析，可写·默认不改项目文件）/
 co-cordis（Cordis 插件与 preset 组合创造，需读写+Bash 权限）/
-co-outliner（选题 + 写作提纲 + 素材清单，只读+联网）/
+co-outliner（选题 + 写作提纲 + 素材清单，可写+联网·默认不改项目文件）/
 co-writer（按提纲成稿与改稿，读写）/
-co-editor（事实/逻辑/标点审校，只读）
+co-editor（事实/逻辑/标点审校，可写·默认不改项目文件）
 
 > 除 `co-cordis`（组合创作：修插件 / 改 harness 组合 / 写 preset）与写作组（co-outliner → co-writer → co-editor）外，其余即代理编排体系。
 > `test/unit.ts` 断言的正是这份名单（逐个列出，不写死总数），改动技能清单需同步 `scripts/generate-skills.ts` 与测试。
@@ -306,7 +307,7 @@ revision 冲突拒绝保存、只写显式配置的代理、councillors 增删�
                              #   name / description / prompt 必填（name 为 kebab-case，不得与内置角色重名）；
                              #   tools 可选，工具插件 id 数组（默认 []，如 [tool-fs, tool-web]），优先于 tier；
                              #   tier 可选，快捷组合/展示用（ro|ro-net|rw|rw-shell|cordis），
-                             #     tools 非空时以 tools 为准，tools 与 tier 都空 = 只读组合；
+                             #     tools 非空时以 tools 为准，tools 与 tier 都空 = 窄权限组合（可写文件、无 shell）；
                              #   kind 可选，角色类型 lead|member（缺省 member，老配置不写按队员处理）：
                              #     lead=队长（可被 teams[].lead 指定为主代理），member=队员（只能被派发）。
                              # 内置角色的类型（roles.ts 的 BUILTIN_ROLE_KINDS）：co-orchestrator 与
@@ -480,12 +481,12 @@ graphify:
 
 | 子代理档位 | `cohub_graph_query` | `cohub_graph_refresh` |
 |---|---|---|
-| `ro` / `ro-net`（readonly、readonly-net） | ✓ | — |
+| `ro` / `ro-net`（readonly、readonly-net；窄权限档：可写文件、无 shell） | ✓ | — |
 | `rw` / `rw-shell` / `cordis`（write、write-shell、cohub-cordis） | ✓ | ✓ |
 
 - **缺图不必人工建**：`query` 发现确实没有图时，会在授权范围内自动跑一次 AST 首次建图（`extract --code-only --no-cluster --max-workers 1`：单 worker、不做 community 聚类），**同一 workspace 的并发请求共用这一次首建并一起等待**；首建失败 / 超时 / 查询无结果再回退 `grep` / `read`，不阻塞任务。
 - **已有图不会每次查询重建**：集成**不装 watch、不装 git hooks**，也**不跑文档多模态 LLM**，所以图不会自动跟着源码走——源码确实变化、需要新事实时由**写类角色显式 `refresh`**（有图走增量 `update`，无图才首建）。「图存在」不等于「内容最新」。
-- **查询默认不限制并发**：`query` 不设全局并发闸门，多个只读子代理可以同时查；只有建图/刷新受控——同一条 query 触发的首建合并等待，`refresh` 之间互斥（同工程串行、不同工程排队），避免把机器打满。
+- **查询默认不限制并发**：`query` 不设全局并发闸门，多个子代理可以同时查；只有建图/刷新受控——同一条 query 触发的首建合并等待，`refresh` 之间互斥（同工程串行、不同工程排队），避免把机器打满。
 - 查询带遍历预算与输出字符上限（`budget` 缺省 800、上限 100000，超出由 CLI 标 TRUNCATED）；查询失败一律回退 grep / read。
 - 图按 `git rev-parse --show-toplevel` 归一后的工程根共享，同一仓库的多个子代理/会话读同一份图（结果里 `coalesced=true` 表示复用了同一次建图）——**不要为每个子代理各建一次图**。
 
@@ -493,7 +494,7 @@ graphify:
 
 | 角色 | 是否注入 | 能力与口径 |
 |---|---|---|
-| `co-explorer` / `co-oracle` / `co-planner`（只读） | ✓ 短提示 | 仅 `cohub_graph_query`；不手动 refresh，缺图首建由插件侧授权完成（query 可触发已授权初始化） |
+| `co-explorer` / `co-oracle` / `co-planner`（窄权限档，可写文件、无 shell） | ✓ 短提示 | 仅 `cohub_graph_query`；不手动 refresh，缺图首建由插件侧授权完成（query 可触发已授权初始化） |
 | `co-fixer` / `co-designer` / `co-cordis`（读写） | ✓ 短提示 | query + refresh；仅源码确实变化、需要新事实时才显式 refresh |
 | `co-orchestrator` / `co-team-lead` | — | 纯调度不查图（需要图事实请委派子代理） |
 | `co-rule-*` / `co-librarian` / `co-observer` | — | 读规则文件 / 外部研究 / 视觉观察，不查代码图 |
@@ -709,7 +710,7 @@ src/
 presets/
   co-orchestrator/          内置 agent preset（纯调度编排与委派工具面）
   cohub-cordis/             内置 agent preset（创造模式 + 中文身份 + 自包含组合创作技能）
-  cohub-subagent-readonly/  子代理只读 preset（工具面硬隔离）
+  cohub-subagent-readonly/  子代理无 Shell preset（可写文件、无 shell，工具面硬隔离）
   cohub-subagent-write/     子代理可写 preset（工具面硬隔离）
 test/
   unit.ts               基础集成

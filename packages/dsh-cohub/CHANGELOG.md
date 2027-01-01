@@ -2,6 +2,21 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.0] - 2027-01-01
+
+### 不兼容变更
+
+- **子代理写权限开放。** 除编排主代理 `co-orchestrator` 外，所有子代理的 `write` / `edit` 由禁用改为允许：`presets/cohub-subagent-readonly*` 的 `write` / `edit` 改为 `true`，`src/roles.ts` 的 `READ_ONLY_DENY` 去掉 `write` / `edit`。研究/审查类角色（explorer / oracle / librarian / observer / editor / rule-* 等）可写，但按提示词约定不改项目文件；`co-orchestrator` 仍不可写。依赖旧「子代理一律只读」约束的调用方需注意此行为变化。
+
+### 新增
+
+- **max-tokens 截断恢复。** 新增 `src/stop-reason.ts`；`delegate_batch` 识别 `stopReason=max-tokens`，partial 经 `budgetSubagentResult` 落盘（超长 spill 成受管 result，凭 jobId 可读），回执带 `truncated:true` + `stopReason` + 中文提示；`delegate` 失败出口保留 partial 并允许 1 次 max-tokens 重试；`retryableReasons` 默认包含 `max-tokens`。新增 `test/max-tokens-recovery.ts` 回归测试。
+
+### 变更
+
+- **提示词：长计划先落盘。** `skills/planner.md` 改为长计划先写入文件（默认 `.plan-mode/plan.md`）再回 ≤8 行摘要 + 锚点；`skills/orchestrator.md` 口径统一（子代理可写、落盘为默认推荐）；其余 `skills/*.md` 同步「子代理可写 / 落盘」口径。
+- **输出上限：移除 co-planner 的 maxTokens 4096 硬编码。** `src/delegate.ts` 不再对 `co-planner` 强制 4096，改为继承 provider 默认；`docs/model-config.md` 与 `src/dsh-go-model-config.ts` 文案改为「留空继承 provider 默认」。
+
 ## [0.30.7] - 2027-01-01
 
 ### 修复

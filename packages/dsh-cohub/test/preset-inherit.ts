@@ -255,8 +255,8 @@ for (const taskTier of ["ro", "ro-net"] as const) {
   check("只读任务（" + taskTier + "）：**没有**调用 startActivation", r.activations === 0);
   check("只读任务（" + taskTier + "）：错误是 PresetUnavailableError", isPresetUnavailable(r.error));
   const msg = String(r.error?.message ?? "");
-  check("只读任务（" + taskTier + "）：文案点名「拒绝只读任务隐式继承父组合」",
-    msg.includes("拒绝只读任务隐式继承父组合"));
+  check("只读任务（" + taskTier + "）：文案点名「拒绝窄权限档任务隐式继承父组合」",
+    msg.includes("拒绝窄权限档任务隐式继承父组合"));
   check("只读任务（" + taskTier + "）：文案给出可操作修复（独立子预设 / 不要依赖继承）",
     msg.includes("独立子预设") && msg.includes("不要依赖继承"));
 }
@@ -271,8 +271,8 @@ for (const taskTier of ["ro", "ro-net"] as const) {
   check("只读任务 + 只读 preset 被拒：只尝试一次（不继承重试）", r.activations === 1);
   check("只读任务 + 只读 preset 被拒：仍是 PresetUnavailableError", isPresetUnavailable(r.error));
   const msg = String(r.error?.message ?? "");
-  check("只读任务 + 只读 preset 被拒：文案点名只读任务与真实 preset id",
-    msg.includes("只读任务") && msg.includes("cohub-subagent-readonly"));
+  check("只读任务 + 只读 preset 被拒：文案点名窄权限档任务与真实 preset id",
+    msg.includes("窄权限档任务") && msg.includes("cohub-subagent-readonly"));
 }
 {
   // 非只读任务（taskTier null / rw）仍保留旧行为：执行父 + 被拒 → 继承重试一次（对照）
@@ -373,8 +373,8 @@ group("用例 9b：delegate_batch 前台（只读任务 + 执行父 + 禁用 →
     exec,
   );
   check("前台 batch 只读任务：**没有**派发任何子代理", made.activations() === 0);
-  check("前台 batch 只读任务：返回文本点名「拒绝只读任务隐式继承父组合」",
-    String(text).includes("拒绝只读任务隐式继承父组合"));
+  check("前台 batch 只读任务：返回文本点名「拒绝窄权限档任务隐式继承父组合」",
+    String(text).includes("拒绝窄权限档任务隐式继承父组合"));
 }
 
 group("用例 9c：delegate_batch 固定后台（只读任务 + 只读 preset 被拒 → 不重试，真实 job.done 失败）");
@@ -448,8 +448,8 @@ group("用例 10b：delegate_batch 后台（只读任务 + 执行父 + 禁用 �
   );
   check("后台 batch 只读任务：**没有**注册后台 job", started.length === 0);
   check("后台 batch 只读任务：**没有**派发子代理", made.activations() === 0);
-  check("后台 batch 只读任务：返回文本点名「拒绝只读任务隐式继承父组合」",
-    String(text).includes("拒绝只读任务隐式继承父组合"));
+  check("后台 batch 只读任务：返回文本点名「拒绝窄权限档任务隐式继承父组合」",
+    String(text).includes("拒绝窄权限档任务隐式继承父组合"));
 }
 
 group("用例 11：delegate_batch 后台（普通执行父 + 显式 preset 被拒 → 恰好重试一次）");
@@ -532,7 +532,7 @@ group("用例 12：delegate 单发（纯调度父 → 默认显式预设成功 /
   check("禁用 + 普通执行父：正常派发 1 次", spawns.length === nBefore + 1);
   check("禁用 + 普通执行父：spec 不带 agentPreset（继承）", spawns[spawns.length - 1]?.agentPreset === undefined);
 
-  // 只读任务（co-explorer = ro）+ 执行型父 + 关闭独立子预设：继承 = 只读子代理拿到写盘/shell，
+  // 只读任务（co-explorer = ro）+ 执行型父 + 关闭独立子预设：继承 = 窄权限子代理拿到 shell / 联网抓取，
   // 必须在创建子代理之前失败（即使父组合可证明是 exec）。
   const roBefore = spawns.length;
   const roOffTool: any = createDelegateTool(execLikeCtx, () => [], { delegateSubagentPreset: { enabled: false } });
@@ -544,8 +544,8 @@ group("用例 12：delegate 单发（纯调度父 → 默认显式预设成功 /
   }
   check("只读任务 + 执行父 + 禁用：execute 失败", roErr !== undefined);
   check("只读任务 + 执行父 + 禁用：**未调用 provider**", spawns.length === roBefore);
-  check("只读任务 + 执行父 + 禁用：文案含「拒绝只读任务隐式继承父组合」",
-    String(roErr?.message ?? "").includes("拒绝只读任务隐式继承父组合"));
+  check("只读任务 + 执行父 + 禁用：文案含「拒绝窄权限档任务隐式继承父组合」",
+    String(roErr?.message ?? "").includes("拒绝窄权限档任务隐式继承父组合"));
 
   // 对照：只读任务 + 独立子预设开启 → 正常挂只读档位 preset 派发（不受影响）
   const roOnBefore = spawns.length;
