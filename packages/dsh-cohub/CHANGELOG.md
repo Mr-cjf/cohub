@@ -2,6 +2,20 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.3] - 2027-01-01
+
+### 新增
+
+- **宿主 `dsh-compaction-basic` 版本探测（新文件 `src/host-compaction-version.ts`）。** 用于区分新旧阈值兜底公式：四条路径按可信度递减尽力探测宿主压缩包版本（① 直接 require 包清单；② 解析入口文件后逐级向上找宿主包清单；③ 按 `require.resolve.paths` 扫各层 `node_modules`；④ 从宿主主程序入口 `process.argv` 逐级向上找——插件与宿主不在同一棵树时只有这条能命中）。只读包清单的 `name` / `version`，全程不抛错、不写死版本号；包名不匹配的同名清单不采信，`-` 开头的 node 选项跳过。读不到版本时按 0.4 新公式兜底，旧宿主（`0.2.2-rc.1` / `0.3.0-rc.2` 等）继续走 legacy 分支，保持向后兼容。`test/compact-confirmation-server.ts` 新增公式分支与探测断言。
+
+### 变更
+
+- **客户端服务键保留点号写法，未改动。** `src/client/index.js` 的 `inject` 声明与 `ctx.get` 调用继续使用 `remote.session` / `remote.agentPresets` / `remote.models`：Cordis 4.3.0 会把点号写法归一化为冒号服务键，而 `engines` 仍声明支持的 4.1.0 旧宿主不归一化——改成冒号反而会让客户端插件 `inject` 永不满足、`apply` 不执行，故保留点号写法以兼容旧宿主。
+
+### 修复
+
+- **压缩阈值回退公式按宿主版本分支，默认常量对齐 DSH 0.4。** 宿主 0.4.0 起 `dsh-compaction-basic` 的默认阈值比例由 0.8 改为 0.9、默认 headroom 由 65536 改为 32768，且压力预算 `thresholdTokens = floor(min(W * thresholdRatio, W - headroomTokens))` **不再**扣 completion reservation（`reservedCompletionTokens` 只影响 retainTail）。`src/compact-confirmation.ts` 的兜底公式按宿主版本分支：0.4.0+ 用 0.9 / 32768 / `W - headroom`（不依赖 reservation，未知也能给出阈值），<0.4.0 旧宿主仍用 0.8 / 65536 / `W - reserved - headroom`（reservation 未知则返回 null，不给「精确」阈值）；已解析 `spec.thresholdTokens` 仍最优先、不再重算。对使用者的影响：0.4 宿主上压缩确认弹窗展示的预期阈值不再偏低。
+
 ## [0.30.2] - 2027-01-01
 
 ### 修复
