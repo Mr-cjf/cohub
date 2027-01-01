@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.2] - 2027-01-01
+
+### 修复
+
+- **DSH Go 模型配置面板「这部分无法显示」的根因修复：动态子树内的 options 绑定不解析。** 视图的动态 `children`（`stack.children` / `data.editControls` 等）不会被 App 二次解析 `$` 绑定，其中 `select` 的 `options: { $: "data.xxxOptions" }` 始终拿不到选项，控件构建失败后整块降级为「这部分无法显示」。`src/dsh-go-model-config.ts` 改为在生成控件时就携带已解析的具体 `options` 数组：路由编辑的 Provider / Model / 推理强度三个下拉、新增路由的同名三个下拉；`newRouteControls` 改为接收预解析的选项集合，`routeControls` 新增 `efforts` 入参，`panelData` 与切换路由的 patch 分支同步预解析。`test/dsh-go-model-config.mjs` 同步断言下拉 `options` 为具体数组、面板数据与切换路由后的控件都不再带 `$` 绑定，`checkView` broken 6 → 0。
+- **「不新增角色路由」下拉选项改用哨兵值。** 空字符串选项会被 App 跳过，`roleOptions` 首项与 `selectedRole` 改用 `none` 哨兵承载，`addRoleRoute` 保存前映射回空串（选择「不新增角色路由」时按无路由处理，不落配置）。
+
 ## [0.30.1] - 2027-01-01
 
 ### 修复
