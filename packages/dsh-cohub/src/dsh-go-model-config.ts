@@ -55,7 +55,9 @@ function newRoleRouteDraft(value: any): NewRoleRoute {
 export function addRoleRoute(skills: SkillRoute[], draft: Partial<NewRoleRoute> = {}): {
   status: "none" | "added" | "invalid"; skills: SkillRoute[]; message?: string;
 } {
-  const role = asText(draft.role).trim();
+  const rawRole = asText(draft.role).trim();
+  // 下拉里的哨兵值表示「不新增角色路由」，映射回空串。
+  const role = rawRole === ROLE_ROUTE_NONE ? "" : rawRole;
   if (!role) return { status: "none", skills };
   if (!roleRouteCandidates().some(({ value }) => value === role)) {
     return { status: "invalid", skills, message: "请选择有效的内置角色，未保存。" };
@@ -90,6 +92,8 @@ const MAX_TOKENS_HINT = "单次回复最多生成的 token 数；留空用角色
 const EFFORT_DEFAULT_LABEL = "默认（不指定）";
 /** 空字符串选项会被 App 跳过（kit 同样忽略空值），用哨兵值承载「不指定档位」，保存前再映射回 ""。 */
 const EFFORT_DEFAULT_VALUE = "default";
+/** 同理：「不新增角色路由」也用哨兵值承载，空串选项会被 App 跳过，保存前再映射回 ""。 */
+const ROLE_ROUTE_NONE = "none";
 const NEW_ROUTE_HINT = "Provider 与 Model 选项来自当前可用模型目录。";
 
 type CatalogModel = { id: string; name?: string; efforts?: string[] };
@@ -382,20 +386,25 @@ function routeKey(index: number): string {
   return `route${index}`;
 }
 
-function routeControls(route: SkillRoute, catalog: Catalog | null): any {
-  const useSelect = hasCatalog(catalog);
+function routeControls(route: SkillRoute, catalog: Catalog | null, efforts: string[] = []): any {
+  // 动态子树（stack.children = { $: "data.editControls" }）不会被 resolveBindings 二次解析，
+  // 所以 select 的 options 必须直接携带解析好的数组，不能写 { $: "data.xxxOptions" } 绑定。
+  const selectCatalog = hasCatalog(catalog) ? catalog : null;
   const provider = asText(route.provider);
   const model = asText(route.model);
   const effort = normalizeEffort(route.reasoningEffort);
+  const providerOptions = selectCatalog ? providerSelectOptions(selectCatalog, provider) : [];
+  const modelOptions = selectCatalog ? modelSelectOptions(selectCatalog, provider, model) : [];
+  const effortOptions = effortSelectOptions(efforts, asText(route.reasoningEffort));
   return {
     type: "stack",
     children: [
       { type: "text", text: `技能：${asText(route.name, "当前路由")}`, tone: "muted" },
-      ...(useSelect
+      ...(selectCatalog
         ? [
           // 只写 bind：App 2.3.3 对同时带 bind 与 value 的 select 构建失败（整块降级为「这部分无法显示」）。
-          { type: "select", label: "Provider", bind: "data.edit.provider", options: { $: "data.providerOptions" }, onChange: "selectProvider" },
-          { type: "select", label: "Model", bind: "data.edit.model", options: { $: "data.modelOptions" }, onChange: "selectModel" },
+          { type: "select", label: "Provider", bind: "data.edit.provider", options: providerOptions, onChange: "selectProvider" },
+          { type: "select", label: "Model", bind: "data.edit.model", options: modelOptions, onChange: "selectModel" },
         ]
         : [
           { type: "textField", label: "Provider", bind: "data.edit.provider", value: provider },
@@ -411,8 +420,8 @@ function routeControls(route: SkillRoute, catalog: Catalog | null): any {
         placeholder: MAX_TOKENS_PLACEHOLDER,
       },
       { type: "text", text: MAX_TOKENS_HINT, tone: "muted" },
-      ...(useSelect
-        ? [{ type: "select", label: "推理强度", bind: "data.edit.reasoningEffort", options: { $: "data.effortOptions" } }]
+      ...(selectCatalog
+        ? [{ type: "select", label: "推理强度", bind: "data.edit.reasoningEffort", options: effortOptions }]
         : [{
           type: "textField",
           label: "推理强度",
@@ -424,7 +433,13 @@ function routeControls(route: SkillRoute, catalog: Catalog | null): any {
   };
 }
 
-function newRouteControls(catalog: Catalog | null): any[] {
+type NewRouteSelectOptions = {
+  providerOptions: SelectOption[];
+  modelOptions: SelectOption[];
+  effortOptions: SelectOption[];
+};
+
+function newRouteControls(catalog: Catalog | null, options: NewRouteSelectOptions): any[] {
   if (!hasCatalog(catalog)) {
     return [
       { type: "textField", label: "Provider", bind: "data.newProvider", value: "" },
@@ -432,10 +447,10 @@ function newRouteControls(catalog: Catalog | null): any[] {
     ];
   }
   return [
-    { type: "select", label: "Provider", bind: "data.newProvider", options: { $: "data.newProviderOptions" }, onChange: "selectNewProvider" },
-    { type: "select", label: "Model", bind: "data.newModel", options: { $: "data.newModelOptions" }, onChange: "selectNewModel" },
+    { type: "select", label: "Provider", bind: "data.newProvider", options: options.providerOptions, onChange: "selectNewProvider" },
+    { type: "select", label: "Model", bind: "data.newModel", options: options.modelOptions, onChange: "selectNewModel" },
     { type: "text", text: NEW_ROUTE_HINT, tone: "muted" },
-    { type: "select", label: "推理强度", bind: "data.newReasoningEffort", options: { $: "data.newEffortOptions" } },
+    { type: "select", label: "推理强度", bind: "data.newReasoningEffort", options: options.effortOptions },
   ];
 }
 
@@ -529,6 +544,12 @@ function panelData(
     value: routeKey(index),
   }));
   const configured = new Set(snapshot.skills.map((route) => asText(route.name).trim()));
+  const providerOptions = hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [];
+  const modelOptions = hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [];
+  const effortOptions = effortSelectOptions(efforts, asText(first?.reasoningEffort));
+  const newProviderOptions = hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [];
+  const newModelOptions: SelectOption[] = [];
+  const newEffortOptions = effortSelectOptions([], "");
   const data: Record<string, unknown> = {
     status: snapshot.status,
     tone: snapshot.status === "ready" ? "info" : snapshot.status === "unsupported" ? "warn" : "bad",
@@ -536,20 +557,25 @@ function panelData(
     revision: snapshot.revision ?? -1,
     routeOptions,
     selectedRoute: routeOptions[0]?.value ?? "",
-    editControls: routeControls(first ?? {}, catalog).children,
+    editControls: routeControls(first ?? {}, catalog, efforts).children,
     edit: routeEditForForm(first, catalog),
-    providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
-    modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
-    effortOptions: effortSelectOptions(efforts, asText(first?.reasoningEffort)),
-    newControls: newRouteControls(catalog),
-    newProviderOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [],
-    newModelOptions: [],
-    newEffortOptions: effortSelectOptions([], ""),
+    providerOptions,
+    modelOptions,
+    effortOptions,
+    newControls: newRouteControls(catalog, {
+      providerOptions: newProviderOptions,
+      modelOptions: newModelOptions,
+      effortOptions: newEffortOptions,
+    }),
+    newProviderOptions,
+    newModelOptions,
+    newEffortOptions,
     roleOptions: [
-      { label: "不新增角色路由", value: "" },
+      { label: "不新增角色路由", value: ROLE_ROUTE_NONE },
       ...roleRouteCandidates().filter(({ value }) => !configured.has(value)),
     ],
-    selectedRole: "",
+    // 与 roleOptions 首项哨兵一致：空串不是合法选项，App 会跳过空值选项。
+    selectedRole: ROLE_ROUTE_NONE,
     newProvider: "",
     newModel: "",
     newReasoningEffort: effortForForm(catalog, ""),
@@ -759,19 +785,26 @@ export function registerModelConfigPanel(ctx: any): void {
           // 复用首屏加载的目录与档位缓存；目录不可用时自动退回手输控件。
           const catalog = catalogCache;
           const efforts = cachedEfforts(catalog, provider, model, effortCache);
+          const newProviderOptions = hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [];
+          const newModelOptions: SelectOption[] = [];
+          const newEffortOptions = effortSelectOptions([], "");
           return {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               selectedRoute: routeKey(index),
-              editControls: routeControls(route ?? {}, catalog).children,
+              editControls: routeControls(route ?? {}, catalog, efforts).children,
               edit: routeEditForForm(route, catalog),
               providerOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, provider) : [],
               modelOptions: hasCatalog(catalog) ? modelSelectOptions(catalog, provider, model) : [],
               effortOptions: effortSelectOptions(efforts, asText(route?.reasoningEffort)),
-              newControls: newRouteControls(catalog),
-              newProviderOptions: hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [],
-              newEffortOptions: effortSelectOptions([], ""),
+              newControls: newRouteControls(catalog, {
+                providerOptions: newProviderOptions,
+                modelOptions: newModelOptions,
+                effortOptions: newEffortOptions,
+              }),
+              newProviderOptions,
+              newEffortOptions,
             },
           };
         },
@@ -793,7 +826,7 @@ export function registerModelConfigPanel(ctx: any): void {
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               edit: { ...nextEdit, reasoningEffort: effortForForm(catalog, nextEdit.reasoningEffort) },
-              editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
+              editControls: routeControls({ ...route, ...nextEdit }, catalog, efforts).children,
               providerOptions: providerSelectOptions(catalog, provider),
               modelOptions: modelSelectOptions(catalog, provider, asText(nextEdit.model)),
               effortOptions: effortSelectOptions(efforts, asText(nextEdit.reasoningEffort)),
@@ -819,7 +852,7 @@ export function registerModelConfigPanel(ctx: any): void {
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               edit: { ...nextEdit, reasoningEffort: effortForForm(catalog, nextEdit.reasoningEffort) },
-              editControls: routeControls({ ...route, ...nextEdit }, catalog).children,
+              editControls: routeControls({ ...route, ...nextEdit }, catalog, efforts).children,
               modelOptions: modelSelectOptions(catalog, provider, model),
               effortOptions: effortSelectOptions(efforts, asText(nextEdit.reasoningEffort)),
             },
@@ -836,15 +869,23 @@ export function registerModelConfigPanel(ctx: any): void {
           const model = pickModel(catalog, provider, currentModel);
           const currentEffort = asText(values?.["data.newReasoningEffort"]);
           const efforts = await resolveAndCache(catalog, provider, model);
+          const newProviderOptions = providerSelectOptions(catalog, provider);
+          const newModelOptions = modelSelectOptions(catalog, provider, model);
+          const newEffortOptions = effortSelectOptions(efforts, currentEffort);
           return {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               newProvider: provider,
               newModel: model,
-              newProviderOptions: providerSelectOptions(catalog, provider),
-              newModelOptions: modelSelectOptions(catalog, provider, model),
-              newEffortOptions: effortSelectOptions(efforts, currentEffort),
+              newControls: newRouteControls(catalog, {
+                providerOptions: newProviderOptions,
+                modelOptions: newModelOptions,
+                effortOptions: newEffortOptions,
+              }),
+              newProviderOptions,
+              newModelOptions,
+              newEffortOptions,
             },
           };
         },
@@ -858,13 +899,21 @@ export function registerModelConfigPanel(ctx: any): void {
           const provider = asText(values?.["data.newProvider"]);
           const currentEffort = asText(values?.["data.newReasoningEffort"]);
           const efforts = await resolveAndCache(catalog, provider, model);
+          const newProviderOptions = hasCatalog(catalog) ? providerSelectOptions(catalog, "") : [];
+          const newModelOptions = modelSelectOptions(catalog, provider, model);
+          const newEffortOptions = effortSelectOptions(efforts, currentEffort);
           return {
             type: "patch",
             id: MODEL_CONFIG_PANEL_ID,
             data: {
               newModel: model,
-              newModelOptions: modelSelectOptions(catalog, provider, model),
-              newEffortOptions: effortSelectOptions(efforts, currentEffort),
+              newControls: newRouteControls(catalog, {
+                providerOptions: newProviderOptions,
+                modelOptions: newModelOptions,
+                effortOptions: newEffortOptions,
+              }),
+              newModelOptions,
+              newEffortOptions,
             },
           };
         },

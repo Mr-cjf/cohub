@@ -174,8 +174,9 @@ panel.data({}, (value) => { data = value; });
 assert.equal(data.status, "ready");
 assert.deepEqual(data.routeOptions, []);
 assert.equal(data.selectedRoute, "");
-assert.equal(data.roleOptions[0].label, "不新增角色路由");
-assert.equal(data.roleOptions.length, 1 + roleRouteCandidates().length);
+  assert.equal(data.roleOptions[0].label, "不新增角色路由");
+  assert.equal(data.roleOptions[0].value, "none", "空串选项会被 App 跳过，「不新增角色」需用哨兵值");
+  assert.equal(data.roleOptions.length, 1 + roleRouteCandidates().length);
 assert.ok(data.roleOptions.some(({ value }) => value === "co-fixer"));
 await panel.actions.save({}, { value: { revision: 0, values: {
   "data.selectedRole": "co-fixer", "data.newProvider": "deepseek-official", "data.newModel": "deepseek-v4",
@@ -192,8 +193,17 @@ await panel.actions.save({}, { value: { revision: 0, values: {
   "data.edit.maxTokens": 512,
   "data.edit.reasoningEffort": "low",
 } } });
-assert.equal(emptyWrites.length, 2);
-assert.deepEqual(emptyWrites[1][1][0].value, []);
+  assert.equal(emptyWrites.length, 2);
+  assert.deepEqual(emptyWrites[1][1][0].value, []);
+  // 角色下拉的哨兵值保存时映射回空串：不新增路由，也不能被当成无效角色拒绝。
+  {
+    const savedNone = await panel.actions.save({}, { value: { revision: 0, values: {
+      "data.selectedRole": data.roleOptions[0].value, "data.newProvider": "p1", "data.newModel": "m1",
+    } } });
+    assert.deepEqual(savedNone, [{ type: "refresh", id: "model-config" }, { type: "toast", text: "模型路由已保存。" }]);
+    assert.equal(emptyWrites.length, 3);
+    assert.deepEqual(emptyWrites[2][1][0].value, []);
+  }
 
 const inputTypes = new Set(["textField", "number", "select"]);
 function resolveView(value, viewData) {
@@ -505,13 +515,14 @@ function softCatalogAssert(label, run) {
     assert.equal(providerField.bind, "data.edit.provider");
     // select 只能写 bind：同时写 value 会让 App 2.3.3 控件构建失败（整块降级为「这部分无法显示」）。
     assert.equal(providerField.value, undefined);
-    assert.deepEqual(providerField.options, { $: "data.providerOptions" });
+    // 动态子树不会被 App/kit 二次解析绑定，options 必须直接是解析好的数组。
+    assert.deepEqual(providerField.options, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
     assert.equal(providerField.onChange, "selectProvider");
     assert.equal(typeof panel.actions[providerField.onChange], "function");
     assert.equal(modelField.type, "select");
     assert.equal(modelField.bind, "data.edit.model");
     assert.equal(modelField.value, undefined);
-    assert.deepEqual(modelField.options, { $: "data.modelOptions" });
+    assert.deepEqual(modelField.options, [{ label: "Model Three · m3", value: "m3" }]);
     assert.equal(modelField.onChange, "selectModel");
     assert.equal(typeof panel.actions[modelField.onChange], "function");
   });
@@ -520,7 +531,12 @@ function softCatalogAssert(label, run) {
     const effortField = catalogData.editControls[5];
     assert.equal(effortField.type, "select");
     assert.equal(effortField.bind, "data.edit.reasoningEffort");
-    assert.deepEqual(effortField.options, { $: "data.effortOptions" });
+    assert.deepEqual(effortField.options, [
+      { label: "默认（不指定）", value: "default" },
+      { label: "low", value: "low" },
+      { label: "medium", value: "medium" },
+      { label: "high", value: "high" },
+    ]);
   });
 
   softCatalogAssert("data 已输出目录选项（provider/model/新增表单）", () => {
@@ -530,12 +546,13 @@ function softCatalogAssert(label, run) {
     const [newProviderField, newModelField] = catalogData.newControls;
     assert.equal(newProviderField.type, "select");
     assert.equal(newProviderField.bind, "data.newProvider");
-    assert.deepEqual(newProviderField.options, { $: "data.newProviderOptions" });
+    assert.deepEqual(newProviderField.options, [{ label: "p1", value: "p1" }, { label: "p2", value: "p2" }]);
     assert.equal(newProviderField.onChange, "selectNewProvider");
     assert.equal(newModelField.type, "select");
     assert.equal(newModelField.bind, "data.newModel");
-    assert.deepEqual(newModelField.options, { $: "data.newModelOptions" });
+    assert.deepEqual(newModelField.options, []);
     assert.equal(newModelField.onChange, "selectNewModel");
+    assert.deepEqual(catalogData.newControls[3].options, [{ label: "默认（不指定）", value: "default" }]);
     assert.equal(typeof panel.actions.selectNewProvider, "function");
     assert.equal(typeof panel.actions.selectNewModel, "function");
   });
@@ -568,17 +585,28 @@ function softCatalogAssert(label, run) {
     }
   });
 
-  // 现有自测只校验了无目录分支；带目录数据时也必须过 kit 的 panel 校验且零 broken。
-  softCatalogAssert("带目录数据时 kit panel 校验零 broken", () => {
+  // 根因回归：动态子树 stack.children = { $: "data.editControls" } 不会被 resolveBindings 二次解析，
+  // select 的 options 若写成 { $: "data.xxxOptions" } 会保持为 map → !Array.isArray(options) → 整块 broken。
+  softCatalogAssert("带目录数据时 kit panel 校验零 broken、零 placeholder", () => {
     if (!checkView) return;
-    // kit 的 resolveBindings 不会二次解析 data 内部嵌套的 { $: ... }，这里先把 data 模板展开，
-    // 让编辑区 / 新增区的 select 选项真正进入校验（与 App 端对 data 的二次解析等价）。
-    const resolvedData = resolveView(catalogData, catalogData);
-    const result = checkView(modelConfigView(), { budget: "panel", data: resolvedData, lang: "zh" });
-    assert.deepEqual(result.issues.filter(({ kind }) => kind === "broken"), []);
+    const result = checkView(modelConfigView(), { budget: "panel", data: catalogData, lang: "zh" });
+    const broken = result.issues.filter(({ kind }) => kind === "broken");
+    assert.equal(broken.length, 0, `目录视图不得有 broken 节点：${JSON.stringify(broken)}`);
+    assert.equal(result.placeholders, 0, "目录视图不得有 placeholder 节点");
     assert.ok(result.ok, `kit panel check failed: ${JSON.stringify(result.issues)}`);
     assert.ok(result.components <= 120, `kit panel nodes: ${result.components}`);
     assert.ok(result.bytes <= 32768, `kit panel bytes: ${result.bytes}`);
+  });
+
+  softCatalogAssert("动态子树（editControls / newControls）内不残留 { $: ... } 绑定", () => {
+    const hasBinding = (value) => {
+      if (Array.isArray(value)) return value.some(hasBinding);
+      if (!value || typeof value !== "object") return false;
+      if (typeof value.$ === "string") return true;
+      return Object.values(value).some(hasBinding);
+    };
+    assert.equal(hasBinding(catalogData.editControls), false, "editControls 内仍有绑定对象");
+    assert.equal(hasBinding(catalogData.newControls), false, "newControls 内仍有绑定对象");
   });
 
   // Provider 联动：p2 -> p1，原 model 不在 p1 目录时收敛到 p1 首个模型。
