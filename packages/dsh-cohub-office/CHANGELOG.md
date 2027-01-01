@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub-office 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.4.2] - 2027-01-01
+
+### 变更
+
+- **DSH 0.4.1-alpha.1 真实 SDK 门禁已通过（与内核 `dsh-cohub@0.30.6` 配套发布）。** 隔离安装 `@deepseek-ai/dsh@0.4.1-alpha.1` 后由内核 `test:dsh-compat` 判定本包与内核均为 **88 通过 / 0 失败（PASS）**；该 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足本包声明的 peer 范围。DSH `0.4.0-rc.2` 基线门禁同样 88 通过 / 0 失败。此前 `0.4.1-alpha.1` 仅停留在 semver 声明层接受、未在宿主实装验证。
+- README 同步更新首屏版本锚点（`v0.4.2`）、验证矩阵（`0.4.1-alpha.1` 真实 SDK 门禁已通过）与配套发布说明（`dsh-cohub-office@0.4.2` ↔ `dsh-cohub@0.30.6`）。
+
 ## [0.4.1] - 2027-01-01
 
 ### 变更

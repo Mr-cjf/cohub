@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.30.5。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.30.6。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -31,9 +31,9 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ### 1. 前置条件
 
-`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；新增的 `^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x（含 `0.4.1` 的预发布与正式版）；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。其中 `0.4.1-alpha.1` 仅在 semver 声明层判定接受，未在 `0.4.1-alpha.1` 宿主上实装验证。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
+`engines.dsh` 和 `@deepseek-ai/dsh-*` 的 peer 依赖范围为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1`：保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；新增的 `^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x（含 `0.4.1` 的预发布与正式版）；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。其中 `0.4.1-alpha.1` 已通过真实 SDK 门禁：在隔离目录安装 `@deepseek-ai/dsh@0.4.1-alpha.1` 后运行 `npm run test:dsh-compat -- --sdk <隔离目录>/node_modules --version 0.4.1-alpha.1` 为 88 通过 / 0 失败（PASS），该 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足 peer 范围；`0.4.0-rc.2` 基线门禁同样 88 通过 / 0 失败。宿主在加载插件前会校验版本，未通过时 CoHub 的预设不会出现在列表中。
 
-> 同时使用办公室插件和 DSH `0.4.0-rc.2` 时，请搭配 `dsh-cohub-office@0.4.1`（与 `dsh-cohub@0.30.5` 配套；上一对 `dsh-cohub-office@0.4.0` 与 `dsh-cohub@0.30.0` 不含 `0.4.1-alpha.1` 声明）。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载。**验证矩阵**：DSH `0.4.0-rc.2` 已通过真实 SDK 门禁（`test:dsh-compat` PASS）；`0.4.1-alpha.1` 仅 semver 声明层接受，未在 `0.4.1-alpha.1` 宿主上实装验证。
+> 同时使用办公室插件和 DSH `0.4.0-rc.2` / `0.4.1-alpha.1` 时，请搭配 `dsh-cohub-office@0.4.2`（与 `dsh-cohub@0.30.6` 配套；上一对 `dsh-cohub-office@0.4.1` 与 `dsh-cohub@0.30.5` 已声明 `0.4.1-alpha.1` 但未在该宿主实装验证，再上一对 `dsh-cohub-office@0.4.0` 与 `dsh-cohub@0.30.0` 不含 `0.4.1-alpha.1` 声明）。内核从 `dsh-cohub@0.26.0` 起支持该宿主版本；DSH `0.4.0-rc.1` 搭配 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 起的版本，DSH `0.4.0-alpha.1` 则搭配 `dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 起的版本。改用 `^0.4.0-rc.2` 后，后续 0.4.x 宿主不必再改范围即可加载。**验证矩阵**：DSH `0.4.0-rc.2` 与 `0.4.1-alpha.1` 均已通过真实 SDK 门禁（`test:dsh-compat` PASS，88 通过 / 0 失败）；`0.4.1-alpha.1` 的 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足 peer 范围。
 
 - 子代理读写硬隔离（per-child `agentPreset`）自 DSH `0.2.1` 起提供，已被上述下限涵盖，无需单独满足。
 - Node.js 版本以宿主的 `engines.node` 为准。DSH `0.3.0-rc.2` 要求 `^24.22.3 || >=26.13.1`。
@@ -84,7 +84,7 @@ dsh plugin --profile web add <monorepo>/packages/dsh-cohub
 安装办公室插件：
 
 ```bash
-dsh plugin --profile web add dsh-cohub-office@0.4.1
+dsh plugin --profile web add dsh-cohub-office@0.4.2
 ```
 
 办公室包通过内核公开的 `cohubLifecycle` 服务（协议 `cohub.lifecycle/1`）订阅委派事件，因此需要内核
@@ -525,8 +525,8 @@ graphify:
 
 ## 兼容性
 
-宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0 || ^4.3.1-alpha.1` 和 `^3.19.0 || 3.20.2-alpha.3 || ^3.21.0 || ^3.21.1-alpha.1`（各自保留原范围与所列精确 alpha 版本，并额外接受 DSH `0.4.0-rc.2` 随附的 `cordis@4.3.0` / `schemastery@3.21.0`，以及 DSH `0.4.1-alpha.1` 随附的 `cordis@4.3.1-alpha.1` / `schemastery@3.21.1-alpha.1`）。
-本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0-rc.2` / `0.4.1-alpha.1` 与后续 `0.4.x` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验；真实 SDK 门禁只在 `0.4.0-rc.2` 上运行并通过，`0.4.1-alpha.1` 仅 semver 声明层接受。
+宿主版本要求见「快速开始 → 前置条件」。`@deepseek-ai/cordis` 和 `@deepseek-ai/schemastery` 的 peer 范围分别为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0 || ^4.3.1-alpha.1` 和 `^3.19.0 || 3.20.2-alpha.3 || ^3.21.0 || ^3.21.1-alpha.1`（各自保留原范围与所列精确 alpha 版本，并额外接受 DSH `0.4.0-rc.2` 随附的 `cordis@4.3.0` / `schemastery@3.21.0`，以及 DSH `0.4.1-alpha.1` 随附的 `cordis@4.3.1-alpha.2` / `schemastery@3.21.1-alpha.2`）。
+本地测试依赖固定在 DSH `0.2.2-rc.1`。另用隔离的 DSH `0.3.0-rc.2` 实例验证预设和设置页；固定测试基座不代表 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0-rc.2` / `0.4.1-alpha.1` 与后续 `0.4.x` 已由本地 devDependencies 覆盖，0.4 适配须用下面的真实 SDK 门禁单独校验；真实 SDK 门禁已在 `0.4.0-rc.2` 与 `0.4.1-alpha.1` 上运行并通过（各 88 通过 / 0 失败）。
 Agent Teams 共享任务通过可选服务探测接入，不新增 peer 依赖；宿主缺少 `agentTeams` 服务（`@deepseek-ai/dsh-agent-team`）时自动降级为不创建共享任务，CoHub 原有派发与提示词保持不变。
 注册 Graphify 工具时，新版宿主通过 `tools.include` 按代理筛选，旧版通过 `tools.register` 的 `when` 筛选。
 
@@ -565,6 +565,11 @@ npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路�
 - 门禁检查：CLI（`@deepseek-ai/dsh`）及 CoHub 实际依赖的 `@deepseek-ai/dsh-*` 包在传入 SDK 中显式存在且版本严格等于 `--version`；从该 SDK 解析并真实 import 各模块，拒绝缺包后向祖先 `node_modules` 回退，同时核对 CoHub 依赖的运行时导出；并校验预设 YAML 的 `name:` 声明与团队预设生成的插件包均在该 SDK 中显式存在（文档示例中的包名不计入）。
 - 宿主兼容判定分两套：调用传入 SDK 的 app-boot `getDshRuntimeVersion` / `evaluatePluginCompatibility`，**仅判定** `dsh-cohub` 与 `dsh-cohub-office` 两个插件的 `engines.dsh`（不用于 peer 判定）；两包每条直接 `peerDependencies`（含可选 peer、`dsh-client-locale`、独立版本的 `cordis` / `schemastery`）则从该 SDK 显式安装清单读取实际版本，直接用标准 npm `semver.satisfies` 的默认 prerelease 语义逐条独立判定，不开启 `includePrerelease`、不依赖 `engines.dsh` 的结果，也不把 peer 伪装成 `engines.dsh`。范围须显式允许所需预发布版本（例如 `^4.1.0` 不匹配 `4.2.2-alpha.3`，必须写出 `4.2.2-alpha.3`）。
 - **缺包、路径错误、版本不匹配、缺模块/缺导出、解析来源不在 SDK、manifest/peer 不兼容或参数缺失，一律退出码 1 失败（绝不 SKIP）**；全部通过才退出码 0。通过只证明**当前源码**与传入 SDK 兼容，不替代宿主加载插件时的版本校验。
+
+已实测结果（2027-01-01）：
+
+- DSH `0.4.0-rc.2`：`npm run test:dsh-compat -- --sdk <隔离目录>/node_modules --version 0.4.0-rc.2` → **88 通过 / 0 失败，PASS**。
+- DSH `0.4.1-alpha.1`：`npm install --prefix /tmp/dsh-compat-0.4.1-alpha.1 @deepseek-ai/dsh@0.4.1-alpha.1` 后运行 `npm run test:dsh-compat -- --sdk /tmp/dsh-compat-0.4.1-alpha.1/node_modules --version 0.4.1-alpha.1` → **88 通过 / 0 失败，PASS**；该 SDK 随带 `cordis@4.3.1-alpha.2`、`schemastery@3.21.1-alpha.2`，均满足两包声明的 peer 范围。
 
 ### 旧 `test:rc5` 的用途（仅 DSH `0.2.2-rc.5`）
 
