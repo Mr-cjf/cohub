@@ -4,7 +4,7 @@
   "description": "DeepSeek Harness 版 CoHub 中文智能体编排插件，内置开发团队和写作团队，支持自定义团队、多模型共识与子代理读写权限隔离。",
   "type": "module",
   "engines": {
-    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2"
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1"
   },
   "main": "lib/index.js",
   "exports": {
@@ -104,17 +104,17 @@
     "audit": "node scripts/audit-session.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0 || 4.2.2-alpha.3 || ^4.3.0",
-    "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-skill": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2",
-    "@deepseek-ai/schemastery": "^3.19.0 || 3.20.2-alpha.3 || ^3.21.0"
+    "@deepseek-ai/cordis": "^4.1.0 || 4.2.2-alpha.3 || ^4.3.0 || ^4.3.1-alpha.1",
+    "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-skill": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-subagent": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1",
+    "@deepseek-ai/schemastery": "^3.19.0 || 3.20.2-alpha.3 || ^3.21.0 || ^3.21.1-alpha.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

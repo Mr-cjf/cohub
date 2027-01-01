@@ -60,14 +60,14 @@ function check(name: string, cond: boolean) {
   // session-projection：tokenMeter 真实使用 ctx.sessionProjections.snapshot，peer 必须 required
   const peers: Record<string, string> = manifest.peerDependencies ?? {};
   const optional: Record<string, unknown> = manifest.peerDependenciesMeta ?? {};
-  const declaredDshRange = "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2";
-  check("session-projection peer 兼容 DSH 0.2 / 0.3 / 0.4-alpha.1 / 0.4-rc.1 / ^0.4.0-rc.2", peers["@deepseek-ai/dsh-session-projection"] === declaredDshRange);
+  const declaredDshRange = "^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1";
+  check("session-projection peer 兼容 DSH 0.2 / 0.3 / 0.4-alpha.1 / 0.4-rc.1 / ^0.4.0-rc.2 / ^0.4.1-alpha.1", peers["@deepseek-ai/dsh-session-projection"] === declaredDshRange);
   check("session-projection peer 非 optional（required）", optional["@deepseek-ai/dsh-session-projection"] === undefined);
   const projMeta = JSON.parse(readFileSync(join(process.cwd(), "node_modules", "@deepseek-ai/dsh-session-projection", "package.json"), "utf8"));
   check("session-projection 已安装 0.2.2-rc.1（dev 精确锁定）", projMeta.version === "0.2.2-rc.1");
   // 非 DSH peer：旧兼容范围保留，精确放行新版预览并兼容新正式线（不用 includePrerelease 宽松比较）
-  check("cordis peer 保留 ^4.1.0、精确放行 4.2.2-alpha.3 并兼容 ^4.3.0", peers["@deepseek-ai/cordis"] === "^4.1.0 || 4.2.2-alpha.3 || ^4.3.0");
-  check("schemastery peer 保留 ^3.19.0、精确放行 3.20.2-alpha.3 并兼容 ^3.21.0", peers["@deepseek-ai/schemastery"] === "^3.19.0 || 3.20.2-alpha.3 || ^3.21.0");
+  check("cordis peer 保留 ^4.1.0、精确放行 4.2.2-alpha.3 并兼容 ^4.3.0 / ^4.3.1-alpha.1", peers["@deepseek-ai/cordis"] === "^4.1.0 || 4.2.2-alpha.3 || ^4.3.0 || ^4.3.1-alpha.1");
+  check("schemastery peer 保留 ^3.19.0、精确放行 3.20.2-alpha.3 并兼容 ^3.21.0 / ^3.21.1-alpha.1", peers["@deepseek-ai/schemastery"] === "^3.19.0 || 3.20.2-alpha.3 || ^3.21.0 || ^3.21.1-alpha.1");
   // DSH 版本矩阵（engines.dsh 与剥离 engines 的 dsh peer 独立判定，含各已发布/未支持版本）
   // 由 host-integration.ts 层 5 统一覆盖，本文件不重复维护同一矩阵。
   // 锁根仅保留宿主未覆盖的特有检查：全部 peer（含非 DSH）与 devDependencies 精确锁定；
