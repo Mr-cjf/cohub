@@ -1,6 +1,6 @@
 # dsh-cohub-office
 
-> 本文对应 **v0.4.0**（适配 DSH `0.4.0-rc.2` 与后续 `0.4.x`，与内核 `dsh-cohub@0.30.0` 起配套发布）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 **v0.4.1**（适配 DSH `0.4.0-rc.2` 与后续 `0.4.x`，并声明兼容 `0.4.1-alpha.1`，与内核 `dsh-cohub@0.30.5` 起配套发布）。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可交互的办公室场景，挂到 DeepSeek Harness
 的全局主视图与每个会话的右侧栏。内核 `dsh-cohub` 不依赖本包，本包只消费内核公开的服务与公共 API。
@@ -32,9 +32,9 @@ CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可�
 
 ## 兼容性
 
-- **宿主版本范围**：`engines.dsh` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2`。保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。宿主在加载插件前会校验版本，不满足时插件不会加载。
-- **peer 范围**：`@deepseek-ai/dsh-home-paths` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2`；`@deepseek-ai/cordis` 为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0`（保留原范围与所列精确 alpha 版本，并额外接受 DSH `0.4.0-rc.2` 随附的 `cordis@4.3.0`）。两者在 `peerDependenciesMeta` 中均标注为 `optional: true`。内核 `dsh-cohub` 对自身直接依赖声明同一套 DSH 版本范围，两包保持一致。
-- **配套发布**：本版 `dsh-cohub-office@0.4.0` 与内核 `dsh-cohub@0.30.0` 配套支持 DSH `0.4.0-rc.2`；使用 rc.2 时两包需同时升级到上述版本，仅升级其中一包不构成完整适配。此前已发布的 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 配套支持 `0.4.0-rc.1`；`dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 配套支持 `0.4.0-alpha.1`；`dsh-cohub-office@0.1.0` 与 `dsh-cohub@0.18.0` 均不包含 0.4 适配。改用 `^0.4.0-rc.2` 后，后续 `0.4.x` 宿主不必再改范围即可加载；但本轮只在 DSH `0.4.0-rc.2` 上做过真实 SDK 门禁验收，相关范围变更见 CHANGELOG 的 `0.4.0` 条目。
+- **宿主版本范围**：`engines.dsh` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1`。保留原有的 `^0.2.2-rc.1 || ^0.3.0-rc.2` 与精确版本 `0.4.0-alpha.1`、`0.4.0-rc.1`，再用 `^0.4.0-rc.2` 覆盖 0.4.0 整条线——`0.4.0-rc.2`、`0.4.0-rc.3` 与正式版 `0.4.0`、`0.4.x` 都在范围内；新增的 `^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x（含 `0.4.1` 的预发布与正式版）；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。其中 `0.4.1-alpha.1` 仅 semver 声明层接受，未在 `0.4.1-alpha.1` 宿主上实装验证。宿主在加载插件前会校验版本，不满足时插件不会加载。
+- **peer 范围**：`@deepseek-ai/dsh-home-paths` 为 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1`；`@deepseek-ai/cordis` 为 `^4.1.0 || 4.2.2-alpha.3 || ^4.3.0 || ^4.3.1-alpha.1`（保留原范围与所列精确 alpha 版本，并额外接受 DSH `0.4.0-rc.2` 随附的 `cordis@4.3.0` 与 DSH `0.4.1-alpha.1` 随附的 `cordis@4.3.1-alpha.1`）。两者在 `peerDependenciesMeta` 中均标注为 `optional: true`。内核 `dsh-cohub` 对自身直接依赖声明同一套 DSH 版本范围，两包保持一致。
+- **配套发布**：本版 `dsh-cohub-office@0.4.1` 与内核 `dsh-cohub@0.30.5` 配套发布：支持 DSH `0.4.0-rc.2` 与后续 `0.4.x`，并声明兼容 `0.4.1-alpha.1`；使用 rc.2 时两包需同时升级到上述版本，仅升级其中一包不构成完整适配。上一对 `dsh-cohub-office@0.4.0` 与 `dsh-cohub@0.30.0` 支持 DSH `0.4.0-rc.2` 与后续 `0.4.x`（不含 `0.4.1-alpha.1` 声明）；此前已发布的 `dsh-cohub-office@0.2.0` 与 `dsh-cohub@0.24.0` 配套支持 `0.4.0-rc.1`；`dsh-cohub-office@0.1.1` 与 `dsh-cohub@0.18.1` 配套支持 `0.4.0-alpha.1`；`dsh-cohub-office@0.1.0` 与 `dsh-cohub@0.18.0` 均不包含 0.4 适配。改用 `^0.4.0-rc.2` 后，后续 `0.4.x` 宿主不必再改范围即可加载。**验证矩阵**：DSH `0.4.0-rc.2` 已通过真实 SDK 门禁（`test:dsh-compat` PASS）；`0.4.1-alpha.1` 仅 semver 声明层接受，未在 `0.4.1-alpha.1` 宿主上实装验证。相关范围变更见 CHANGELOG 的 `0.4.1` 条目。
 - **真实 SDK 校验**：门禁由内核包提供，一条命令同时校验 `dsh-cohub` 与 `dsh-cohub-office` 的 `engines.dsh` 和每条直接 peer；其中 `engines.dsh` 由传入 SDK 的 app-boot `evaluatePluginCompatibility` 判定，每条直接 peer 则从 SDK 显式安装清单读取实际版本，用标准 npm `semver.satisfies` 的默认 prerelease 语义独立判定（不依赖 `engines.dsh` 结果）。只读、离线，缺包、路径错误、版本不匹配或范围不兼容一律退出码 1 失败（绝不 SKIP）：
 
   ```bash
@@ -48,7 +48,7 @@ CoHub 的**办公室视图**独立插件：把角色与任务状态投影成可�
   npm run test:dsh-compat -- --sdk <独立空目录下 node_modules 的绝对路径> --version <精确版本>
   ```
 
-  脚本参数：`--sdk` 必须是独立安装 `@deepseek-ai/dsh` 后的 `node_modules` 绝对路径，`--version` 必须是完整精确版本号（不接受范围或前缀，如 `0.4.0-rc.2`）。通过只证明当前源码与该 SDK 兼容，不替代宿主加载插件时的版本校验。内核旧 `test:rc5` 只对应 DSH `0.2.2-rc.5` 的路由回执验收，不校验本包。
+  脚本参数：`--sdk` 必须是独立安装 `@deepseek-ai/dsh` 后的 `node_modules` 绝对路径，`--version` 必须是完整精确版本号（不接受范围或前缀，如 `0.4.0-rc.2`）。通过只证明当前源码与该 SDK 兼容，不替代宿主加载插件时的版本校验。内核旧 `test:rc5` 只对应 DSH `0.2.2-rc.5` 的路由回执验收，不校验本包。**验证矩阵**：DSH `0.4.0-rc.2` 已通过真实 SDK 门禁（`test:dsh-compat` PASS）；`0.4.1-alpha.1` 仅 semver 声明层接受，未在 `0.4.1-alpha.1` 宿主上实装验证。
 
 ## 客户端注册项
 

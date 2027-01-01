@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub-office 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2027-01-01
+
+### 变更
+
+- **声明兼容 DSH 0.4.1-alpha.1（与内核 `dsh-cohub@0.30.5` 配套发布）。** `engines.dsh` 与 `@deepseek-ai/dsh-home-paths` 的 peer 范围在原有 `^0.2.2-rc.1 || ^0.3.0-rc.2 || 0.4.0-alpha.1 || 0.4.0-rc.1 || ^0.4.0-rc.2` 基础上追加 `^0.4.1-alpha.1`，`@deepseek-ai/cordis` 的 peer 范围追加 `^4.3.1-alpha.1`（对应 DSH `0.4.1-alpha.1` 随附的 `cordis@4.3.1-alpha.1`）；`^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x；`0.4.0-alpha.2` 等其他 0.4 预发布版与 `0.5.0` 起仍被拒绝。本地 dev 依赖仍锁 `0.2.2-rc.1`。`package-lock.json` 同步（版本号与根 `engines` / `peerDependencies`）。**验证范围**：`0.4.1-alpha.1` 仅在 semver 判定层确认接受，未在 `0.4.1-alpha.1` 宿主上实装验证；真实 SDK 门禁仍在 `0.4.0-rc.2` 上运行并通过（`test:dsh-compat` PASS）。
+- README 同步更新首屏版本锚点、宿主版本范围、peer 范围与验证矩阵，并补充 `0.4.1` 与 `dsh-cohub@0.30.5` 的配套发布说明。
+
 ## [0.4.0] - 2027-01-01
 
 ### 变更

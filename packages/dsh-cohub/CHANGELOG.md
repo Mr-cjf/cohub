@@ -2,6 +2,13 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.5] - 2027-01-01
+
+### 变更
+
+- **文档与版本同步（与 `dsh-cohub-office@0.4.1` 配套发布）。** README 兼容段与 peer 范围更新至与 `package.json` 一致：`engines.dsh` 与 `@deepseek-ai/dsh-*` 含 `^0.4.1-alpha.1`，`@deepseek-ai/cordis` 含 `^4.3.1-alpha.1`，`@deepseek-ai/schemastery` 含 `^3.21.1-alpha.1`；配套 `dsh-cohub-office` 版本更新为 `0.4.1`，安装示例同步。明确验证矩阵：DSH `0.4.0-rc.2` 已通过真实 SDK 门禁（`test:dsh-compat` PASS）；`0.4.1-alpha.1` 仅 semver 声明层接受、未在 `0.4.1-alpha.1` 宿主上实装验证。
+- **澄清**：`0.30.4` 仅发布 `dsh-cohub` 本包；`dsh-cohub-office` 配套版本 `0.4.1` 随 `0.30.5` 同步发布。
+
 ## [0.30.4] - 2027-01-01
 
 ### 变更

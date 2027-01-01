@@ -50,6 +50,7 @@ on:
   push:
     tags:
       - dsh-v*          # 或 opencode-v*
+      - office-v*       # 多包时按包分前缀：本仓库 dsh-cohub-office 用 office-v*
   workflow_dispatch:
 
 permissions:
@@ -81,6 +82,8 @@ jobs:
 ```
 
 各要素作用：`job.if` 按 tag 前缀分流各包；`id-token: write` 是 OIDC 环境，**不需要也不使用 `NPM_TOKEN`**；`concurrency` 保证同包发布串行；`actions/checkout@v4`（无 `ref`）取 tag 指向的 commit —— 这是「提前打 tag」事故的直接成因；`setup-node@v7` 因为 v4–v6 会把假 token `XXXXX-XXXXX-XXXXX-XXXXX` 写进 `.npmrc` 破坏 OIDC；`npm ci` 严格校验版本一致；`npm run build` 因产物被 gitignore，不构建就是空包。
+
+**多包仓库的 office 发布（本仓库实例）**：`publish.yml` 另有 `publish-office` job（`office-v*` tag 或 `workflow_dispatch` 的 `package=dsh-cohub-office` 触发），工作目录 `packages/dsh-cohub-office`。office 的测试会导入内核源码，所以先执行 `cd packages/dsh-cohub && npm ci && npm run build`，再回 office 执行 `npm ci`、`npm run build`、`npm run test:all`，最后 `npm publish --provenance --access public`。office 的版本号同样手改三处（`package.json`、`package-lock.json` 顶层、`packages[""].version`），README 首屏锚点同步为 `> 本文对应 **vX.Y.Z**`（`publish-office` 用同一 `本文对应.*v${VERSION}\b` 正则校验，前 20 行内）。本地预检：`cd packages/dsh-cohub-office && npm run prepublish-check`（等价于 `bun run ../dsh-cohub/scripts/prepublish-check.ts --office`）。
 
 **npm CLI 版本**：OIDC 要求 npm CLI ≥ 11.5.1。本仓库靠 `node-version: 24` 自带的 npm 满足（当前 11.17.0）。若你的 Node 版本较低、自带 npm < 11.5.1，在 `npm ci` 前加一步：
 
@@ -215,6 +218,8 @@ npm run prepublish-check -- --version 0.12.0    # 预演指定版本（不修改
 
 覆盖：四处版本一致性（package.json / lock 顶层 / lock packages[""] / README 首屏锚点）、
 tag 未被占用（本地 + 远端）、工作区干净、分支同步、CHANGELOG 有对应条目。
+
+office 包在 `packages/dsh-cohub-office` 下执行 `npm run prepublish-check`（脚本即 `bun run ../dsh-cohub/scripts/prepublish-check.ts --office`）。
 
 输出 ✅ / ❌ / ⚠️ 三级：❌ 使退出码为 1；⚠️ 仅提示不阻断（如远端不可达、有未推送提交）。
 
