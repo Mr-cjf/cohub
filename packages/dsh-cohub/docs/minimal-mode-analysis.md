@@ -37,7 +37,7 @@
 
 ## 6. 第二波优化（已完成）
 - 删除 tool-ralph（低频委派工具）✅
-- compaction（自动压缩）❌ 当时已移除：用户决定不需要自动压缩，长会话不做摘要/压缩（**2027-01-01 勘误，v0.30.4**：已恢复自动压缩，随包 7 个预设的 `compaction-basic` 改为 `auto: true`、`thresholdRatio: 0.35`，团队预设同时注入 `compaction` 组）
+- compaction（自动压缩）❌ 当时已移除：用户决定不需要自动压缩，长会话不做摘要/压缩（**2027-01-01 勘误，v0.30.7**：已恢复自动压缩，随包 7 个预设的 `compaction-basic` 改为 `auto: true`、`thresholdRatio: 0.35`，团队预设同时注入 `compaction` 组）
 - 新增 tokenMeter 测量点（src/index.ts，inject 加 sessionProjections，监听 session/event 输出 contextBreakdown 诊断日志）✅
 - maxParallelSubCalls ❌ 未落地：审查发现全局副作用（影响所有 agent）+ 可能被后置 patch 覆盖失效 + YAGNI，且追加时引入 YAML 缩进错误（P0），已删除该覆盖，保留默认 10。
 

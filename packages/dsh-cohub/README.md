@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.30.6。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.30.7。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -17,7 +17,7 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ## 自动压缩与上下文整理
 
-**自动压缩已启用（v0.30.4 起）**。CoHub 不再关闭随包预设的自动压缩：七个预设均把 `compaction-basic` 的 `auto` 设为 `true`、`thresholdRatio` 设为 `0.35`，会话上下文达到阈值时由 DSH 自动压缩；团队预设同时注入 `compaction` 组（`compaction-basic` + `command-compact` + `tool-result-pruner`），宿主已提供 compaction 服务时省略该组。v0.21.0 移除的 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置仍已失效，可以删除；CoHub 自有的步骤边界预算压缩与外部 provider 压缩提示词注入不会恢复。
+**自动压缩已启用（v0.30.7 起）**。CoHub 不再关闭随包预设的自动压缩：七个预设均把 `compaction-basic` 的 `auto` 设为 `true`、`thresholdRatio` 设为 `0.35`，会话上下文达到阈值时由 DSH 自动压缩；团队预设同时注入 `compaction` 组（`compaction-basic` + `command-compact` + `tool-result-pruner`），宿主已提供 compaction 服务时省略该组。v0.21.0 移除的 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置仍已失效，可以删除；CoHub 自有的步骤边界预算压缩与外部 provider 压缩提示词注入不会恢复。
 
 **上下文容量门控已移除**。`delegationContextBudget` 配置（`enabled` / `capTokens`）不再生效，整个键可以删除；达到或超过 250K tokens 时 CoHub 不再拦截委派，也不再提示执行 `/compact`。
 

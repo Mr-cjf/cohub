@@ -70,7 +70,7 @@ export interface PresetInstallResult {
   /** 本次被就地开启自动压缩（compaction-basic.auto=true）的 preset id */
   autoEnabled?: string[];
   /**
-   * 兼容旧字段名：语义与 {@link autoEnabled} 相同（0.30.4 起安装/迁移一律**开启**自动压缩）。
+   * 兼容旧字段名：语义与 {@link autoEnabled} 相同（0.30.7 起安装/迁移一律**开启**自动压缩）。
    * 两个字段写入同一集合，保留它是为了不破坏既有调用方对 `autoDisabled` 的引用。
    *
    * @deprecated 请改用 {@link autoEnabled}。该字段现在与 `autoEnabled` 指向同一「已开启」集合，
@@ -675,7 +675,7 @@ function setAutoCompaction(lines: string[], rows: LineRange, enable = true): boo
 /**
  * 仅改 CoHub 编排中的自动压缩开关为关闭（`auto: false`），保留已写入的其它配置和注释。
  *
- * 保留导出仅为兼容旧工具 / 测试；**install 路径不再调用它**（0.30.4 起安装与迁移一律
+ * 保留导出仅为兼容旧工具 / 测试；**install 路径不再调用它**（0.30.7 起安装与迁移一律
  * 开启自动压缩，见 {@link enableAutoCompactionInText}）。
  */
 export function disableAutoCompactionInText(text: string): { text: string; changed: boolean } {
