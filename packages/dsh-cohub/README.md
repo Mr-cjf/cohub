@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.31.0。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.1。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -17,11 +17,11 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 ## 自动压缩与上下文整理
 
-**自动压缩已启用（v0.30.7 起）**。CoHub 不再关闭随包预设的自动压缩：七个预设均把 `compaction-basic` 的 `auto` 设为 `true`、`thresholdRatio` 设为 `0.35`，会话上下文达到阈值时由 DSH 自动压缩；团队预设同时注入 `compaction` 组（`compaction-basic` + `command-compact` + `tool-result-pruner`），宿主已提供 compaction 服务时省略该组。v0.21.0 移除的 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置仍已失效，可以删除；CoHub 自有的步骤边界预算压缩与外部 provider 压缩提示词注入不会恢复。
+**CoHub 不设置任何压缩参数**。七个随包预设的 `compaction-basic` 都不写 `config`（不覆盖 `auto`、阈值等任何参数），自动压缩由 DSH 系统默认决定：`dsh-compaction-basic` 默认 `auto: true`、`thresholdRatio: 0.9`、`headroomTokens: 32768`，触发阈值为 `floor(min(W × 0.9, W − 32768))`。团队预设同样只注入不带 `config` 的 `compaction-basic`：`compaction` 组（`compaction-basic` + `command-compact` + `tool-result-pruner`）仅在宿主未提供 compaction 服务时注入，宿主已有 compaction 服务时省略整组，避免与宿主实例重名。DSH Web 会禁用宿主层的 compaction 插件，随包预设因此自带标准 `compaction` 组且不写 `config`，与 DSH 内置五个预设同形。v0.21.0 移除的 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置仍已失效，可以删除；CoHub 自有的步骤边界预算压缩与外部 provider 压缩提示词注入不会恢复。
 
 **上下文容量门控已移除**。`delegationContextBudget` 配置（`enabled` / `capTokens`）不再生效，整个键可以删除；达到或超过 250K tokens 时 CoHub 不再拦截委派，也不再提示执行 `/compact`。
 
-升级后，CoHub 加载时会迁移当前 profile 的旧 CoHub 预设声明，只修改对应的 `auto` 字段（改为开启），并在有改动时备份 `cordis.patch.yml`。由于宿主先加载 profile 配置，写盘迁移完成后需重新加载 profile，随后新建会话使用更新后的预设。开启 `installPresets` 时，安装程序也会更新由 CoHub 管理的预设目录副本。
+**不再改写已安装 preset 的 `auto`**。CoHub 不再迁移或改写旧 CoHub 预设声明中的自动压缩字段：升级后不会扫描、重写已安装 preset 与当前 profile `cordis.patch.yml` 中的 `compaction-basic` 配置（0.30.7 的迁移逻辑已移除）。本地文件里历史遗留的 `auto` / `thresholdRatio` 属于本地自定义内容，CoHub 不覆盖；如需回到系统默认口径，手动删除该 `config` 块即可。开启 `installPresets` 时，安装程序仍会按内容比较更新由 CoHub 管理且未被本地改动的预设目录副本。
 
 需要立刻整理会话上下文时，仍可在当前会话输入并执行宿主的 `/compact`，也可以带上工作目标、进度和下一步在新会话接续。CoHub 不按会话上下文规模限制委派：超过 250K tokens 仍可单发或批量派发。
 

@@ -2,6 +2,14 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.1] - 2027-01-01
+
+### 变更
+
+- **不再对 compaction 做任何设置：随包预设的 `compaction-basic` 删掉 `config`。** `presets/*/agent.cordis.yml`（7 个预设）的 `compaction-basic` 移除 `auto: true` / `thresholdRatio: 0.35`，保留 `compaction` 组、`command-compact`、`tool-result-pruner` 与 `isolate`；`src/team-presets.ts` 注入的 `compaction-basic` 同样不写 `config`（保留 `hostHasCompactionService` 门控）。自动压缩改为采用 DSH 系统默认：`dsh-compaction-basic` 默认 `auto: true`、`thresholdRatio: 0.9`、`headroomTokens: 32768`，触发阈值 `floor(min(W × 0.9, W − 32768))`。DSH Web 禁用宿主层 compaction 插件，因此 preset 需自带标准 `compaction` 组且不写 `config`（与 DSH 内置 5 个预设同形）。
+- **移除自动压缩的迁移/改写逻辑。** `src/preset-install.ts` 删除 `enableAutoCompactionInText` / `disableAutoCompactionInText` / `migrateInstalledPresetAutoCompaction` / `migrateProfilePatchAutoCompaction`，并移除 `autoEnabled` / `autoDisabled` 字段；`src/index.ts` 删除启动时迁移块。升级不再扫描或改写已安装 preset 与 profile `cordis.patch.yml` 中的 `auto`，本地已有的 `auto` / `thresholdRatio` 保持原样。**破坏性变更**：主入口不再公开导出 `enableAutoCompactionInText` / `disableAutoCompactionInText` / `migrateProfilePatchAutoCompaction`，引用这些导出的外部脚本需注意。
+- 测试与文档同步：测试断言改为 `compaction-basic` 不写配置、不再迁移或改写 `auto`；README「自动压缩与上下文整理」、`docs/dsh-home-setup.md`（含附录 A 自检脚本改为检查 `compaction-basic` 无 `config`）、`docs/minimal-mode-analysis.md`、`editing-cordis-compositions` 技能与 `cordis.patch.yml` 注释同步更新。
+
 ## [0.31.0] - 2027-01-01
 
 ### 不兼容变更

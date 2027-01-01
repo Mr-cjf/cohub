@@ -449,14 +449,18 @@ console.log("===== ⑫ 团队预设 compaction 组（门控方向与 toolSchedul
     leadOnlyGroup?.name === "cordis:group" && leadOnlyGroup?.group === true
     && JSON.stringify(leadOnlyGroup?.isolate) === JSON.stringify({ compaction: true, toolResultPruner: true }));
   const basic = leadOnlyGroup?.config?.find((line: any) => line.id === "compaction-basic");
-  check("compaction-basic：auto=true / thresholdRatio=0.35 / retainTokens=20000",
+  check("compaction-basic：不写 config（无 auto / thresholdRatio，交 DSH 默认）",
     basic?.name === "@deepseek-ai/dsh-compaction-basic"
-    && basic?.config?.auto === true
-    && basic?.config?.thresholdRatio === 0.35
-    && basic?.config?.retainTokens === 20000);
-  check("compaction 组保留 command-compact 与 tool-result-pruner",
+    && basic?.config === undefined
+    && !("config" in (basic ?? {}))
+    && !JSON.stringify(leadOnlyGroup).includes("thresholdRatio"));
+  const pruner = leadOnlyGroup?.config?.find((line: any) => line.id === "tool-result-pruner");
+  check("compaction 组保留 command-compact 与 tool-result-pruner（8192/4096/1024）",
     leadOnlyGroup?.config?.some((line: any) => line.id === "command-compact" && line.name === "@deepseek-ai/dsh-command-compact") === true
-    && leadOnlyGroup?.config?.some((line: any) => line.id === "tool-result-pruner" && line.name === "@deepseek-ai/dsh-compaction-tool-result-pruner") === true);
+    && pruner?.name === "@deepseek-ai/dsh-compaction-tool-result-pruner"
+    && pruner?.config?.thresholdChars === 8192
+    && pruner?.config?.headChars === 4096
+    && pruner?.config?.tailChars === 1024);
   check("执行型队长 / 用户团队同样注入 compaction 组",
     groupOf(execSample) !== undefined && groupOf(sample) !== undefined);
 

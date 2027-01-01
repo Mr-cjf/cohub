@@ -21,15 +21,15 @@
 
 | 项目 | 目标值 | 本机实际 |
 |---|---|---|
-| `dsh-cohub` 版本 | `0.8.0` | `0.8.0`（`packages/dsh-cohub/package.json`） |
+| `dsh-cohub` 版本 | `0.31.1` | `0.31.1`（`packages/dsh-cohub/package.json`） |
 | desktop profile 的 `dsh-cohub` 依赖 | 本地源码 link | `link:C:/Users/14023/myproject/cohub/packages/dsh-cohub` |
 | `node_modules/dsh-cohub` | 指向该 link | `..\..\..\..\myproject\cohub\packages\dsh-cohub` |
-| 编排 preset | 4 个均已安装 | `co-orchestrator` / `cohub-cordis` / `cohub-subagent-readonly` / `cohub-subagent-write` |
+| 编排 preset | 7 个均已安装 | `co-orchestrator` / `cohub-cordis` / `cohub-cordis-executor` / `cohub-subagent-readonly` / `cohub-subagent-readonly-net` / `cohub-subagent-write` / `cohub-subagent-write-shell` |
 | 使用的 profile | desktop（主）+ web | 两套都在；本文以 **desktop** 为主，web 单列章节 4 |
 
 > 注意：desktop profile 里**同时存在**两份 co-orchestrator 定义 —— 一份是 `cordis.patch.yml` 里用 `insert:` 声明的**声明式 preset**（`id: preset-co-orchestrator`），另一份是 `~/.dsh/.agent-presets/co-orchestrator/` 下的**文件式 preset**（由插件自动装）。`agent-preset-registry.selectedDefault: co-orchestrator` 指向后者，声明式那份是历史并存项，两者 id 不同、互不覆盖。重建时**两份都要有**才与本机一致（见 `docs/dsh-home-setup.md` 附录 C 的说明）。
 >
-> 从 `dsh-cohub` 0.30.7 起，随包 preset 的 `compaction-basic` 显式配置 `auto: true` 与 `thresholdRatio: 0.35`，自动压缩已启用（0.21.0–0.30.3 期间曾关闭），当前会话仍可手动执行 `/compact`。升级时，插件会迁移旧的 CoHub preset 配置（把对应的 `auto` 改为开启），包括 `cordis.patch.yml` 中的旧声明。宿主在迁移写盘前已加载旧声明，须重新加载对应的 profile 才会应用新配置。附录 A 的自检只验证磁盘文件。
+> 从 `dsh-cohub` 0.31.1 起，CoHub 不设置任何压缩参数：随包 preset 的 `compaction-basic` 不写 `config`，自动压缩由 DSH 系统默认决定（默认 `auto: true`、`thresholdRatio: 0.9`、`headroomTokens: 32768`，触发阈值 `floor(min(W × 0.9, W − 32768))`；0.21.0 起曾关闭自动压缩，0.30.7 曾改为在 preset 内显式写入压缩配置，0.31.1 起移除该配置）。升级不再迁移或改写已安装 preset 以及 `cordis.patch.yml` 中的旧声明（`auto` / `thresholdRatio` 留在本地文件中的属本地自定义，CoHub 不覆盖），当前会话仍可手动执行 `/compact`。附录 A 的自检只验证磁盘文件。
 
 ---
 
@@ -614,18 +614,19 @@ if (patch === null) {
   else push('OK', 'cordis.patch.yml 无 taskboard 残留');
 }
 
-// ── 3. co-orchestrator 文件式 preset：自动压缩已启用 / 身份判据 ──
+// ── 3. co-orchestrator 文件式 preset：compaction-basic 不写 config（采用 DSH 默认）/ 身份判据 ──
 const presetPath = join(DSH, '.agent-presets', 'co-orchestrator', 'agent.cordis.yml');
 const preset = readText(presetPath);
 if (preset === null) {
   push('FAIL', 'co-orchestrator preset 已安装', presetPath);
 } else {
-  // 按随包 preset 的 YAML 缩进匹配当前插件的 config，避免把其他插件的 auto 当作证据。
+  // 按随包 preset 的 YAML 缩进匹配 compaction-basic 插件行，确认它不带 config（不覆盖 DSH 系统默认）。
+  // config 必须与 compaction-basic 的子键同缩进（2 空格），避免把更深层的 modelPolicies.config 误报。
   const basic = preset.match(/^([ \t]*)- id: compaction-basic[ \t]*\r?\n((?:\1[ \t]+[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*)/m);
-  const config = basic?.[2].match(/^([ \t]*)config:[ \t]*\r?\n((?:\1[ \t]+[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*)/m);
-  const autoEnabled = config && new RegExp(`^${config[1]}  auto:[ \\t]*true[ \\t]*(?:#[^\\r\\n]*)?\\r?$`, 'm').test(config[2]);
-  if (autoEnabled) push('OK', 'compaction-basic.auto = true');
-  else push('FAIL', 'compaction-basic.auto = true', '未在 compaction-basic.config 中显式开启自动压缩');
+  const hasConfig = basic && new RegExp(`^${basic[1]}  config:`, 'm').test(basic[2]);
+  if (!basic) push('FAIL', 'compaction-basic 不写 config（采用 DSH 默认）', '未找到 compaction-basic 插件行');
+  else if (hasConfig) push('FAIL', 'compaction-basic 不写 config（采用 DSH 默认）', 'compaction-basic 仍带 config，覆盖了 DSH 默认压缩参数');
+  else push('OK', 'compaction-basic 无 config（采用 DSH 默认）');
 
   if (preset.includes('--- 你的具体任务 ---')) push('OK', 'persona 含子代理身份判据');
   else push('FAIL', 'persona 含子代理身份判据', 'prefix 里找不到 "--- 你的具体任务 ---"');
@@ -711,7 +712,7 @@ console.log(fails === 0 ? (warns === 0 ? '全部就位。' : '无硬性失败，
 process.exitCode = fails === 0 ? 0 : 1;
 ```
 
-### 本机实测输出（2026-10-23，退出码 0；2027-01-01 随 0.30.7 更新 `auto = true` 口径）
+### 本机实测输出（2026-10-23，退出码 0；2027-01-01 随 0.31.1 更新 `compaction-basic 无 config` 口径）
 
 ```text
 DSH 本机配置自检 —— C:\Users\14023\.dsh
@@ -724,7 +725,7 @@ DSH 本机配置自检 —— C:\Users\14023\.dsh
          无未注释的 github MCP 行
 [ OK ] spill-policy maxInlineTokens = 4096
 [ OK ] cordis.patch.yml 无 taskboard 残留
-[ OK ] compaction-basic.auto = true
+[ OK ] compaction-basic 无 config（采用 DSH 默认）
 [ OK ] persona 含子代理身份判据
 [WARN] web 白名单未放行 0.8.0
          - dsh-cohub@0.4.11 || 0.5.0 || 0.5.1 || 0.6.0 || 0.7.0 —— 在 web 装 0.8.0 前需补
@@ -787,7 +788,7 @@ DSH 本机配置自检 —— C:\Users\14023\.dsh
 4. **市场状态不在 `~/.dsh/.dsh-market/`**，而在 **profile 目录内**：`~/.dsh/profiles/desktop/.dsh-market/state.json`（99 字节）。当前内容：`disabled: ["dsh-cache-optimizer"]`、`region: china`、`regionAuto: true`、`groups: {}`、`groupOrder: []`。**这是市场自管的状态，不要手工改** —— 它是 GUI 里「禁用某插件」的选择，手工编辑会与市场 UI 打架。换机器不需要迁移（按需在 GUI 里重新禁用即可）。
 5. **desktop profile 同时存在声明式 preset（`cordis.patch.yml` 的 `preset-co-orchestrator` / `preset-cohub-cordis`）与文件式 preset（`.agent-presets/`）**，两套 id 不同。`agent-preset-registry.selectedDefault` 指向文件式那个 `co-orchestrator`。若只搬 `cordis.patch.yml` 不装插件，选择器里会少 preset；只装插件不搬 patch，模型路由与 spill 阈值都不生效。**两样都要。**
 6. **章节 6.1 的 `provider` 名字（`guiyi` / `guiyi1` / `tokenproto` / `minimax-cn`）依赖同文件里 `llm-pi-ai` 的 provider 定义**（`apiKeyEnv: GUIYI_API_KEY` 等）与对应环境变量。换机器时必须一起搬，否则 13 个技能路由全部解析失败。
-7. **旧声明式 preset**仍在使用时，升级到 0.30.7 后也要核对所在 profile 的 `cordis.patch.yml` 中，对应 CoHub preset 的 `compaction-basic.config.auto` 已设为 `true`（`thresholdRatio: 0.35`），自动压缩已启用。重新加载该 profile 后，可在当前会话用 `/compact` 验证手动入口仍可用。
+7. **旧声明式 preset**仍在使用时，升级到 0.31.1 后 CoHub 不会迁移或改写所在 profile `cordis.patch.yml` 中对应 CoHub preset 的 `compaction-basic.config`（`auto` / `thresholdRatio` 等）。自动压缩采用 DSH 系统默认（`auto: true`、`thresholdRatio: 0.9`、`headroomTokens: 32768`）；如旧声明仍写着旧的 `auto` / `thresholdRatio` 值，属本地自定义，可手动删除该 `config` 块以回到默认口径。重新加载该 profile 后，可在当前会话用 `/compact` 验证手动入口仍可用。
 8. **`dsh-taskboard.json` / `dsh-taskboard-templates.json` 数据文件仍在 `~/.dsh/` 下**（86 + 2,564 字节），属卸载残留。本机保留未动；重建时不需要。
 9. **子代理仍能看到 `delegate` / `delegate_batch`**（节流残余，约 750 字符/请求）。
    - **现象**：只读子代理（`cohub-subagent-readonly`）实测 24 个工具，其中仍包含 `delegate` 与 `delegate_batch`；可写子代理同样包含。

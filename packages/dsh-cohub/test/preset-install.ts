@@ -206,9 +206,9 @@ check("⑤ 唯一 profile 时自动取用", resolveProfilePatchPath(homeDir, {})
 mkdirSync(join(homeDir, "profiles", "second"), { recursive: true });
 check("⑤ 多个 profile 且未指定 → null（不猜）", resolveProfilePatchPath(homeDir, {}) === null);
 
-// ---- 场景 10：自动压缩迁移（与版本无关；只改 compaction-basic.auto；不动无关 preset） ----
-console.log("===== 场景 10：自动压缩迁移 =====");
-const sandbox3 = join(import.meta.dirname, "..", ".tmp", "preset-auto-fixture");
+// ---- 场景 10：安装不改写 compaction 配置（0.31.1 起不再做 auto 迁移；不动无关 preset） ----
+console.log("===== 场景 10：安装不改写 compaction 配置 =====");
+const sandbox3 = join(import.meta.dirname, "..", ".tmp", "preset-compaction-fixture");
 const shipped3 = join(sandbox3, "shipped");
 const userRoot3 = join(sandbox3, "user", ".agent-presets");
 rmSync(sandbox3, { recursive: true, force: true });
@@ -234,24 +234,34 @@ mkdirSync(join(userRoot3, "my-own"), { recursive: true });
 writeFileSync(join(userRoot3, "my-own", "agent.cordis.yml"), legacyRows, "utf8");
 
 let r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("首次安装即迁移（autoEnabled 命中；autoDisabled 兼容别名同值）",
-  r10.autoEnabled?.includes("cohub-subagent-write") === true
-  && r10.autoDisabled?.includes("cohub-subagent-write") === true);
+check("首次安装原样复制（不补写 auto: true、不改 thresholdRatio）",
+  read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")) === legacyRows);
+check("安装结果不再带 autoEnabled / autoDisabled 字段",
+  !("autoEnabled" in r10) && !("autoDisabled" in r10));
 const installedText = read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"));
-check("已安装 preset 的 compaction-basic 被打开 auto: true", /auto: true\n\s*thresholdRatio: 0\.5/.test(installedText));
 check("command-compact 行未被改动", installedText.includes("name: '@deepseek-ai/dsh-command-compact'"));
 check("用户自建 preset 不被触碰", read(join(userRoot3, "my-own", "agent.cordis.yml")) === legacyRows);
 
-// 同版本再次加载（版本未变 → 升级路径直接 continue）：迁移仍必须生效
-writeFileSync(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"), legacyRows, "utf8");
+// 同版本再次加载（版本未变 → 升级路径直接 continue）：同样不改写、不补 auto
 r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("同版本再次加载仍会迁移（与版本号无关）", r10.autoEnabled?.includes("cohub-subagent-write") === true);
-check("迁移后含 auto: true", read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("auto: true"));
-// 包内组合同步为新语义（auto: true）后再加载：迁移幂等、不再写盘
+check("同版本再次加载仍不改写 compaction 配置",
+  read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")) === legacyRows
+  && read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("auto: true") === false);
+// 包内组合升级：未被用户改动的文件正常跟随新包更新，但仍不补写 auto
 writeFileSync(join(shipped3, "cohub-subagent-write", "agent.cordis.yml"),
-  read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")), "utf8");
-r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("迁移幂等（包内已是 auto: true → 不再命中、不写盘）", (r10.autoEnabled ?? []).length === 0);
+  legacyRows.replace("thresholdRatio: 0.5", "thresholdRatio: 0.6"), "utf8");
+r10 = installShippedPresets(shipped3, userRoot3, "1.1.0");
+const upgradedText = read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"));
+check("包内组合升级仍按安装语义更新",
+  r10.updated.includes("cohub-subagent-write") && upgradedText.includes("thresholdRatio: 0.6"));
+check("升级也不补写 auto: true", !upgradedText.includes("auto: true"));
+// 用户本地改过的组合（自定义 thresholdRatio）：升级跳过，保持用户版本
+writeFileSync(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"),
+  legacyRows.replace("thresholdRatio: 0.5", "thresholdRatio: 0.25"), "utf8");
+r10 = installShippedPresets(shipped3, userRoot3, "1.2.0");
+check("用户改过的组合在升级时被跳过（安装不改写 auto / thresholdRatio）",
+  r10.skipped.includes("cohub-subagent-write/agent.cordis.yml")
+  && read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("thresholdRatio: 0.25"));
 rmSync(sandbox3, { recursive: true, force: true });
 
 rmSync(sandbox, { recursive: true, force: true });

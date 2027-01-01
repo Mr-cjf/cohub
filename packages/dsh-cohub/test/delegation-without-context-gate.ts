@@ -5,9 +5,8 @@
 //      手动 /compact、整理确认与测量、depth 守卫、结果预算与 token 告警保留
 //   ② Config schema 不再声明 delegationContextBudget；旧配置键不阻止加载（未知键不参与门控）
 //   ③ 模拟 400000 tokens（超过原 250K）：delegate 单发与 delegate_batch 单任务 / 多任务均派发成功
-//   ④ 七个随包 preset：compaction-basic.auto === true（阈值 0.35），隔离组与 command-compact（手动 /compact）仍在
-//   ⑤ 旧安装迁移：enableAutoCompactionInText / migrateProfilePatchAutoCompaction 把 auto 打开；
-//      disableAutoCompactionInText 仅作兼容导出保留
+//   ④ 七个随包 preset：最小回归（不含旧 compaction 配置）；完整断言见 test/compaction-defaults.ts
+//   ⑤ 0.31.1 起不再做自动压缩迁移：模块不再导出 enable/disable/migrate 系列，安装不改写 compaction 配置
 // 用法：bun run build && node test/delegation-without-context-gate.ts
 import assert from "node:assert";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +15,6 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDelegateTool } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
-import { parseMiniYaml } from "../src/preset-runtime.ts";
 import { makeToolRunContext, makeSessionHeader, makeSessionId } from "./types/test-stubs.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
@@ -183,89 +181,73 @@ async function main() {
     assert.equal(stub.spawned.length, 4, "单发 1 + 单任务 1 + 多任务 2 = 4 次 spawn");
   });
 
-  await check("④ 七个随包 preset：auto=true（阈值 0.35），隔离组与 command-compact（手动 /compact）仍在", () => {
+  await check("④ 七个随包 preset 不含旧 compaction 配置（完整断言见 test/compaction-defaults.ts）", () => {
     for (const id of PRESET_IDS) {
       const text = readFileSync(join(PKG_ROOT, "presets", id, "agent.cordis.yml"), "utf8");
-      const rows: any[] = parseMiniYaml(text) as any[];
-      const group = rows.find((line) => line?.id === "compaction");
-      assert.ok(group, id + " 缺 compaction 组");
-      assert.equal(group.name, "cordis:group", id + " 的 compaction 组必须是 cordis:group");
-      assert.equal(group.isolate?.compaction, true, id + " 必须保留 compaction 隔离域");
-      assert.equal(group.isolate?.toolResultPruner, true, id + " 必须保留 toolResultPruner 隔离域");
-      const basic = group.config?.find((line: any) => line?.id === "compaction-basic");
-      assert.ok(basic, id + " 缺 compaction-basic（手动压缩引擎必须保留）");
-      assert.equal(basic.config?.auto, true, id + " 的 compaction-basic.auto 必须是 true");
-      assert.equal(basic.config?.thresholdRatio, 0.35, id + " 的 compaction-basic.thresholdRatio 必须是 0.35");
-      assert.ok(group.config.some((line: any) => line?.id === "tool-result-pruner"), id + " 必须保留 tool-result-pruner");
-      assert.ok(group.config.some((line: any) => line?.id === "command-compact" && line?.name === "@deepseek-ai/dsh-command-compact"),
-        id + " 必须保留手动 /compact 命令行");
-      // 解析回文本后 auto 仍是布尔 true（宿主 YAML 读到的也是 true）
-      assert.match(text, /- id: compaction-basic[\s\S]*?\n\s*auto: true/, id + " 的 YAML 文本中 auto 必须是 true");
+      assert.ok(!/thresholdRatio/.test(text) && !/^\s*auto:/m.test(text), id + " 的 YAML 文本残留旧 compaction 配置");
     }
   });
 
-  await check("⑤ 旧安装迁移：auto:false → true 幂等，且不动无关 preset 声明", async () => {
+  await check("⑤ 0.31.1 起不再迁移自动压缩：模块不再导出迁移函数，安装不改写 compaction 配置", async () => {
     const lib: any = await import(pathToFileURL(join(PKG_ROOT, "lib", "index.js")).href);
-    const { enableAutoCompactionInText, disableAutoCompactionInText, migrateProfilePatchAutoCompaction } = lib;
-    const legacyComposition = [
-      "- id: compaction",
-      "  name: cordis:group",
-      "  group: true",
-      "  config:",
-      "    - id: compaction-basic",
-      "      name: '@deepseek-ai/dsh-compaction-basic'",
-      "      config:",
-      "        thresholdRatio: 0.5",
-      "        auto: false",
-      "",
-      "    - id: command-compact",
-      "      name: '@deepseek-ai/dsh-command-compact'",
-      "",
-    ].join("\n");
-    const patched = enableAutoCompactionInText(legacyComposition);
-    assert.equal(patched.changed, true);
-    assert.equal(/auto: false/.test(patched.text), false);
-    assert.match(patched.text, /thresholdRatio: 0\.5\n\s*auto: true/);
-    assert.match(patched.text, /command-compact/, "不得动其它行");
-    assert.equal(enableAutoCompactionInText(patched.text).changed, false, "幂等");
-    // 关闭方向的旧导出保留兼容（安装 / 迁移路径不再调用它）
-    const disabledAgain = disableAutoCompactionInText(patched.text);
-    assert.equal(disabledAgain.changed, true, "disableAutoCompactionInText 兼容导出仍可写 auto: false");
-    assert.match(disabledAgain.text, /auto: false/);
+    for (const removed of [
+      "enableAutoCompactionInText",
+      "disableAutoCompactionInText",
+      "migrateProfilePatchAutoCompaction",
+      "migrateInstalledPresetAutoCompaction",
+    ]) {
+      assert.equal(lib[removed], undefined, "lib/index.js 不得再导出 " + removed);
+    }
+    for (const identifier of [
+      "enableAutoCompactionInText",
+      "disableAutoCompactionInText",
+      "migrateProfilePatchAutoCompaction",
+      "migrateInstalledPresetAutoCompaction",
+      "OLD_AUTO_VALUE",
+      "autoEnabled",
+      "autoDisabled",
+    ]) {
+      assert.equal(src("preset-install.ts").includes(identifier), false, "preset-install.ts 不得再含 " + identifier);
+      assert.equal(src("index.ts").includes(identifier), false, "index.ts 不得再含 " + identifier);
+    }
 
+    // 安装路径不改写任何 compaction 配置：带旧 auto: false / 旧阈值的组合原样落盘
     const sandbox = mkdtempSync(join(tmpdir(), "cohub-no-gate-migrate-"));
     try {
       const shipped = join(sandbox, "shipped");
+      const userRoot = join(sandbox, "user", ".agent-presets");
+      const shippedComposition = [
+        "- id: compaction",
+        "  name: cordis:group",
+        "  group: true",
+        "  config:",
+        "    - id: compaction-basic",
+        "      name: '@deepseek-ai/dsh-compaction-basic'",
+        "      config:",
+        "        auto: false",
+        "        thresholdRatio: 0.5",
+        "",
+        "    - id: command-compact",
+        "      name: '@deepseek-ai/dsh-command-compact'",
+        "",
+      ].join("\n");
       mkdirSync(join(shipped, "cohub-subagent-write"), { recursive: true });
-      writeFileSync(join(shipped, "cohub-subagent-write", "agent.cordis.yml"), legacyComposition, "utf8");
-      const profile = join(sandbox, "profiles", "web");
-      mkdirSync(profile, { recursive: true });
-      const patchPath = join(profile, "cordis.patch.yml");
-      const foreign = [
-        "- insert:",
-        "    - id: preset-user-own",
-        "      name: '@deepseek-ai/dsh-agent-preset'",
-        "      config:",
-        "        id: user-own",
-        "        plugins:",
-        ...legacyComposition.trimEnd().split("\n").map((line) => line ? "          " + line : line),
-      ].join("\n");
-      const own = [
-        "- insert:",
-        "    - id: preset-cohub-subagent-write",
-        "      name: '@deepseek-ai/dsh-agent-preset'",
-        "      config:",
-        "        id: cohub-subagent-write",
-        "        plugins:",
-        ...legacyComposition.trimEnd().split("\n").map((line) => line ? "          " + line : line),
-      ].join("\n");
-      writeFileSync(patchPath, foreign + "\n\n" + own + "\n", "utf8");
-      const first = migrateProfilePatchAutoCompaction(patchPath, shipped, { warn() {}, info() {} });
-      assert.deepEqual(first.changed, ["cohub-subagent-write"]);
-      const after = readFileSync(patchPath, "utf8");
-      assert.ok(after.startsWith(foreign + "\n\n"), "非 CoHub 的 preset 声明块必须原样保留");
-      assert.match(after, /id: cohub-subagent-write[\s\S]*?auto: true/);
-      assert.match(after, /id: user-own[\s\S]*?auto: false/, "非 CoHub 声明块里的旧 auto: false 不得被改");
+      writeFileSync(join(shipped, "cohub-subagent-write", "agent.cordis.yml"), shippedComposition, "utf8");
+      const first = lib.installShippedPresets(shipped, userRoot, "1.0.0");
+      const installed = join(userRoot, "cohub-subagent-write", "agent.cordis.yml");
+      assert.equal(first.installed.includes("cohub-subagent-write"), true, "首次安装必须复制 preset");
+      assert.equal(readFileSync(installed, "utf8"), shippedComposition,
+        "安装必须原样复制：不得把 auto: false 改成 true，也不得改写 thresholdRatio");
+      assert.equal("autoEnabled" in first, false, "安装结果不得再有 autoEnabled 字段");
+      assert.equal("autoDisabled" in first, false, "安装结果不得再有 autoDisabled 字段");
+      // 用户本地改动（如保留 auto: false）在升级时被跳过，安装不会借升级改写 auto
+      writeFileSync(installed, shippedComposition.replace("thresholdRatio: 0.5", "thresholdRatio: 0.25"), "utf8");
+      const userEdited = readFileSync(installed, "utf8");
+      const second = lib.installShippedPresets(shipped, userRoot, "1.1.0");
+      assert.equal(second.updated.includes("cohub-subagent-write"), false, "用户改动过的组合不被升级覆盖");
+      assert.equal(second.skipped.includes("cohub-subagent-write/agent.cordis.yml"), true);
+      assert.equal(readFileSync(installed, "utf8"), userEdited, "升级不得改写用户本地的 auto / thresholdRatio");
+      assert.equal(readFileSync(installed, "utf8").includes("auto: true"), false, "安装不得把 auto 打开成 true");
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

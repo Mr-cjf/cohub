@@ -177,7 +177,7 @@
         #     false 由原生提醒接管。服务端在每次 turn-stopping / 派发返回时现读 volatile 值，
         #     配置推送后下一次事件即生效，无需重载插件。
         #   · compactConfirm: true  恢复 cohub 上下文整理入口（确认按钮 / 压力建议 / 交接草稿）；
-        #     false 由原生 /compact 接管（0.30.7 起随包 preset 已启用自动压缩 auto:true，/compact 仍可手动使用）。
+        #     false 由原生 /compact 接管（0.31.1 起随包 preset 的 compaction-basic 不写 config，自动压缩采用 DSH 默认，/compact 仍可手动使用）。
         #     服务端命令始终注册，每次 read/act 调用时现读
         #     volatile 值，未严格为 true 时拒绝且不压缩、不触碰状态机；客户端订阅 configForms 快照
         #     动态挂载 / 卸载入口，下一次调用与快照即按新值生效。若只改 profile 文件，仍需重载 cohub

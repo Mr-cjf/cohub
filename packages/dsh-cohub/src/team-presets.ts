@@ -216,6 +216,9 @@ export interface BuildTeamPresetPluginsOptions {
    * `tool-result-pruner`）。缺省 undefined = 未探测（测试 / 无 ctx 的离线组装）→ 注入该组；
    * 仅显式 `false` 才省略。
    *
+   * cohub 不设置任何压缩参数：`compaction-basic` 行不写 config，采用 DSH 默认
+   * （auto true、阈值 0.9 由插件决定），压缩策略留给系统自己处理。
+   *
    * 为什么需要注入：DSH 0.4.0-rc.2 Web 部署把 host 层的 `compaction-basic` / `command-compact` /
    * `tool-result-pruner` 全部 disabled（dsh-web-app/cordis.patch.yml），改由**每个 agent preset
    * 的 plugins** 提供 —— preset 是唯一来源。宿主那层没有 compaction 服务时，团队主代理如果不
@@ -327,8 +330,8 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
   // 结构与 `presets/co-orchestrator/agent.cordis.yml` 的 compaction 组对齐
   // （`cordis:group` 的 config 必须是**插件行数组**，见 dsh-agent-preset-registry 的
   //  entryListProblem：`group === true` 时 config 得是 list of plugin rows，不能是映射）。
-  //   · compaction-basic：auto 自动压缩（步骤边界压力 / 模型切换 / 溢出恢复）+ 保守阈值；
-  //     retainTokens 是 BASIC_COMPACT_CONFIG_KEYS 白名单内的合法键（与 retainRatio 互斥）；
+  //   · compaction-basic：不写 config，采用 DSH 默认（auto true、阈值 0.9 由插件决定）——
+  //     cohub 不设置任何压缩参数，压缩策略留给系统自己处理；
   //   · command-compact：手动 `/compact`（该插件无 Config schema，故不写 config）；
   //   · tool-result-pruner：每轮工具结果节流（该插件 CONFIG_KEYS 仅 thresholdChars / headChars / tailChars）。
   // 只 isolate compaction / toolResultPruner 两个服务，**不隔离 tools**：host 层若已挂
@@ -345,7 +348,6 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
         {
           id: "compaction-basic",
           name: "@deepseek-ai/dsh-compaction-basic",
-          config: { auto: true, thresholdRatio: 0.35, retainTokens: 20000 },
         },
         { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
         {

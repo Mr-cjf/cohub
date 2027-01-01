@@ -90,12 +90,9 @@ When a preset genuinely owns a service, wrap the provider **and every consumer t
   config:
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
-      config:
-        auto: true
-        thresholdRatio: 0.35
 ```
 
-CoHub ships this group in all seven bundled presets with automatic compaction on (`auto: true`, threshold ratio `0.35`); a manual `/compact` stays available through the preset's `command-compact` row. Turning `auto` off is not the default and a preset that needs it should say why in a comment.
+CoHub ships this group in all seven bundled presets, with `compaction-basic` left unconfigured (no `config` block) — the same shape as DSH's built-in presets. CoHub sets no compaction parameters: automatic compaction follows the DSH system defaults (`auto: true`, threshold ratio `0.9`, headroom 32768), and a manual `/compact` stays available through the preset's `command-compact` row. A preset that needs different compaction behavior should own the `config` explicitly and say why in a comment.
 
 `true` means a realm private to each mounting session. A string label instead joins subtrees into one shared realm; `provide()` still throws on the second registration under that symbol, so a label does not pool instances and is not what a preset needs.
 

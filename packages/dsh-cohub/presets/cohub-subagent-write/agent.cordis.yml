@@ -63,7 +63,7 @@
 # 不挂（见文件头）：delegation / delegation-subagents / tool-subagent* /
 # tool-goal / tool-ask-user / tool-jobs / tool-cordis / mcp-github。
 
-# ── 上下文压缩（参数照 co-orchestrator 现有值）─────────────────────────────
+# ── 上下文压缩（自动压缩采用 DSH 默认，本预设不写 compaction-basic 配置）────────────
 # 注意：不要在 preset 里再挂 spill-local / spill-policy —— host bundle 已挂且已生效，
 # 双层裁剪会让落盘的原文不可恢复（详见 co-orchestrator/agent.cordis.yml 注释）。
 - id: compaction
@@ -75,10 +75,6 @@
   config:
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
-      config:
-        # 自动压缩已启用（auto: true）：步骤边界压力 / 模型切换 / 上下文溢出恢复；手动 /compact 仍可用
-        auto: true
-        thresholdRatio: 0.35
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'

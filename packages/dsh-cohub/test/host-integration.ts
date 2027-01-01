@@ -63,6 +63,7 @@ import { mountRootInclude, evaluatePluginCompatibility, getDshRuntimeVersion } f
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 
 let pass = 0;
@@ -659,23 +660,37 @@ async function registerParentAgent(root: any, id: string) {
 
   const shipped = buildPresetPatchDeclarations(join(process.cwd(), "presets"))[0]!.text;
   const unrelated = "\n- insert:\n    - id: user-compaction\n      name: '@deepseek-ai/dsh-compaction-basic'\n      config: { auto: true }\n";
-  // 旧安装（0.30.3 及之前）被就地写成 auto: false；宿主启动迁移负责打开成 auto: true。
-  const legacy = shipped.replace(/^( +)auto: true$/m, "$1auto: false");
-  if (legacy === shipped) throw new Error("宿主迁移夹具缺少 compaction-basic.auto 配置行");
-  writeFileSync(patchPath, legacy + unrelated);
+  // 0.31.1 起 cohub 不再改写 profile patch 里的 compaction 配置（启动迁移块已删除），
+  // 随包声明本身也不得夹带 auto / thresholdRatio；宿主启动必须原样保留 profile 内容。
+  check("随包 preset 声明不含 compaction 配置（无 thresholdRatio / auto: 行）",
+    !/thresholdRatio/.test(shipped) && !/^\s*auto:/m.test(shipped));
+  // 负对照：0.30.7 及更早的 CoHub 声明会在 compaction-basic 下带 config（auto: false / thresholdRatio: 0.35）。
+  // 在声明里恢复这种旧形态，验证启动后 profile patch 的字节与 sha256 完全不变（不再被迁移改写）。
+  const legacyShipped = shipped.replace(
+    /^([ \t]*- id: compaction-basic[ \t]*\r?\n)([ \t]+)(name: '@deepseek-ai\/dsh-compaction-basic'[ \t]*\r?\n)/m,
+    (_match, idLine, indent, nameLine) => `${idLine}${indent}${nameLine}${indent}config:\n${indent}  auto: false\n${indent}  thresholdRatio: 0.35\n`,
+  );
+  const legacyPatch = legacyShipped + unrelated;
+  check("负对照夹具含旧 CoHub 声明（auto: false / thresholdRatio: 0.35）",
+    legacyShipped !== shipped && /auto: false/.test(legacyPatch) && /thresholdRatio: 0\.35/.test(legacyPatch));
+  const sha256 = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+  writeFileSync(patchPath, legacyPatch);
+  const beforePatch = sha256(patchPath);
   const otherProfileDir = join(home, "profiles", "other-fixture");
   mkdirSync(otherProfileDir);
   const otherPatchPath = join(otherProfileDir, "cordis.patch.yml");
-  writeFileSync(otherPatchPath, legacy + unrelated);
+  writeFileSync(otherPatchPath, legacyPatch);
+  const beforeOther = sha256(otherPatchPath);
   const root = await buildHost();
   try {
     process.env.DSH_PROFILE = "other-fixture";
     await mountRootInclude(root, cordisPath, [], undefined, "host");
     await root.loader.await();
-    check("宿主启动时迁移旧 profile，installPresets:false 仍生效",
-      readFileSync(patchPath, "utf8") === shipped + unrelated && !existsSync(join(home, ".agent-presets")));
-    check("迁移优先使用宿主当前 profile，环境变量指向的其他 profile 不变",
-      readFileSync(otherPatchPath, "utf8") === legacy + unrelated);
+    check("宿主启动不改写带旧 CoHub 声明的 profile patch（sha256/字节不变），installPresets:false 仍生效",
+      sha256(patchPath) === beforePatch && readFileSync(patchPath, "utf8") === legacyPatch
+      && !existsSync(join(home, ".agent-presets")));
+    check("环境变量指向的其他 profile 同样保持旧声明原样（sha256/字节不变）",
+      sha256(otherPatchPath) === beforeOther && readFileSync(otherPatchPath, "utf8") === legacyPatch);
   } finally {
     process.env.DSH_PROFILE = "host-fixture";
     await root.fiber.dispose();

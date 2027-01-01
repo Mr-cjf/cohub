@@ -163,19 +163,13 @@ check("Cordis 执行 preset 不带主调度入口", [
 check("co-cordis 实际派发映射到执行 preset",
   resolveSkillAgentPreset("co-cordis") === "cohub-cordis-executor");
 
-// ── 自动压缩已启用：七个随包 preset 的 compaction-basic 必须显式 auto: true（阈值 0.35），
-//    同时保留隔离组与 command-compact（手动 /compact 仍可用）──
-for (const id of [...TEAM_OWNED_PRESETS, ...TIER_PRESETS]) {
-  const rows: any[] = parseMiniYaml(readFileSync(join(COHUB_PRESETS_DIR, id, "agent.cordis.yml"), "utf8")) as any[];
-  const group = rows.find((line: any) => line?.id === "compaction");
-  const children: any[] = Array.isArray(group?.config) ? group.config : [];
-  const basic = children.find((line: any) => line?.id === "compaction-basic");
-  const command = children.find((line: any) => line?.id === "command-compact");
-  check(`${id}：compaction-basic.auto === true`, basic?.name === "@deepseek-ai/dsh-compaction-basic" && basic?.config?.auto === true);
-  check(`${id}：compaction-basic.thresholdRatio === 0.35`, basic?.config?.thresholdRatio === 0.35);
-  check(`${id}：保留 compaction 隔离组与 command-compact`,
-    group?.name === "cordis:group" && group?.group === true && group?.isolate?.compaction === true
-    && command?.name === "@deepseek-ai/dsh-command-compact");
+// ── 自动压缩交 DSH 默认：七个随包 preset 的 compaction-basic 无 config、隔离组、
+//    command-compact（手动 /compact）与 tool-result-pruner 的完整断言见 test/compaction-defaults.ts；
+//    此处仅保留最小文本回归，避免三处重复维护。 ──
+for (const id of [PRIMARY_CORDIS_PRESET, ...TEAM_OWNED_PRESETS, ...TIER_PRESETS]) {
+  const text = readFileSync(join(COHUB_PRESETS_DIR, id, "agent.cordis.yml"), "utf8");
+  check(`${id}：不含旧 compaction 配置（完整断言见 test/compaction-defaults.ts）`,
+    !/thresholdRatio/.test(text) && !/^\s*auto:/m.test(text));
 }
 
 // ── customSkillDirs：`!!js "fileURLToPath(new URL('skills/', baseUrl))"` 必须求值成字符串绝对路径 ──
