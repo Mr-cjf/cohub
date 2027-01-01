@@ -4,13 +4,18 @@
 // 不读写用户 profile。真实链路（ctx.compaction.compactNow）只在 installCompactConfirmation
 // 里调用，本测试用 deps.compact 注入点验证「真实调用一次」而不是字符串命令。
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  compactThresholdFormulaFor,
   createCompactConfirmServer,
   readHostThreshold,
   readPressureTokens,
   COMPACT_CONFIRM_ACT_METHOD,
   COMPACT_CONFIRM_READ_METHOD,
 } from "../src/compact-confirmation.ts";
+import { probeHostCompactionVersionFromEntries } from "../src/host-compaction-version.ts";
 
 let pass = 0;
 let fail = 0;
@@ -84,6 +89,87 @@ check("无 compaction 服务 → null", readHostThreshold(undefined) === null);
 check("contextPressure.pressureTokens 优先", readPressureTokens({ contextPressure: () => ({ pressureTokens: 4321 }) }, {}) === 4321);
 check("累计 usage 不冒充压力", readPressureTokens({ tokenUsage: () => ({ totalTokens: 999999 }) }, {}) === null);
 check("无 tokenMeter → null", readPressureTokens(undefined, {}) === null);
+
+console.log("[2b] 阈值兜底公式（0.4 新式 vs 旧宿主）");
+// 宿主 0.4.0-rc.2 lib/index.js:248-250：thresholdTokens = floor(min(W*ratio, W - headroom))，
+// 压力预算不扣 reservedCompletionTokens；旧宿主（<0.4.0）按 W - reserved - headroom 扣。
+check(
+  "公式分支：0.4.0-rc.2 / alpha.1 / rc.1 → 0.4（忽略 prerelease 后缀）",
+  compactThresholdFormulaFor("0.4.0-rc.2") === "0.4" &&
+    compactThresholdFormulaFor("0.4.0-alpha.1") === "0.4" &&
+    compactThresholdFormulaFor("0.4.0-rc.1") === "0.4",
+);
+check(
+  "公式分支：0.3.0-rc.2 / 0.2.2-rc.1 → legacy",
+  compactThresholdFormulaFor("0.3.0-rc.2") === "legacy" && compactThresholdFormulaFor("0.2.2-rc.1") === "legacy",
+);
+check(
+  "公式分支：读不到版本（null / 不可解析）→ 默认 0.4 新式",
+  compactThresholdFormulaFor(null) === "0.4" &&
+    compactThresholdFormulaFor(undefined) === "0.4" &&
+    compactThresholdFormulaFor("unknown") === "0.4",
+);
+// W=200000，显式 ratio=0.9 / headroom=32768：ratioBound=180000
+//   0.4：budget = 200000 - 32768 = 167232（reserved=8192 不参与）
+//   legacy：budget = 200000 - 8192 - 32768 = 159040
+check(
+  "0.4 公式不扣 reserved（W-headroom）",
+  readHostThreshold({ config: { thresholdRatio: 0.9, headroomTokens: 32768 } }, null, 200000, 8192, "0.4") === 167232,
+);
+check(
+  "旧宿主公式扣 reserved（W-reserved-headroom）",
+  readHostThreshold({ config: { thresholdRatio: 0.9, headroomTokens: 32768 } }, null, 200000, 8192, "legacy") === 159040,
+);
+// 配置未声明 → 按分支取宿主源码默认：0.4 用 0.9/32768；legacy 用 0.8/65536
+check(
+  "0.4 源码默认 0.9 / 32768",
+  readHostThreshold({ config: {} }, null, 200000, 0, "0.4") === 167232,
+);
+check(
+  "旧宿主源码默认 0.8 / 65536",
+  readHostThreshold({ config: {} }, null, 200000, 0, "legacy") === 134464,
+);
+check("旧宿主 reserved 未知 → null（不给精确阈值）", readHostThreshold({ config: {} }, null, 200000, null, "legacy") === null);
+check("0.4 公式不依赖 reserved（未知也能给）", readHostThreshold({ config: {} }, null, 200000, null, "0.4") === 167232);
+check(
+  "已解析 spec.thresholdTokens 仍最优先（不再重算）",
+  readHostThreshold({ spec: { thresholdTokens: 150000 } }, null, 200000, 8192, "0.4") === 150000,
+);
+
+console.log("[2c] 宿主版本探测：从入口向上找 node_modules/<宿主包>");
+// 真实部署里插件在 ~/.dsh/profiles/*/node_modules/dsh-cohub，宿主包在 /opt/dsh/node_modules/...
+// 两者不在同一棵树：只能从宿主主程序入口（process.argv）向上扫各层 node_modules。
+const probeRoot = mkdtempSync(join(tmpdir(), "cohub-host-version-"));
+try {
+  const probePkg = join(probeRoot, "node_modules", "@deepseek-ai", "dsh-compaction-basic");
+  mkdirSync(probePkg, { recursive: true });
+  writeFileSync(
+    join(probePkg, "package.json"),
+    JSON.stringify({ name: "@deepseek-ai/dsh-compaction-basic", version: "0.3.0-rc.2" }),
+  );
+  const probeEntry = join(probeRoot, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  const found = probeHostCompactionVersionFromEntries([probeEntry]);
+  check("入口向上能读到宿主包版本", found === "0.3.0-rc.2");
+  check("读到的旧版本 → legacy 分支", compactThresholdFormulaFor(found) === "legacy");
+  check(
+    "node 选项（以 - 开头）被跳过",
+    probeHostCompactionVersionFromEntries(["--import=/x/local-web.mjs", probeEntry]) === "0.3.0-rc.2",
+  );
+  check("无宿主包时返回 null", probeHostCompactionVersionFromEntries(["/nonexistent/bin.js"]) === null);
+  check("包名不匹配的同名清单不被采信", (() => {
+    const otherRoot = mkdtempSync(join(tmpdir(), "cohub-other-version-"));
+    try {
+      const otherPkg = join(otherRoot, "node_modules", "@deepseek-ai", "dsh-compaction-basic");
+      mkdirSync(otherPkg, { recursive: true });
+      writeFileSync(join(otherPkg, "package.json"), JSON.stringify({ name: "not-the-host-package", version: "9.9.9" }));
+      return probeHostCompactionVersionFromEntries([join(otherRoot, "bin.js")]) === null;
+    } finally {
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
+  })());
+} finally {
+  rmSync(probeRoot, { recursive: true, force: true });
+}
 
 console.log("[3] claim / dismiss 去重与抑制");
 s = server.read({ sessionId: "high" });

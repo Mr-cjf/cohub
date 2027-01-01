@@ -31,6 +31,7 @@ import {
   modelCompressionPrompt,
   type CompactProviderDescriptor,
 } from "./compact-confirm-provider.ts";
+import { probeHostCompactionVersion } from "./host-compaction-version.ts";
 
 /** 服务 Cordis 键 = wire 命名空间。 */
 export const COMPACT_CONFIRM_SERVICE_KEY = "cohub.compactConfirm";
@@ -154,13 +155,61 @@ function isNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-/** BasicCompactionConfig 的真实默认值（app.asar 内 dsh-compaction-basic/src/config.ts:75,78,22）。 */
-const DEFAULT_HEADROOM_TOKENS = 65536;
-const DEFAULT_THRESHOLD_RATIO = 0.8;
+/** 宿主压缩阈值公式分支：0.4.0 起压力预算不再扣 completion reservation。 */
+export type CompactThresholdFormula = "0.4" | "legacy";
+
+/**
+ * BasicCompactionConfig 的**真实默认值**与兜底公式，按宿主版本分支（均取自宿主源码，不是猜）：
+ *   · 0.4.0+：dsh-compaction-basic 0.4.0-rc.2 `lib/index.js:81` DEFAULT_THRESHOLD_RATIO=0.9、
+ *     `:83` DEFAULT_HEADROOM_TOKENS=32768、`:87` DEFAULT_RETAIN_RATIO=0.16；阈值公式见
+ *     `:248-250`：thresholdTokens = floor(min(W * thresholdRatio, W - headroomTokens))
+ *     —— `reservedCompletionTokens` 只在 retainTail 的 retainTokens（`:256-262`）里参与，
+ *     压力预算**不扣** completion reservation。
+ *   · <0.4.0（engines 仍支持的 0.2.2-rc.1 / 0.3.0-rc.2 等旧宿主）：默认 0.8 / 65536，
+ *     兜底公式从压力预算里扣 reservation：floor(min(W * ratio, W - reserved - headroom))。
+ */
+const HOST_FORMULA_DEFAULTS: Record<
+  CompactThresholdFormula,
+  { thresholdRatio: number; headroomTokens: number; deductReserved: boolean }
+> = {
+  "0.4": { thresholdRatio: 0.9, headroomTokens: 32768, deductReserved: false },
+  legacy: { thresholdRatio: 0.8, headroomTokens: 65536, deductReserved: true },
+};
+
+/** retainRatio 默认值（宿主 0.4.0-rc.2 `lib/index.js:87`，记录备查，不参与阈值推导）。 */
 const DEFAULT_RETAIN_RATIO = 0.16;
 
-/** 从基本配置里挑某个 model 的 thresholdRatio（modelPolicies 精确键优先，其次顶层）。 */
-function pickThresholdRatio(cfg: any, modelKey: string | null): number | null {
+/** 版本号 → [major, minor, patch]；解析不了返回 null。 */
+function parseVersionTuple(version: string): [number, number, number] | null {
+  const m = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(version.trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), m[3] === undefined ? 0 : Number(m[3])];
+}
+
+/**
+ * 宿主版本 → 阈值公式分支。
+ * 口径：按 major.minor.patch 数值比较（**忽略 prerelease 后缀**），因此 0.4.0-alpha.1 /
+ * 0.4.0-rc.1 / 0.4.0-rc.2 都算 0.4.0 新公式（0.4.0-rc.2 实测见 lib/index.js:248-250）；
+ * < 0.4.0 走 legacy；读不到版本（null / 解析不了）默认按 0.4 新公式。
+ */
+export function compactThresholdFormulaFor(version: string | null | undefined): CompactThresholdFormula {
+  if (typeof version !== "string" || version.length === 0) return "0.4";
+  const tuple = parseVersionTuple(version);
+  if (!tuple) return "0.4";
+  const [major, minor] = tuple;
+  if (major === 0 && minor < 4) return "legacy";
+  return "0.4";
+}
+
+/** 当前宿主进程的公式分支（包版本是进程生命周期常量：首次探测后缓存）。 */
+let hostFormulaCache: CompactThresholdFormula | null = null;
+function hostFormula(): CompactThresholdFormula {
+  if (hostFormulaCache === null) hostFormulaCache = compactThresholdFormulaFor(probeHostCompactionVersion());
+  return hostFormulaCache;
+}
+
+/** 从基本配置里挑某个 model 的 thresholdRatio（modelPolicies 精确键优先，其次顶层，最后用本分支默认值）。 */
+function pickThresholdRatio(cfg: any, modelKey: string | null, fallback: number): number | null {
   const policies: any[] = Array.isArray(cfg?.modelPolicies) ? cfg.modelPolicies : [];
   if (modelKey) {
     for (const p of policies) {
@@ -170,12 +219,12 @@ function pickThresholdRatio(cfg: any, modelKey: string | null): number | null {
     }
   }
   if (isNumber(cfg?.thresholdRatio)) return cfg.thresholdRatio;
-  // 顶层未声明 = 源码默认 0.8（不是猜：config.ts:78 的 DEFAULT_THRESHOLD_RATIO）。
-  return DEFAULT_THRESHOLD_RATIO;
+  // 顶层未声明 = 宿主源码默认（0.4.0+ 是 0.9、旧宿主是 0.8，见 HOST_FORMULA_DEFAULTS）。
+  return fallback;
 }
 
-/** 同上，挑 headroomTokens（policy 覆盖 > 顶层 > 源码默认 65536）。 */
-function pickHeadroom(cfg: any, modelKey: string | null): number {
+/** 同上，挑 headroomTokens（policy 覆盖 > 顶层 > 本分支源码默认：0.4.0+ 是 32768、旧宿主是 65536）。 */
+function pickHeadroom(cfg: any, modelKey: string | null, fallback: number): number {
   const policies: any[] = Array.isArray(cfg?.modelPolicies) ? cfg.modelPolicies : [];
   if (modelKey) {
     for (const p of policies) {
@@ -185,7 +234,7 @@ function pickHeadroom(cfg: any, modelKey: string | null): number {
     }
   }
   if (isNumber(cfg?.headroomTokens) && cfg.headroomTokens >= 0) return Math.floor(cfg.headroomTokens);
-  return DEFAULT_HEADROOM_TOKENS;
+  return fallback;
 }
 
 /** 已解析 spec 的现成阈值（宿主 resolveCompactSpec 的产物，最可信，不需要重算）。 */
@@ -225,19 +274,22 @@ export function readReservedCompletionTokens(header: unknown): number | null {
 
 /**
  * 真实阈值读取（**不再猜**）：
- * 1) 优先取宿主 compaction 服务上**已解析 spec** 的 thresholdTokens；
- * 2) 否则按 app.asar 内 dsh-compaction-basic/src/config.ts:192-208 的真实公式重算：
- *      thresholdTokens = floor(min(W * thresholdRatio,
- *                                 W - reservedCompletionTokens - headroomTokens))
- *    其中 W = 宿主已解析的 contextWindow；reservedCompletionTokens **必须**来自当前请求 header
- *    （见 {@link readReservedCompletionTokens}）。拿不到真实 reservation 就返回 null ——
- *    绝不用压缩器 maxTokens 或任何错误字段给出「精确」阈值。
+ * 1) 优先取宿主 compaction 服务上**已解析 spec** 的 thresholdTokens（第一优先，路径不变）；
+ * 2) 否则按宿主 dsh-compaction-basic 的真实公式重算，公式随宿主版本分支（见 HOST_FORMULA_DEFAULTS）：
+ *      0.4.0+（lib/index.js:248-250）: floor(min(W * thresholdRatio, W - headroomTokens))
+ *        —— 压力预算**不扣** completion reservation；
+ *      < 0.4.0 旧宿主:             floor(min(W * thresholdRatio, W - reserved - headroomTokens))
+ *    其中 W = 宿主已解析的 contextWindow。旧宿主公式的 reservedCompletionTokens **必须**来自当前
+ *    请求 header（见 {@link readReservedCompletionTokens}），拿不到就返回 null —— 绝不用压缩器
+ *    maxTokens 或任何错误字段给出「精确」阈值；0.4.0+ 与 reservation 无关，不因其缺失而放弃。
+ *    版本探测见 {@link probeHostCompactionVersion}：读不到宿主版本时按 0.4 新公式兜底。
  */
 export function readHostThreshold(
   compaction: unknown,
   modelKey?: string | null,
   contextWindow?: number | null,
   reservedCompletionTokens?: number | null,
+  formula?: CompactThresholdFormula,
 ): number | null {
   const svc: any = compaction;
   if (!svc) return null;
@@ -258,21 +310,25 @@ export function readHostThreshold(
     const resolved = readResolvedThreshold(c);
     if (resolved !== null) return resolved;
   }
-  // 2) 用真实公式重算：W 与真实 reservation 都必须已知
+  // 2) 用真实公式重算：W 必须已知；旧宿主公式还要真实 reservation
   const W = isNumber(contextWindow) && (contextWindow as number) > 0 ? Math.floor(contextWindow as number) : null;
   if (W === null) return null;
+  const shape: CompactThresholdFormula = formula ?? hostFormula();
+  const defaults = HOST_FORMULA_DEFAULTS[shape];
   const reserved =
     isNumber(reservedCompletionTokens) && (reservedCompletionTokens as number) >= 0
       ? Math.floor(reservedCompletionTokens as number)
       : null;
-  if (reserved === null) return null;
+  // 旧宿主（<0.4.0）的压力预算扣 reservation：拿不到真实 reservation 就不给「精确」阈值；
+  // 0.4.0+ 的压力预算 = W - headroom，与 reservation 无关（宿主源码同口径）。
+  if (defaults.deductReserved && reserved === null) return null;
   for (const c of candidates) {
     if (!c || typeof c !== "object") continue;
     const cfg = c as any;
-    const ratio = pickThresholdRatio(cfg, modelKey ?? null);
+    const ratio = pickThresholdRatio(cfg, modelKey ?? null, defaults.thresholdRatio);
     if (ratio === null || ratio <= 0) continue;
-    const headroom = pickHeadroom(cfg, modelKey ?? null);
-    const budgetBound = W - reserved - headroom;
+    const headroom = pickHeadroom(cfg, modelKey ?? null, defaults.headroomTokens);
+    const budgetBound = defaults.deductReserved ? W - (reserved ?? 0) - headroom : W - headroom;
     if (budgetBound <= 0) continue;
     const ratioBound = W * ratio;
     return Math.floor(Math.min(ratioBound, budgetBound));
