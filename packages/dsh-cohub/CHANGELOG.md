@@ -2,6 +2,12 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.4] - 2027-01-01
+
+### 变更
+
+- **声明支持 DSH 0.4.1-alpha.1（`dsh-cohub` 与 `dsh-cohub-office` 两包同步）。** `engines.dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围追加 `^0.4.1-alpha.1`，`@deepseek-ai/cordis` 追加 `^4.3.1-alpha.1`、`@deepseek-ai/schemastery` 追加 `^3.21.1-alpha.1`：`^0.4.1-alpha.1` 与 `0.4.1` 同 tuple，接受 `0.4.1-alpha.1` 及之后的 0.4.x（含 0.4.1 的预发布与正式版）；`0.4.0-alpha.2` 等其他 0.4 预发布与 `0.5.0` 起仍被拒绝。两包的 `package.json` 与 `package-lock.json`（根 `engines` / `peerDependencies` 同步）一并更新，测试兼容矩阵同步：`test/host-integration.ts` 的 accepted 加入 `0.4.1-alpha.1`，`test/client-runtime-0.2.ts` 的 cordis / schemastery peer 期望加入新范围。**验证范围**：本次只在 semver 判定层面确认 `0.4.1-alpha.1` 可接受，真实 SDK 门禁仍只在 `0.4.0-rc.2` 上运行，未在 `0.4.1-alpha.1` 宿主上实装验证。
+
 ## [0.30.3] - 2027-01-01
 
 ### 新增
