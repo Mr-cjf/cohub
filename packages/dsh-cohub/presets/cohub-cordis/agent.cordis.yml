@@ -168,16 +168,16 @@
     # 内层把全文落盘、外层再裁一次并覆盖 notice 里的 locator —— 原文将不可恢复。
     # 收紧每轮阈值只能在 host 层改 spill-policy 的 maxInlineTokens。
     #
-    # 自动压缩已停用：`auto: false` 让 compaction-basic 不注册任何自动触发
-    # （步骤压力 / 模型切换 / 上下文溢出恢复）。压缩引擎与 command-compact 仍保留，
+    # 自动压缩已启用：`auto: true` 启用 DSH compaction-basic 的自动触发
+    # （步骤边界压力 / 模型切换 / 上下文溢出恢复）。压缩引擎与 command-compact 仍保留，
     # 手动 `/compact`（compactNow）照常可用。
     # 顶层 config 走 BASIC_COMPACT_CONFIG_KEYS 白名单，未知键会抛 unknown key，
     # 使整个 preset 挂载失败；`auto` 是已证实的合法键（宿主 config.auto ?? true）。
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
-        auto: false
-        thresholdRatio: 0.5
+        auto: true
+        thresholdRatio: 0.35
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'

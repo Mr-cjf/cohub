@@ -434,5 +434,62 @@ console.log("===== ⑪ 保留 ID co-orchestrator 被用户团队抢占：纯调�
 }
 
 console.log("");
+// ── ⑫ 团队预设自带 compaction 组（宿主缺 compaction 服务时才注入）───────────
+console.log("===== ⑫ 团队预设 compaction 组（门控方向与 toolSchedule 相反） =====");
+{
+  /** 取顶层 compaction 组行 */
+  const groupOf = (def: any): any => def?.plugins?.find((line: any) => line.id === "compaction");
+  /** 递归收集 id（delegation 是 cordis:group，子行在 config 里） */
+  const rowIds = (lines: any[]): string[] =>
+    lines.flatMap((line) => [line.id, ...(Array.isArray(line.config) ? rowIds(line.config) : [])]);
+
+  const leadOnlyGroup = groupOf(defs1[0]);
+  check("纯调度队长（leadOnly）也注入 compaction 组", leadOnlyGroup !== undefined);
+  check("compaction 组是 cordis:group + isolate {compaction,toolResultPruner}",
+    leadOnlyGroup?.name === "cordis:group" && leadOnlyGroup?.group === true
+    && JSON.stringify(leadOnlyGroup?.isolate) === JSON.stringify({ compaction: true, toolResultPruner: true }));
+  const basic = leadOnlyGroup?.config?.find((line: any) => line.id === "compaction-basic");
+  check("compaction-basic：auto=true / thresholdRatio=0.35 / retainTokens=20000",
+    basic?.name === "@deepseek-ai/dsh-compaction-basic"
+    && basic?.config?.auto === true
+    && basic?.config?.thresholdRatio === 0.35
+    && basic?.config?.retainTokens === 20000);
+  check("compaction 组保留 command-compact 与 tool-result-pruner",
+    leadOnlyGroup?.config?.some((line: any) => line.id === "command-compact" && line.name === "@deepseek-ai/dsh-command-compact") === true
+    && leadOnlyGroup?.config?.some((line: any) => line.id === "tool-result-pruner" && line.name === "@deepseek-ai/dsh-compaction-tool-result-pruner") === true);
+  check("执行型队长 / 用户团队同样注入 compaction 组",
+    groupOf(execSample) !== undefined && groupOf(sample) !== undefined);
+
+  // options.compaction === false（宿主已有 compaction 服务）→ 省略该组
+  const withoutGroup = buildTeamPresetDefs({ teams: [writing] }, undefined, { compaction: false })
+    .find((def: any) => def.id === "cohub-team-writing-user")!;
+  check("options.compaction === false → 省略 compaction 组（子行也一并消失）",
+    groupOf(withoutGroup) === undefined && !rowIds(withoutGroup.plugins).includes("compaction-basic"));
+  check("options.compaction 缺省（未探测 / 离线组装）→ 保留 compaction 组",
+    groupOf(buildTeamPresetDefs({ teams: [writing] })
+      .find((def: any) => def.id === "cohub-team-writing-user")) !== undefined);
+
+  // sync 路径探测：ctx 上有 compaction 服务 → 省略；没有 → 注入
+  const withCompactionReg = makeRegistry();
+  const withCompactionCtx = {
+    reflect: { get: (name: string) => (name === "agentPresets" ? withCompactionReg : name === "compaction" ? { ok: true } : undefined) },
+  };
+  let capturedWithCompaction: any;
+  const origRegisterWith = withCompactionReg.register;
+  withCompactionReg.register = async (def: any) => { capturedWithCompaction = def; return origRegisterWith(def); };
+  await syncTeamPresets(withCompactionCtx, makeLogger(), { teams: [writing] });
+  check("宿主已有 compaction 服务 → 注册的团队预设不含 compaction 组",
+    capturedWithCompaction !== undefined && groupOf(capturedWithCompaction) === undefined);
+
+  const withoutCompactionReg = makeRegistry();
+  let capturedWithoutCompaction: any;
+  const origRegisterWithout = withoutCompactionReg.register;
+  withoutCompactionReg.register = async (def: any) => { capturedWithoutCompaction = def; return origRegisterWithout(def); };
+  await syncTeamPresets(makeCtx(withoutCompactionReg), makeLogger(), { teams: [writing] });
+  check("宿主没有 compaction 服务 → 注册的团队预设含 compaction 组（isolate.compaction=true）",
+    capturedWithoutCompaction !== undefined && groupOf(capturedWithoutCompaction)?.isolate?.compaction === true);
+}
+
+console.log("");
 console.log(`=== team-presets：PASS ${pass}，FAIL ${fail} ===`);
 if (fail > 0) process.exit(1);

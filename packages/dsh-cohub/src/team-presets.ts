@@ -211,6 +211,24 @@ export interface BuildTeamPresetPluginsOptions {
    * 运行时的探测结果由 {@link syncTeamPresets} 显式传入。
    */
   readonly toolSchedule?: boolean;
+  /**
+   * 是否在团队预设里**自带 compaction 组**（`compaction-basic` + `command-compact` +
+   * `tool-result-pruner`）。缺省 undefined = 未探测（测试 / 无 ctx 的离线组装）→ 注入该组；
+   * 仅显式 `false` 才省略。
+   *
+   * 为什么需要注入：DSH 0.4.0-rc.2 Web 部署把 host 层的 `compaction-basic` / `command-compact` /
+   * `tool-result-pruner` 全部 disabled（dsh-web-app/cordis.patch.yml），改由**每个 agent preset
+   * 的 plugins** 提供 —— preset 是唯一来源。宿主那层没有 compaction 服务时，团队主代理如果不
+   * 自带这一组，长会话会顶满 context 而不压缩。
+   *
+   * 何时传 false：宿主**已有** `compaction` 服务（CLI / base 0.4 或旧宿主 host 层仍在生效）→
+   * 再注入一份会变成两个压缩引擎 + 两次 `/compact` 命令注册。判定见
+   * {@link hostHasCompactionService}，由 {@link syncTeamPresets} 探测后显式传入。
+   *
+   * ⚠️ 语义方向与 {@link toolSchedule} **相反**：`toolSchedule` 是「宿主提供该服务 → 挂行」，
+   * 本字段是「宿主**缺**该服务 → 才挂组」，故调用点写作 `!hostHasCompactionService(ctx)`。
+   */
+  readonly compaction?: boolean;
 }
 
 /** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长一律不挂 */
@@ -305,6 +323,39 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
   // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（只读+Web 档位 cohub-subagent-readonly-net
   // 独立挂 tool-web 且 fetch:true），主代理自己不需要联网工具；执行型队长仍保留。
   if (!dispatchOnly) plugins.push({ id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } });
+  // ── 上下文压缩组（宿主没有 compaction 服务时由团队预设自带）─────────────────
+  // 结构与 `presets/co-orchestrator/agent.cordis.yml` 的 compaction 组对齐
+  // （`cordis:group` 的 config 必须是**插件行数组**，见 dsh-agent-preset-registry 的
+  //  entryListProblem：`group === true` 时 config 得是 list of plugin rows，不能是映射）。
+  //   · compaction-basic：auto 自动压缩（步骤边界压力 / 模型切换 / 溢出恢复）+ 保守阈值；
+  //     retainTokens 是 BASIC_COMPACT_CONFIG_KEYS 白名单内的合法键（与 retainRatio 互斥）；
+  //   · command-compact：手动 `/compact`（该插件无 Config schema，故不写 config）；
+  //   · tool-result-pruner：每轮工具结果节流（该插件 CONFIG_KEYS 仅 thresholdChars / headChars / tailChars）。
+  // 只 isolate compaction / toolResultPruner 两个服务，**不隔离 tools**：host 层若已挂
+  // spill-local / spill-policy，这里只换压缩引擎的隔离域，不会形成双层裁剪。
+  // 门控方向：宿主**缺** compaction 服务才注入（0.4.0-rc.2 Web 部署把 host 层三个压缩插件
+  // 全部 disabled，改由每个 preset 的 plugins 提供）；宿主已有服务时不重复注入。
+  if (options.compaction !== false) {
+    plugins.push({
+      id: "compaction",
+      name: "cordis:group",
+      group: true,
+      isolate: { compaction: true, toolResultPruner: true },
+      config: [
+        {
+          id: "compaction-basic",
+          name: "@deepseek-ai/dsh-compaction-basic",
+          config: { auto: true, thresholdRatio: 0.35, retainTokens: 20000 },
+        },
+        { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
+        {
+          id: "tool-result-pruner",
+          name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+          config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+        },
+      ],
+    });
+  }
   plugins.push({ id: "skill-filesystem", name: "@deepseek-ai/dsh-skill-filesystem" });
   return plugins;
 }
@@ -323,6 +374,7 @@ function buildTeamDef(
   roleOverrides: readonly RoleOverride[] = [],
   allTeams: readonly TeamPresetSource[] = [],
   toolSchedule?: boolean,
+  compaction?: boolean,
 ): CohubPresetDef {
   const teamId = typeof team.id === "string" ? team.id.trim() : "";
   const members = cleanMembers(team);
@@ -348,7 +400,7 @@ function buildTeamDef(
     description,
     order,
     plugins: buildTeamPresetPlugins(renderTeamPersona(team, members, lead, snapshot), {
-      leadOnly, dispatchOnly, toolSchedule,
+      leadOnly, dispatchOnly, toolSchedule, compaction,
       // dsh-tool-skill 会拒绝包含无效名称的配置，不能让旧角色名阻断整个预设。
       excludedSkills: leadOnly ? snapshot.names.filter(name => name !== lead && isSkillName(name)) : undefined,
     }),
@@ -371,7 +423,7 @@ function buildTeamDef(
 export function buildTeamPresetDefs(
   config?: TeamPresetConfig,
   logger?: Logger,
-  options: { readonly toolSchedule?: boolean } = {},
+  options: { readonly toolSchedule?: boolean; readonly compaction?: boolean } = {},
 ): CohubPresetDef[] {
   const teams = readList<TeamPresetSource>(config?.teams as never);
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);
@@ -379,6 +431,7 @@ export function buildTeamPresetDefs(
   // 纯调度判定的全量团队快照（用户 ∪ 内置）：判定要按 preset id 反查团队，缺一条就会误判
   const allTeams: readonly TeamPresetSource[] = [...teams, ...BUILTIN_TEAMS];
   const toolSchedule = options.toolSchedule;
+  const compaction = options.compaction;
 
   // ① 用户团队（先算出 id 集合，供 ② 判冲突）
   const userDefs: CohubPresetDef[] = [];
@@ -395,7 +448,7 @@ export function buildTeamPresetDefs(
       continue;
     }
     used.add(id);
-    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule));
+    userDefs.push(buildTeamDef(team, TEAM_PRESET_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule, compaction));
   }
 
   // ② 内置团队（用户优先：id 已被用户占用 → 跳过该条内置团队）
@@ -406,7 +459,7 @@ export function buildTeamPresetDefs(
       logger?.info?.(`cohub: 团队 ${team.id} 已被用户配置的同名团队覆盖（预设 id ${id}），跳过内置版本`);
       continue;
     }
-    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule));
+    builtinDefs.push(buildTeamDef(team, BUILTIN_TEAM_ORDER_BASE + index, customRoles, roleOverrides, allTeams, toolSchedule, compaction));
   }
 
   return [...builtinDefs, ...userDefs];
@@ -470,6 +523,34 @@ function hostHasScheduleService(ctx: any): boolean {
   }
   try {
     const direct = ctx?.schedule;
+    return direct !== undefined && direct !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 宿主是否**已有** `compaction` 服务（`@deepseek-ai/dsh-compaction-basic` 等提供）。
+ *
+ * 用途：团队预设要不要自带 compaction 组（见 {@link BuildTeamPresetPluginsOptions.compaction}）。
+ *   · false（宿主没有该服务，如 0.4.0-rc.2 Web 部署把 host 层压缩插件全部 disabled）
+ *     → 团队预设必须自带这一组，否则长会话不压缩；
+ *   · true（CLI / base 0.4 或旧宿主 host 层仍生效）→ 不注入，避免两个压缩引擎 + 两次 `/compact`。
+ *
+ * 判定以**服务存在**为准（不是 `require.resolve`），与 {@link hostHasScheduleService} 同一策略：
+ * 服务在不在与「这一组有没有用」等价，而包可解析性从**本包** node_modules 出发，反映不了宿主安装。
+ * 走 `reflect.get(name, false)` 非强校验通道：本插件 inject 里没有 compaction，直接读
+ * ctx.compaction 在 cordis proxy 下会抛；拿不到就返回 false。
+ */
+export function hostHasCompactionService(ctx: any): boolean {
+  try {
+    const viaReflect = ctx?.reflect?.get?.("compaction", false);
+    if (viaReflect !== undefined && viaReflect !== null) return true;
+  } catch {
+    /* 老宿主无 reflect：继续走属性直读 */
+  }
+  try {
+    const direct = ctx?.compaction;
     return direct !== undefined && direct !== null;
   } catch {
     return false;
@@ -702,7 +783,12 @@ export async function syncTeamPresets(ctx: any, logger: Logger | undefined, conf
   // 缺包时该行会让宿主 mountPreset 直接 throw → 整份团队 preset broken（不是少 4 个工具）。
   // 探测结果进 def.plugins，也就进指纹：宿主升级 / 换机后插件行变化会自动重建预设。
   const toolSchedule = hostHasScheduleService(ctx);
-  const defs = buildTeamPresetDefs(config, logger, { toolSchedule });
+  // compaction 组的门控（方向与 toolSchedule 相反）：宿主**没有** compaction 服务时必须由团队
+  // 预设自带这一组（0.4.0-rc.2 Web 部署把 host 层压缩插件全部 disabled，改由每个 preset 的
+  // plugins 提供）；宿主已有服务（CLI / base 0.4 或旧宿主 host 层）则不重复注入。
+  // 探测结果同样进 def.plugins → 进指纹：宿主换部署 / 升级后压缩组有无变化会自动重建预设。
+  const compaction = !hostHasCompactionService(ctx);
+  const defs = buildTeamPresetDefs(config, logger, { toolSchedule, compaction });
   const wanted = new Set(defs.map((def) => def.id));
   // 自定义角色表：指纹里的 lead 判定要与 buildTeamDef 用同一份（含 kind）
   const customRoles = readList<TeamPresetCustomRole>(config?.customRoles as never);

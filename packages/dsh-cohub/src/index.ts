@@ -541,7 +541,7 @@ export { ScheduleConfig, ResultBudgetConfig, CustomRole, RoleOverride, Team, Coh
 /** 兼容/测试导出：preset 安装台账与递归复制（实现位于 preset-install.ts） */
 export { copyTree, installShippedPresets, hashTree, removeInstallRecord } from "./preset-install";
 // 测试与维护入口：preset 声明生成 / 幂等写入 profile patch / 活动 profile 解析
-export { applyPresetPatchDeclarations, buildPresetPatchDeclarations, resolveProfilePatchPath, migrateProfilePatchAutoCompaction, disableAutoCompactionInText } from "./preset-install";
+export { applyPresetPatchDeclarations, buildPresetPatchDeclarations, resolveProfilePatchPath, migrateProfilePatchAutoCompaction, disableAutoCompactionInText, enableAutoCompactionInText } from "./preset-install";
 // 测试与维护入口：档位 preset 的运行时注册（正解）/ 卸载 / 定义读取 / YAML 子集解析
 export {
   COHUB_PRESETS_DIR,
@@ -857,7 +857,7 @@ export function apply(ctx: any, config: any) {
   }
 
   // ③b 旧安装的自动压缩迁移（与 installPresets 无关：profile 里的旧 preset 声明由宿主先行加载，
-  //    运行时注册覆盖不掉，必须就地关掉自动压缩）。只改 CoHub 自己随包的 preset 声明块里
+  //    运行时注册覆盖不掉，必须就地打开自动压缩）。只改 CoHub 自己随包的 preset 声明块里
   //    `compaction-basic` 一行的 `auto`，不动任何其它插件行；写盘前留备份，失败只告警。
   try {
     const patchPath = ctx.get?.("profileContext")?.patchPath ?? resolveProfilePatchPath(dshHomePath());
@@ -865,7 +865,7 @@ export function apply(ctx: any, config: any) {
       const migrated = migrateProfilePatchAutoCompaction(patchPath, SHIPPED_PRESETS_DIR, ctx.logger);
       if (migrated.changed.length > 0) {
         ctx.logger?.info?.(
-          "cohub: 已关闭旧 preset 声明里的自动压缩（compaction-basic.auto=false）：" + migrated.changed.join(", ")
+          "cohub: 已开启旧 preset 声明里的自动压缩（compaction-basic.auto=true）：" + migrated.changed.join(", ")
             + (migrated.backup ? "；备份 " + migrated.backup : ""),
         );
       }

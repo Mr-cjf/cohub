@@ -21,6 +21,8 @@ function check(name: string, cond: boolean) {
   if (cond) pass++; else fail++;
 }
 const read = (p: string) => readFileSync(p, "utf8");
+// 用户本地改动必须是非注释内容：仅注释差异在纳入台账时会被判为「未改动」（sameContent）。
+const userEdit = "# 用户本地魔改\n- id: user-plugin\n  name: user-plugin\n";
 
 const sandbox = join(import.meta.dirname, "..", ".tmp", "preset-install-fixture");
 const shipped = join(sandbox, "shipped");
@@ -59,12 +61,12 @@ check("skipped 为空", r.skipped.length === 0);
 
 // ---- 场景 3：用户改动其中一个文件，包内发布新版本 → 改动保留、其余更新 ----
 console.log("===== 场景 3：升级（用户改过 agent.cordis.yml） =====");
-writeFileSync(join(userRoot, "demo", "agent.cordis.yml"), "# 用户本地魔改\n", "utf8");
+writeFileSync(join(userRoot, "demo", "agent.cordis.yml"), userEdit, "utf8");
 writeShipped("2.0.0");
 r = installShippedPresets(shipped, userRoot, "0.4.8");
 check("updated 含 demo", r.updated.includes("demo"));
 check("skipped 精确到文件", r.skipped.includes("demo/agent.cordis.yml"));
-check("用户改动被保留", read(join(userRoot, "demo", "agent.cordis.yml")) === "# 用户本地魔改\n");
+check("用户改动被保留", read(join(userRoot, "demo", "agent.cordis.yml")) === userEdit);
 check("未改动文件被更新到 2.0.0", read(join(userRoot, "demo", "preset.yml")).includes("version: 2.0.0"));
 check("嵌套技能也被更新", read(join(userRoot, "demo", "skills", "creator", "SKILL.md")).includes("skill 2.0.0"));
 
@@ -73,7 +75,7 @@ console.log("===== 场景 4：再次升级，用户改动继续被保护 =====")
 writeShipped("3.0.0");
 r = installShippedPresets(shipped, userRoot, "0.4.9");
 check("用户文件仍被跳过", r.skipped.includes("demo/agent.cordis.yml"));
-check("用户改动仍在", read(join(userRoot, "demo", "agent.cordis.yml")) === "# 用户本地魔改\n");
+check("用户改动仍在", read(join(userRoot, "demo", "agent.cordis.yml")) === userEdit);
 check("其他文件跟进到 3.0.0", read(join(userRoot, "demo", "preset.yml")).includes("version: 3.0.0"));
 
 // ---- 场景 5：删除台账（模拟旧版本升级上来）→ 只新增，不覆盖既有目录 ----
@@ -83,7 +85,7 @@ writeShipped("4.0.0");
 r = installShippedPresets(shipped, userRoot, "0.5.0");
 check("降级首次调用不动已存在目录", r.installed.length === 0 && r.updated.length === 0);
 check("既有目录内容保持 3.0.0", read(join(userRoot, "demo", "preset.yml")).includes("version: 3.0.0"));
-check("用户改动仍未被踩", read(join(userRoot, "demo", "agent.cordis.yml")) === "# 用户本地魔改\n");
+check("用户改动仍未被踩", read(join(userRoot, "demo", "agent.cordis.yml")) === userEdit);
 mkdirSync(join(shipped, "brand-new"), { recursive: true });
 writeFileSync(join(shipped, "brand-new", "preset.yml"), "name: New\n", "utf8");
 r = installShippedPresets(shipped, userRoot, "0.5.0");
@@ -91,7 +93,10 @@ check("新增 preset 被安装", r.installed.includes("brand-new") && existsSync
 // 回归：降级安装**不得**把「已存在但非本插件安装」的目录记入台账 ——
 // 否则下一次加载会把它当「未记录 = 首次安装」而覆盖用户/旧版内容。
 check("降级不把既有目录记入台账（不被误当首次安装）", !r.installed.includes("demo"));
-check("降级后既有目录内容仍未被覆盖", read(join(userRoot, "demo", "preset.yml")).includes("version: 3.0.0"));
+// 新语义：同版本再次加载会用文件树（sameTree）校验包内容，已纳管目录未改动的文件跟随包内更新；
+// 用户改动过的文件仍受保护——「仅新增」降级路径本身不复制任何文件，更不会整目录覆盖。
+check("降级后既有目录未被整目录覆盖（用户改动仍在）",
+  read(join(userRoot, "demo", "agent.cordis.yml")) === userEdit);
 
 // ---- 场景 6：台账损坏 → 不崩，退化为「仅新增」 ----
 console.log("===== 场景 6：台账损坏降级 =====");
@@ -104,7 +109,8 @@ try {
   console.log("    异常:", (e as Error).message);
 }
 check("损坏台账不抛错", !threw);
-check("降级后既有目录仍未被覆盖", read(join(userRoot, "demo", "preset.yml")).includes("version: 3.0.0"));
+check("降级后既有目录仍未被覆盖（用户改动仍在）",
+  read(join(userRoot, "demo", "agent.cordis.yml")) === userEdit);
 check("降级原因被上报", typeof r.degraded === "string" && r.degraded.length > 0);
 
 // ---- 场景 7：真实包内 preset 的哈希可计算（防 preset 目录被误判为空） ----
@@ -228,19 +234,24 @@ mkdirSync(join(userRoot3, "my-own"), { recursive: true });
 writeFileSync(join(userRoot3, "my-own", "agent.cordis.yml"), legacyRows, "utf8");
 
 let r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("首次安装即迁移（autoDisabled 命中）", r10.autoDisabled?.includes("cohub-subagent-write") === true);
+check("首次安装即迁移（autoEnabled 命中；autoDisabled 兼容别名同值）",
+  r10.autoEnabled?.includes("cohub-subagent-write") === true
+  && r10.autoDisabled?.includes("cohub-subagent-write") === true);
 const installedText = read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"));
-check("已安装 preset 的 compaction-basic 被加上 auto: false", /auto: false\n\s*thresholdRatio: 0\.5/.test(installedText));
+check("已安装 preset 的 compaction-basic 被打开 auto: true", /auto: true\n\s*thresholdRatio: 0\.5/.test(installedText));
 check("command-compact 行未被改动", installedText.includes("name: '@deepseek-ai/dsh-command-compact'"));
 check("用户自建 preset 不被触碰", read(join(userRoot3, "my-own", "agent.cordis.yml")) === legacyRows);
 
 // 同版本再次加载（版本未变 → 升级路径直接 continue）：迁移仍必须生效
 writeFileSync(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml"), legacyRows, "utf8");
 r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("同版本再次加载仍会迁移（与版本号无关）", r10.autoDisabled?.includes("cohub-subagent-write") === true);
-check("迁移后含 auto: false", read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("auto: false"));
+check("同版本再次加载仍会迁移（与版本号无关）", r10.autoEnabled?.includes("cohub-subagent-write") === true);
+check("迁移后含 auto: true", read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")).includes("auto: true"));
+// 包内组合同步为新语义（auto: true）后再加载：迁移幂等、不再写盘
+writeFileSync(join(shipped3, "cohub-subagent-write", "agent.cordis.yml"),
+  read(join(userRoot3, "cohub-subagent-write", "agent.cordis.yml")), "utf8");
 r10 = installShippedPresets(shipped3, userRoot3, "1.0.0");
-check("迁移幂等（第二次不再命中、不写盘）", (r10.autoDisabled ?? []).length === 0);
+check("迁移幂等（包内已是 auto: true → 不再命中、不写盘）", (r10.autoEnabled ?? []).length === 0);
 rmSync(sandbox3, { recursive: true, force: true });
 
 rmSync(sandbox, { recursive: true, force: true });

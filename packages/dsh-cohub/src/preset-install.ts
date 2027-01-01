@@ -67,7 +67,15 @@ export interface PresetInstallResult {
   skipped: string[];
   /** 因不再随包发布而被移除的 preset id（孤儿清理） */
   removed: string[];
-  /** 本次被就地关闭自动压缩（compaction-basic.auto=false）的 preset id */
+  /** 本次被就地开启自动压缩（compaction-basic.auto=true）的 preset id */
+  autoEnabled?: string[];
+  /**
+   * 兼容旧字段名：语义与 {@link autoEnabled} 相同（0.30.4 起安装/迁移一律**开启**自动压缩）。
+   * 两个字段写入同一集合，保留它是为了不破坏既有调用方对 `autoDisabled` 的引用。
+   *
+   * @deprecated 请改用 {@link autoEnabled}。该字段现在与 `autoEnabled` 指向同一「已开启」集合，
+   * 名称中的 “Disabled” 已不表示关闭语义，仅为兼容旧调用方保留。
+   */
   autoDisabled?: string[];
   /** 本次从本地组合中移除已退役 workflow / Ralph 插件引用的 preset id */
   retiredReferencesRemoved?: string[];
@@ -117,15 +125,16 @@ function recordPathFor(userRoot: string): string {
 }
 
 /**
- * 规范化文本：去掉行尾空白、整行注释与首尾空行，CRLF→LF。
+ * 规范化文本：去掉行尾空白、首尾空行，CRLF→LF；`stripComments` 为 true 时另去掉整行注释。
+ * 整行注释过滤默认开启（调用方均为 YAML 场景），非 YAML 文本（如 Markdown）必须显式传 false。
  * 与 raw 相等语义上更强的比较（可能更宽松），只用于「纳入台账」这一步的初判。
  */
-function normalizeText(text: string): string {
-  return text
+function normalizeText(text: string, stripComments = true): string {
+  const lines = text
     .replace(/\r\n/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/\s+$/, ""))
-    .filter((line) => !/^\s*#/.test(line))
+    .map((line) => line.replace(/\s+$/, ""));
+  return (stripComments ? lines.filter((line) => !/^\s*#/.test(line)) : lines)
     .join("\n")
     .replace(/^\n+/, "")
     .replace(/\n+$/, "");
@@ -140,9 +149,45 @@ function normalizeText(text: string): string {
  * 不覆盖用户文件）；反之只改注释也会被判为未改动，覆盖率提升。若日后需要精确的 YAML
  * 语义比较，可在本包加入 `yaml` 依赖并把此函数改成解析后 deepEqual。
  */
-function sameContent(a: string, b: string): boolean {
+function sameContent(a: string, b: string, relPath = ""): boolean {
   if (a === b) return true;
-  return normalizeText(a) === normalizeText(b);
+  // 注释过滤只适用于 YAML：Markdown（如 SKILL.md）里以 # 开头的行是标题，不能当注释丢弃。
+  const stripComments = /\.(?:ya?ml)$/i.test(relPath);
+  return normalizeText(a, stripComments) === normalizeText(b, stripComments);
+}
+
+/**
+ * 同版本短路前的安全检查：包内文件树与台账基线一致（上游内容没变），
+ * 且台账记录的文件在本地目录里都还在（没被删）。
+ *
+ * 只校验台账记录的文件：包内多出的文件=台账没有基线的未知文件（可能是用户自定义或
+ * 旧版本未记录的文件），无法证明「未改动」，因此保守跳过升级，与旧行为一致。
+ *
+ * 为什么不能只看版本号：版本号未变并不代表包内 preset 内容没变（热修/同版本补丁可能
+ * 只改 `agent.cordis.yml` 里的 `auto` 开关）。任一条件不满足就必须走逐文件升级比对，
+ * 否则老安装永远收不到包内的后续修复。
+ */
+function sameTree(src: string, dst: string, known: PresetInstallEntry): boolean {
+  const srcHashes = hashTree(src);
+  for (const rel of Object.keys(known.files)) {
+    const knownHash = known.files[rel];
+    const installedPath = join(dst, ...rel.split("/"));
+    if (!existsSync(installedPath)) return false;
+    if (srcHashes[rel] === knownHash) continue;
+    // 台账哈希与包内不同：可能是上游有更新（热修 → 必须走逐文件升级），也可能只是
+    // adoptExistingPreset 记录的用户本地哈希（与包内仅注释/空白差异，例如用户加了注释）。
+    // 只有「本地当前哈希仍等于台账基线（用户没再改）」且「与包内语义等价」时才允许短路；
+    // 否则返回 false 交给逐文件升级逻辑，包内热修不会漏装。
+    try {
+      const installed = readFileSync(installedPath);
+      if (hashContent(installed) !== knownHash) return false;
+      const shippedText = readFileSync(join(src, ...rel.split("/")), "utf8");
+      if (!sameContent(shippedText, installed.toString("utf8"), rel)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -171,11 +216,7 @@ function adoptExistingPreset(id: string, src: string, dst: string, version: stri
     try {
       const shippedText = readFileSync(join(src, ...rel.split("/")), "utf8");
       const installedText = readFileSync(join(dst, ...rel.split("/")), "utf8");
-      const same = sameContent(shippedText, installedText) || (rel === PRESET_COMPOSITION && sameContent(
-        disableAutoCompactionInText(shippedText).text,
-        disableAutoCompactionInText(installedText).text,
-      ));
-      if (same) {
+      if (sameContent(shippedText, installedText, rel)) {
         imported[rel] = currentHash;
         matching += 1;
       }
@@ -316,7 +357,9 @@ export function installShippedPresets(
       }
     }
     result.retiredReferencesRemoved = migrateInstalledPresetRetiredReferences(userRoot, record, logger);
-    result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
+    const autoEnabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
+    result.autoEnabled = autoEnabled;
+    result.autoDisabled = autoEnabled; // 兼容旧字段名（同一集合）
     writeRecordSafe(userRoot, record, logger);
     return result;
   }
@@ -352,16 +395,26 @@ export function installShippedPresets(
         continue;
       }
 
-      // 已记录且版本未变：无需动作
-      if (known.version === version) continue;
+      // 已记录、版本未变且包内树与台账/本地一致：无需动作。
+      // 版本号相同不代表包内 preset 内容相同，必须再比一次文件树才敢短路。
+      if (known.version === version && sameTree(src, dst, known)) continue;
 
       // 版本升级：逐文件比对，只覆盖未被用户改动的文件
       const srcHashes = hashTree(src);
       const currentHashes = hashTree(dst);
+      // 同步台账（跳过用户改动的文件：其台账哈希保持旧值，下次升级仍会被识别为用户改动）
+      const nextFiles: Record<string, string> = { ...known.files };
       const toCopy: string[] = [];
       for (const [rel, hash] of Object.entries(srcHashes)) {
         const current = currentHashes[rel];
         const recorded = known.files[rel];
+        // 本地内容已经与包内一致：不必再复制。台账缺基线 / 基线过期时顺手对齐，
+        // 否则该文件会被永久当成「本地改动」而每次启动都跳过 + 告警（例如旧安装的
+        // 组合经迁移后 auto 已与包内相同，但台账里还没有它的基线）。
+        if (current === hash) {
+          if (recorded !== hash) nextFiles[rel] = hash;
+          continue;
+        }
         // 自定义组合可能只通过其他文件认领，台账没有它的基线。保护这类组合的本地内容。
         if (current !== undefined && current !== recorded && (recorded !== undefined || rel === PRESET_COMPOSITION)) {
           result.skipped.push(id + "/" + rel);
@@ -378,8 +431,6 @@ export function installShippedPresets(
         result.updated.push(id);
         logger?.info?.(`cohub: updated agent preset ${id} (${toCopy.length} file(s)) from ${known.version} to ${version}`);
       }
-      // 同步台账（跳过用户改动的文件：其台账哈希保持旧值，下次升级仍会被识别为用户改动）
-      const nextFiles: Record<string, string> = { ...known.files };
       for (const rel of toCopy) nextFiles[rel] = srcHashes[rel];
       // 包内被删除的文件：从台账移除（不删用户目录里的文件，保守）
       for (const rel of Object.keys(nextFiles)) {
@@ -411,7 +462,9 @@ export function installShippedPresets(
   }
 
   result.retiredReferencesRemoved = migrateInstalledPresetRetiredReferences(userRoot, record, logger);
-  result.autoDisabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
+  const autoEnabled = migrateInstalledPresetAutoCompaction(userRoot, record, logger);
+  result.autoEnabled = autoEnabled;
+  result.autoDisabled = autoEnabled; // 兼容旧字段名（同一集合）
   writeRecordSafe(userRoot, record, logger);
   return result;
 }
@@ -478,10 +531,19 @@ function isBlock(field: YamlField | undefined): field is YamlField {
 }
 
 const COMPACTION_BASIC_NAME = "@deepseek-ai/dsh-compaction-basic";
-const OLD_AUTO_VALUE = /^(?:true|null|~)?$/i;
+/**
+ * 「尚未显式开启」的旧 `auto` 值：false / 显式空值（null、~、省略）。
+ * 开启方向（安装与迁移的目标）只改写这些值；已是 `true` 时原地不动（幂等）。
+ * ⚠️ 不要把它改回匹配 true：那会让「已是 true」被当成可改写的旧值。
+ */
+const OLD_AUTO_VALUE = /^(?:false|null|~)?$/i;
+/** 「尚未显式关闭」的旧 `auto` 值（关闭方向，仅保留的 disableAutoCompactionInText 使用）。 */
+const OLD_AUTO_ON_VALUE = /^(?:true|null|~)?$/i;
 
 /** 仅识别旧组合会写出的单行平面配置。未知语法保持原样。 */
-function rewriteFlowConfig(line: string): string {
+function rewriteFlowConfig(line: string, enable: boolean): string {
+  const target = enable ? "true" : "false";
+  const legacyValue = enable ? OLD_AUTO_VALUE : OLD_AUTO_ON_VALUE;
   const flow = /^(.*?\{)(.*)(\}[ \t]*(?:#.*)?\r?)$/.exec(line);
   if (!flow) return line;
   const body = flow[2]!;
@@ -509,7 +571,7 @@ function rewriteFlowConfig(line: string): string {
   }
   if (quote || stack.length > 0) return line;
   if (body.slice(fieldStart).trim() !== "") fields.push({ start: fieldStart, end: body.length });
-  let auto: { start: number; end: number } | undefined;
+  let autoField: { start: number; end: number } | undefined;
   for (const field of fields) {
     const text = body.slice(field.start, field.end);
     const match = /^([ \t]*)([\w-]+|'[\w-]+'|"[\w-]+")[ \t]*:[ \t]*/.exec(text);
@@ -546,16 +608,26 @@ function rewriteFlowConfig(line: string): string {
       if (!balanced || nestedQuote) return line;
     } else if (!/^[^,\[\]{}'"#]*$/.test(value)) return line;
     if (!/^(['"]?)auto\1$/.test(match[2]!)) continue;
-    if (auto || !OLD_AUTO_VALUE.test(value)) return line;
-    auto = { start: valueStart, end: valueStart + value.length };
+    if (autoField || !legacyValue.test(value)) return line;
+    autoField = { start: valueStart, end: valueStart + value.length };
   }
-  if (auto) return flow[1] + body.slice(0, auto.start) + "false" + body.slice(auto.end) + flow[3];
+  if (autoField) return flow[1] + body.slice(0, autoField.start) + target + body.slice(autoField.end) + flow[3];
   const trimmed = body.trimEnd();
   const separator = trimmed === "" ? " " : trimmed.endsWith(",") ? " " : ", ";
-  return flow[1] + trimmed + separator + "auto: false" + (body.slice(trimmed.length) || " ") + flow[3];
+  return flow[1] + trimmed + separator + `auto: ${target}` + (body.slice(trimmed.length) || " ") + flow[3];
 }
 
-function setManualCompaction(lines: string[], rows: LineRange): boolean {
+/**
+ * 改写 CoHub 编排里 `compaction-basic` 的 `auto` 开关。
+ *
+ * `enable` 默认 true（安装与迁移一律**开启**自动压缩，写入 `auto: true`）；
+ * `enable=false` 写入 `auto: false`，仅供保留的 disableAutoCompactionInText 兼容导出使用，
+ * install 路径已不再调用。已是目标值 → 返回 false（幂等）；只改 `auto` 键，其它配置与注释保留。
+ */
+function setAutoCompaction(lines: string[], rows: LineRange, enable = true): boolean {
+  const target = enable ? "true" : "false";
+  const legacyValue = enable ? OLD_AUTO_VALUE : OLD_AUTO_ON_VALUE;
+  const legacyPattern = enable ? "false|null|~" : "true|null|~";
   const group = childRanges(lines, rows).find((row) =>
     scalar(findField(lines, row, "id")) === "compaction"
     && scalar(findField(lines, row, "name")) === "cordis:group"
@@ -571,23 +643,24 @@ function setManualCompaction(lines: string[], rows: LineRange): boolean {
   const name = findField(lines, engine, "name")!;
   const eol = lines[(config ?? name).line]!.endsWith("\r") ? "\r" : "";
   if (!config) {
-    lines.splice(name.line + 1, 0, `${" ".repeat(name.indent)}config:${eol}`, `${" ".repeat(name.indent + 2)}auto: false${eol}`);
+    lines.splice(name.line + 1, 0, `${" ".repeat(name.indent)}config:${eol}`, `${" ".repeat(name.indent + 2)}auto: ${target}${eol}`);
     return true;
   }
   if (config.value !== "" && !config.value.startsWith("#")) {
     const original = lines[config.line]!;
-    const patched = rewriteFlowConfig(original);
+    const patched = rewriteFlowConfig(original, enable);
     if (patched === original) return false;
     lines[config.line] = patched;
     return true;
   }
-  const auto = config.start < config.end ? findField(lines, config, "auto", false) : undefined;
-  if (auto) {
-    if (!OLD_AUTO_VALUE.test(scalar(auto) ?? "") || childRanges(lines, auto).length > 0) return false;
-    const line = lines[auto.line]!;
-    lines[auto.line] = line.replace(/(:[ \t]*)(?:true|null|~)?(?=[ \t]*(?:#|\r?$))/i, (_, prefix) =>
-      `${prefix.trimEnd() === prefix ? prefix + " " : prefix}false${auto.value.startsWith("#") ? " " : ""}`);
-    return lines[auto.line] !== line;
+  const autoField = config.start < config.end ? findField(lines, config, "auto", false) : undefined;
+  if (autoField) {
+    if (!legacyValue.test(scalar(autoField) ?? "") || childRanges(lines, autoField).length > 0) return false;
+    const line = lines[autoField.line]!;
+    const valuePattern = new RegExp(`(:[ \\t]*)(?:${legacyPattern})?(?=[ \\t]*(?:#|\\r?$))`, "i");
+    lines[autoField.line] = line.replace(valuePattern, (_, prefix: string) =>
+      `${prefix.trimEnd() === prefix ? prefix + " " : prefix}${target}${autoField.value.startsWith("#") ? " " : ""}`);
+    return lines[autoField.line] !== line;
   }
   const children = childRanges(lines, config);
   const first = children[0];
@@ -595,14 +668,31 @@ function setManualCompaction(lines: string[], rows: LineRange): boolean {
   const indent = first ? indentOf(lines[first.start]!) : config.indent + 2;
   // 紧跟 config: header 插入，避免块标量正文（如 message: | 下缩进的 # 字面量）
   // 影响插入位置，也保证后续再次迁移时插入点稳定（幂等）。
-  lines.splice(config.start, 0, `${" ".repeat(indent)}auto: false${eol}`);
+  lines.splice(config.start, 0, `${" ".repeat(indent)}auto: ${target}${eol}`);
   return true;
 }
 
-/** 仅改 CoHub 编排中的自动压缩开关，保留已写入的其它配置和注释。 */
+/**
+ * 仅改 CoHub 编排中的自动压缩开关为关闭（`auto: false`），保留已写入的其它配置和注释。
+ *
+ * 保留导出仅为兼容旧工具 / 测试；**install 路径不再调用它**（0.30.4 起安装与迁移一律
+ * 开启自动压缩，见 {@link enableAutoCompactionInText}）。
+ */
 export function disableAutoCompactionInText(text: string): { text: string; changed: boolean } {
+  return rewriteCompactionAuto(text, false);
+}
+
+/**
+ * 打开 CoHub 编排里的自动压缩开关（`compaction-basic.auto: true`），保留其它配置与注释。
+ * 已是 `auto: true` 时 `changed: false`（幂等）；旧值为 `false` / 空时改写为 `true`。
+ */
+export function enableAutoCompactionInText(text: string): { text: string; changed: boolean } {
+  return rewriteCompactionAuto(text, true);
+}
+
+function rewriteCompactionAuto(text: string, enable: boolean): { text: string; changed: boolean } {
   const lines = text.split("\n");
-  const changed = setManualCompaction(lines, { start: 0, end: lines.length });
+  const changed = setAutoCompaction(lines, { start: 0, end: lines.length }, enable);
   return { text: changed ? lines.join("\n") : text, changed };
 }
 
@@ -789,7 +879,10 @@ function writeMigration(file: string, original: string, next: string): void {
   }
 }
 
-/** 每次安装检查都执行，迁移本身不受台账版本号影响。 */
+/**
+ * 每次安装检查都执行，迁移本身不受台账版本号影响。
+ * 目标语义：把旧安装里被强制关闭的自动压缩**重新打开**（`compaction-basic.auto: true`），幂等。
+ */
 function migrateInstalledPresetAutoCompaction(userRoot: string, record: InstallRecord, logger?: any): string[] {
   const changed: string[] = [];
   for (const [id, entry] of Object.entries(record.presets)) {
@@ -798,7 +891,7 @@ function migrateInstalledPresetAutoCompaction(userRoot: string, record: InstallR
     try {
       if (!existsSync(file) || !lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) continue;
       const original = readFileSync(file, "utf8");
-      const patched = disableAutoCompactionInText(original);
+      const patched = enableAutoCompactionInText(original);
       if (!patched.changed) continue;
       const tracked = entry.files[PRESET_COMPOSITION] === hashContent(original);
       writeMigration(file, original, patched.text);
@@ -806,7 +899,7 @@ function migrateInstalledPresetAutoCompaction(userRoot: string, record: InstallR
       if (tracked) entry.files[PRESET_COMPOSITION] = hashContent(patched.text);
       changed.push(id);
     } catch (error) {
-      logger?.warn?.(`cohub: 关闭 preset "${id}" 的自动压缩失败（下次启动会重试）`, error);
+      logger?.warn?.(`cohub: 开启 preset "${id}" 的自动压缩失败（下次启动会重试）`, error);
     }
   }
   return changed;
@@ -1097,7 +1190,7 @@ export function resolveProfilePatchPath(
 export interface ProfilePatchAutoCompactionResult {
   /** 目标 patch 文件 */
   patchPath: string;
-  /** 本次被关闭自动压缩的 preset id（只含 CoHub 随包 preset） */
+  /** 本次被开启自动压缩的 preset id（只含 CoHub 随包 preset） */
   changed: string[];
   /** 写盘前生成的备份文件（仅在实际写盘时产生） */
   backup?: string;
@@ -1107,14 +1200,14 @@ export interface ProfilePatchAutoCompactionResult {
 
 /**
  * 旧安装 profile 的自动压缩迁移：把 `cordis.patch.yml` 里 **CoHub 随包 preset** 的
- * `- insert:` 声明块中的 `compaction-basic` 行加上 `auto: false`。
+ * `- insert:` 声明块中的 `compaction-basic` 行改成 `auto: true`（开启自动压缩）。
  *
  * 为什么需要：0.13.12 之前写入的 preset 声明由宿主 Loader 先行加载，运行时注册覆盖不掉；
  * `applyPresetPatchDeclarations` 对已存在且内容不同的声明一律保留用户版本（冲突告警），
- * 因此旧声明里的自动压缩会一直生效。这里只做**最小**改动（那一行的 `auto` 键），
+ * 因此旧声明里被强制写入的 `auto: false` 会一直生效。这里只做**最小**改动（那一行的 `auto` 键），
  * 不重排、不改其它插件行、不碰非 CoHub preset 的声明块。
  *
- * 幂等：已是 `auto: false` 时不写盘、不产生备份。
+ * 幂等：已是 `auto: true` 时不写盘、不产生备份。
  */
 export function migrateProfilePatchAutoCompaction(
   patchPath: string,
@@ -1164,7 +1257,7 @@ export function migrateProfilePatchAutoCompaction(
   // 逆序改写，避免补行后前方声明的范围漂移。
   const changed = new Set<string>();
   for (const { id, plugins } of declarations.reverse()) {
-    if (setManualCompaction(lines, plugins)) changed.add(id);
+    if (setAutoCompaction(lines, plugins)) changed.add(id);
   }
   if (changed.size === 0) return result;
 

@@ -2,6 +2,19 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.30.7] - 2027-01-01
+
+### 修复
+
+- **恢复七个随包预设的自动压缩。** `presets/*/agent.cordis.yml` 的 `compaction-basic` 改为开启自动压缩（`auto: true` / `thresholdRatio: 0.35`，原为关闭 + 阈值 0.5）：会话达到阈值时由 DSH 自动压缩，不再只依赖手动 `/compact`。
+- **团队预设注入 `compaction` 组（含门控）。** `src/team-presets.ts` 为生成的团队预设加入 `compaction` 组——`compaction-basic`（`auto: true`、`thresholdRatio: 0.35`、`retainTokens: 20000`）+ `command-compact` + `tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`），`isolate` 含 `compaction: true` 与 `toolResultPruner: true`；宿主已有 compaction 服务时由 `hostHasCompactionService` 门控省略整组，避免与宿主实例重名。
+
+### 变更
+
+- **迁移/安装逻辑反转：改为开启自动压缩。** `enableAutoCompactionInText` 负责把 `compaction-basic` 的 `auto` 打开；`disableAutoCompactionInText` 保留导出但安装流程不再调用；`migrateInstalledPresetAutoCompaction` 迁移旧 preset 时开启 `auto`（结果字段 `autoEnabled`，`autoDisabled` 保留为兼容别名）；`migrateProfilePatchAutoCompaction` 改用 `setAutoCompaction` 开启；`adoptExistingPreset` 改用 `sameContent` 判断内容是否一致。
+- **安装短路改为按内容比较。** `version-equal` 由「台账版本等于包版本即跳过」改为 `known.version === version && sameTree(src, dst, known)`：同版本但目录内容不一致时不再跳过。
+- 测试与文档同步：README、`editing-cordis-compositions` 技能、`docs/minimal-mode-analysis.md`、`docs/dsh-home-setup.md`（含附录 A 自检脚本）改为「自动压缩已启用（`auto: true` / `thresholdRatio: 0.35`）」口径；测试断言同步为 `auto: true` 及对应的迁移/安装/团队预设回归。
+
 ## [0.30.6] - 2027-01-01
 
 ### 变更

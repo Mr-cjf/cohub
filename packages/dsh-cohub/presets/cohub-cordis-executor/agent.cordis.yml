@@ -51,7 +51,7 @@
 - id: tool-skill
   name: '@deepseek-ai/dsh-tool-skill'
 
-# ── 上下文压缩：只允许手动 /compact ─────────────────────────────────────────
+# ── 上下文压缩：自动压缩已启用（自动触发）+ 手动 /compact ─────────────────────
 - id: compaction
   name: cordis:group
   group: true
@@ -62,8 +62,8 @@
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
       config:
-        auto: false
-        thresholdRatio: 0.5
+        auto: true
+        thresholdRatio: 0.35
 
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'

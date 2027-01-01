@@ -37,7 +37,7 @@
 
 ## 6. 第二波优化（已完成）
 - 删除 tool-ralph（低频委派工具）✅
-- compaction（自动压缩）❌ 已移除：用户决定不需要自动压缩，长会话不做摘要/压缩
+- compaction（自动压缩）❌ 当时已移除：用户决定不需要自动压缩，长会话不做摘要/压缩（**2027-01-01 勘误，v0.30.4**：已恢复自动压缩，随包 7 个预设的 `compaction-basic` 改为 `auto: true`、`thresholdRatio: 0.35`，团队预设同时注入 `compaction` 组）
 - 新增 tokenMeter 测量点（src/index.ts，inject 加 sessionProjections，监听 session/event 输出 contextBreakdown 诊断日志）✅
 - maxParallelSubCalls ❌ 未落地：审查发现全局副作用（影响所有 agent）+ 可能被后置 patch 覆盖失效 + YAGNI，且追加时引入 YAML 缩进错误（P0），已删除该覆盖，保留默认 10。
 
@@ -208,5 +208,4 @@ v0.3.0 解决上述两个问题，并尝试一个**已回退**的"运行时 rest
 - `delegation-subagents` group 已含 subagent-control / list-agents / ralph——DSH 后续若新增 spawn 后端（如 codex / claude-code 子代理 provider），preset 需对应补 disabled 块（参考 `presets/cohub-standard/agent.cordis.yml` 内已 disabled 的 `subagent-codex` / `subagent-claude-code` 写法）。
 - cohub-standard preset 暂未接 cohub settings 卡片「preset mode」开关——若用户想 GUI 切换预设，可补 `installAgentPresets` 之外的安装入口。
 - 物理隔离（推理型代理 ctx 无 node:fs）仍属 DSH 主仓改造范畴，本包未尝试——v0.3.0 不再假装 restrict 能接近该效果。
-
 

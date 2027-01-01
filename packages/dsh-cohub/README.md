@@ -15,15 +15,15 @@ DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中�
 
 每次派发的返回（含失败、reject 与后台结果）都附一段**路由回执**：从子会话自身的请求头实测真实生效的 `provider` / `model` / `reasoningEffort` / `maxTokens`，与预选值对照后标 `selected`（预选即实际）、`confirmed`（有实测证据）或 `unconfirmed`（未捕获到证据）。未捕获时只写「实际路由未确认」，不会推断「请求未发出」；后台任务在 `job_output` 读回的结果正文里同样带着这段回执。
 
-## 手动整理会话上下文
+## 自动压缩与上下文整理
 
-**v0.21.0 升级（破坏性变更）**。CoHub 移除了步骤边界的自动预算压缩及外部 provider 压缩提示词的自动注入，旧 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置已失效，可以删除。随包六个预设均将 `compaction-basic` 的 `auto` 设为 `false`。
+**自动压缩已启用（v0.30.4 起）**。CoHub 不再关闭随包预设的自动压缩：七个预设均把 `compaction-basic` 的 `auto` 设为 `true`、`thresholdRatio` 设为 `0.35`，会话上下文达到阈值时由 DSH 自动压缩；团队预设同时注入 `compaction` 组（`compaction-basic` + `command-compact` + `tool-result-pruner`），宿主已提供 compaction 服务时省略该组。v0.21.0 移除的 `delegationContextBudget.autoCompact` 和 `delegationContextBudget.maxModelRequests` 配置仍已失效，可以删除；CoHub 自有的步骤边界预算压缩与外部 provider 压缩提示词注入不会恢复。
 
 **上下文容量门控已移除**。`delegationContextBudget` 配置（`enabled` / `capTokens`）不再生效，整个键可以删除；达到或超过 250K tokens 时 CoHub 不再拦截委派，也不再提示执行 `/compact`。
 
-升级后，CoHub 加载时会迁移当前 profile 的旧 CoHub 预设声明，只修改对应的 `auto` 字段，并在有改动时备份 `cordis.patch.yml`。由于宿主先加载 profile 配置，写盘迁移完成后需重新加载 profile，随后新建会话使用更新后的预设。开启 `installPresets` 时，安装程序也会更新由 CoHub 管理的预设目录副本。
+升级后，CoHub 加载时会迁移当前 profile 的旧 CoHub 预设声明，只修改对应的 `auto` 字段（改为开启），并在有改动时备份 `cordis.patch.yml`。由于宿主先加载 profile 配置，写盘迁移完成后需重新加载 profile，随后新建会话使用更新后的预设。开启 `installPresets` 时，安装程序也会更新由 CoHub 管理的预设目录副本。
 
-长会话需要整理时，在当前会话输入并执行宿主的 `/compact`，也可以带上工作目标、进度和下一步在新会话接续。CoHub 不按会话上下文规模限制委派：超过 250K tokens 仍可单发或批量派发。
+需要立刻整理会话上下文时，仍可在当前会话输入并执行宿主的 `/compact`，也可以带上工作目标、进度和下一步在新会话接续。CoHub 不按会话上下文规模限制委派：超过 250K tokens 仍可单发或批量派发。
 
 可通过 `nativeTakeover.compactConfirm: true` 启用会话标题栏的「上下文整理」入口。打开后可查看最近一次报告的上下文压力（含缓存命中）和已配置的阈值，并按当前 provider 支持的方式手动处理。也可以选择「生成交接后新会话」，先预览或填写交接稿，再确认创建新会话并带入草稿。开关配置与生效时机见[后台控制面与原生接管开关](#后台控制面与原生接管开关)。
 

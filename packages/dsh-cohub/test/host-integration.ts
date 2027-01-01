@@ -659,7 +659,8 @@ async function registerParentAgent(root: any, id: string) {
 
   const shipped = buildPresetPatchDeclarations(join(process.cwd(), "presets"))[0]!.text;
   const unrelated = "\n- insert:\n    - id: user-compaction\n      name: '@deepseek-ai/dsh-compaction-basic'\n      config: { auto: true }\n";
-  const legacy = shipped.replace(/^( +)auto: false$/m, "$1auto: true");
+  // 旧安装（0.30.3 及之前）被就地写成 auto: false；宿主启动迁移负责打开成 auto: true。
+  const legacy = shipped.replace(/^( +)auto: true$/m, "$1auto: false");
   if (legacy === shipped) throw new Error("宿主迁移夹具缺少 compaction-basic.auto 配置行");
   writeFileSync(patchPath, legacy + unrelated);
   const otherProfileDir = join(home, "profiles", "other-fixture");
