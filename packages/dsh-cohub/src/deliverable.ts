@@ -5,6 +5,11 @@
 // 父代理不必「找文件」：回执（delegate / delegate_batch / 控制表 settle）里带结构化字段
 // `deliverable { path, bytes, exists }`，直接按路径 read 即可。
 //
+// 分片协议（0.31.5，避免单次模型输出打满 maxTokens）：提示词要求子代理把长内容分多次写到同目录的
+//   <workspace>/.cohub/deliverables/<taskId 消毒>#<attempt>.part-01.md、…-02.md …
+// 运行时收尾用 collectDeliverableParts 按编号（数字升序）拼接成完整正文写入固定交付文件——
+// 有分片时交付文件正文 = 分片拼接文本（不被最终回复的摘要覆盖），无分片才用最终回复 rawText。
+//
 // 纪律（与 review-index.ts / result-budget.ts 同风格）：
 //   · fail-soft：写失败绝不抛错、绝不改任务终态 —— 返回 exists:false + error，并调 onWarn；
 //   · 原子写：mkdir -p → <path>.tmp-<pid>-<ts> → rename（不留半写文件）；
@@ -14,7 +19,7 @@
 //   · 头部是 HTML 注释块（人读可见、Markdown 渲染不显示），带 taskId / skill / attempt /
 //     stopReason / truncated / status / writtenAt / promptDigest。
 import { createHash } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { dshHomePath } from "@deepseek-ai/dsh-home-paths";
 
@@ -72,6 +77,117 @@ export function normalizeDeliverableAttempt(attempt: unknown): number {
 /** 交付文件名：`<消毒 taskId>#<attempt>.md`（不含任何路径分隔符） */
 export function deliverableFileName(taskId: unknown, attempt: unknown): string {
   return sanitizeDeliverableTaskId(taskId) + "#" + normalizeDeliverableAttempt(attempt) + ".md";
+}
+
+/** 分片拼接分隔符（collectDeliverableParts 按编号拼接时使用；写在两片之间） */
+export const DELIVERABLE_PART_SEPARATOR = "\n\n";
+
+/** 分片序号归一：恒为 ≥ 1 的整数（非法值回退 1） */
+function normalizePartIndex(part: unknown): number {
+  const n = typeof part === "number" ? part : Number(part);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.trunc(n);
+}
+
+/**
+ * 分片文件名：`<消毒 taskId>#<attempt>.part-<NN>.md`（NN 至少两位，多位数按数字排序；不含路径分隔符）。
+ * 与交付文件同目录（deliverablePathFor 的目录）。
+ */
+export function deliverablePartFileName(taskId: unknown, attempt: unknown, part: unknown): string {
+  return deliverablePartPrefix(taskId, attempt) + String(normalizePartIndex(part)).padStart(2, "0") + ".md";
+}
+
+/** 分片文件名前缀：`<消毒 taskId>#<attempt>.part-`（收集函数只认这个前缀的自有分片） */
+export function deliverablePartPrefix(taskId: unknown, attempt: unknown): string {
+  return sanitizeDeliverableTaskId(taskId) + "#" + normalizeDeliverableAttempt(attempt) + ".part-";
+}
+
+/** 单个分片的结构化信息 */
+export interface DeliverablePartInfo {
+  /** 分片编号（1 起，按数字排序） */
+  index: number;
+  /** 分片文件名（含 .md） */
+  name: string;
+  /** 分片绝对路径 */
+  path: string;
+  /** 分片 UTF-8 原文 */
+  text: string;
+  /** 分片 UTF-8 字节数 */
+  bytes: number;
+}
+
+/** 分片收集结果（collectDeliverableParts 的返回值） */
+export interface DeliverablePartsResult {
+  /** 按编号数字升序的分片列表（读取失败的分片被跳过） */
+  parts: DeliverablePartInfo[];
+  /** 分片拼接文本（DELIVERABLE_PART_SEPARATOR 连接）；无分片为空串 */
+  text: string;
+  /** 是否至少收集到一个分片 */
+  exists: boolean;
+  /** 分片所在目录（= 固定交付文件同目录） */
+  directory: string;
+}
+
+/** 正则转义（前缀里可能含 `.` `-` 等元字符） */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 收集并拼接交付文件分片（fail-soft，绝不抛错）：
+ *   · 只看固定交付文件同目录、匹配自有前缀 `<消毒 taskId>#<attempt>.part-<编号>.md` 的分片文件；
+ *   · 编号必须为正整数，按数字升序排序（part-09 在 part-10 之前，part-100 在最后）；
+ *   · 同号（part-01 与 part-1 并存）按文件名稳定只取其一；
+ *   · 其它 taskId / attempt 的分片、主交付文件、非 .md、非法编号一律忽略；
+ *   · 文件之间用 DELIVERABLE_PART_SEPARATOR（"\n\n"）连接，逐字保留各分片内容（不裁剪）。
+ */
+export function collectDeliverableParts(
+  workspace: string | null | undefined,
+  taskId: unknown,
+  attempt: unknown,
+): DeliverablePartsResult {
+  const location = deliverablePathFor(workspace, taskId, attempt);
+  const directory = dirname(location.path);
+  const empty: DeliverablePartsResult = { parts: [], text: "", exists: false, directory };
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch {
+    return empty;
+  }
+  const pattern = new RegExp("^" + escapeRegExp(deliverablePartPrefix(taskId, attempt)) + "(\\d+)\\.md$");
+  const entries: Array<{ index: number; name: string }> = [];
+  for (const name of names) {
+    const matched = pattern.exec(name);
+    if (matched === null) continue;
+    const index = Number(matched[1]);
+    if (!Number.isSafeInteger(index) || index < 1) continue;
+    entries.push({ index, name });
+  }
+  entries.sort((a, b) => (a.index - b.index) || (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)));
+  const parts: DeliverablePartInfo[] = [];
+  const seen = new Set<number>();
+  for (const entry of entries) {
+    if (seen.has(entry.index)) continue;
+    seen.add(entry.index);
+    const partPath = join(directory, entry.name);
+    try {
+      const text = readFileSync(partPath, "utf8");
+      parts.push({
+        index: entry.index,
+        name: entry.name,
+        path: partPath,
+        text,
+        bytes: Buffer.byteLength(text, "utf8"),
+      });
+    } catch { /* 单个分片读取失败：跳过该片，不阻断其它分片 */ }
+  }
+  return {
+    parts,
+    text: parts.map((part) => part.text).join(DELIVERABLE_PART_SEPARATOR),
+    exists: parts.length > 0,
+    directory,
+  };
 }
 
 /**
@@ -150,6 +266,11 @@ export interface WriteDeliverableOptions {
   promptDigest?: string;
   /** 可注入的写入时刻（默认 now；测试用） */
   writtenAt?: string | Date;
+  /**
+   * 兜底出口用：目标交付文件已存在时**保留原文件**（不用裁剪后的 result/detail 覆盖已有完整正文），
+   * 返回既有文件的字节数（exists:true）。缺省 false = 旧行为（同路径补写覆盖）。
+   */
+  keepIfExists?: boolean;
   /** 写失败提示通道（不传则静默；绝不抛错） */
   onWarn?: (message: string) => void;
 }
@@ -172,6 +293,13 @@ export function writeDeliverable(opts: WriteDeliverableOptions): DeliverableInfo
     ...(location.degraded ? { degraded: true } : {}),
   };
   try {
+    // 兜底出口（取消 / 超时 / 启动失败等）保护：已有交付文件不被裁剪后的文本覆盖。
+    if (opts.keepIfExists === true) {
+      try {
+        const existing = statSync(location.path);
+        if (existing.isFile()) return { ...base, bytes: existing.size, exists: true };
+      } catch { /* 不存在 / 不可读 → 照常写入 */ }
+    }
     const writtenAt = opts.writtenAt instanceof Date
       ? opts.writtenAt.toISOString()
       : (typeof opts.writtenAt === "string" && opts.writtenAt.length > 0 ? opts.writtenAt : new Date().toISOString());
@@ -206,6 +334,35 @@ export function writeDeliverable(opts: WriteDeliverableOptions): DeliverableInfo
 export function deliverablePromptDigest(content: unknown): string | undefined {
   if (typeof content !== "string" || content.length === 0) return undefined;
   return createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+}
+
+/** 分段写入协议提示词段的入参（workspace / taskId / attempt 与固定交付文件同一口径） */
+export interface DeliverableChunkProtocolInput {
+  workspace?: string | null;
+  taskId: unknown;
+  attempt: unknown;
+}
+
+/**
+ * 「固定交付文件与分段写入协议」提示词段（接在任务书之后）：
+ *   · 给出本次固定交付文件绝对路径 + 分片同目录命名 `<消毒 taskId>#<attempt>.part-01.md`、`-02.md …`；
+ *   · 长内容（>3000 字符）**不要**一次性输出全文、也**不要**一次 write 写完整篇：先列目录，再分片写，
+ *     每片 ≤ 2000 字符左右，每片一节，写完最终回复只给 ≤10 行摘要 + 关键结论 + 交付文件路径；
+ *   · 短内容（≤3000 字符）可直接作为最终回复（运行时写入交付文件）。
+ * 目的：从源头避免单次模型输出打满 maxTokens（分片写 + 摘要回复，运行时收尾按分片拼接完整正文）。
+ */
+export function buildDeliverableChunkProtocol(input: DeliverableChunkProtocolInput): string {
+  const location = deliverablePathFor(input.workspace, input.taskId, input.attempt);
+  const directory = dirname(location.path);
+  const prefix = deliverablePartPrefix(input.taskId, input.attempt);
+  return "\n\n--- 固定交付文件与分段写入协议 ---\n\n"
+    + "固定交付文件（本次任务，运行时写出完整正文）：" + location.path + "\n"
+    + "- 预计内容较长（>3000 字符）时：**不要**把全文一次性写进最终回复，也**不要**一次 write 写完整篇。\n"
+    + "- 做法：先列目录确认交付目录存在（不存在则创建）：" + directory + "；再分次写分片文件（同目录）："
+    + prefix + "01.md、" + prefix + "02.md …（编号两位以上递增，运行时按数字排序拼接）；"
+    + "每片 ≤ 2000 字符左右，每片一节；内容多就继续 part-03.md、part-04.md …\n"
+    + "- 全部写完后，最终回复只给 ≤10 行摘要 + 关键结论 + 交付文件路径 " + location.path + "（不要重复全文）。\n"
+    + "- 短内容（≤3000 字符）可直接作为最终回复；运行时会把最终回复全文（有分片时为分片拼接文本）写入固定交付文件。\n";
 }
 
 /**

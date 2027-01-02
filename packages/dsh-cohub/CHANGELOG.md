@@ -2,6 +2,15 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.5] - 2027-01-02
+
+### 修复
+
+- **子代理长输出分片落盘 + 运行时收尾保留正文（从源头避免单次模型输出打满 `maxTokens`）。** `delegate`（单发）与 `delegate_batch` 的任务提示词末尾新增「固定交付文件与分段写入协议」段（`src/deliverable.ts` `buildDeliverableChunkProtocol`）：给出本次交付文件绝对路径与同目录分片命名 `<消毒 taskId>#<attempt>.part-01.md`、`-02.md`…；预计内容 >3000 字符时要求子代理不要一次性输出全文 / 不要一次 `write` 整篇，而是先列目录、分次写分片（每片 ≤2000 字符左右、每片一节），全部写完后最终回复只给 ≤10 行摘要 + 关键结论 + 交付文件路径。单发在 `promptText` 组装处注入（taskId = 控制表 id 或本次 `dispatchId`，attempt = 本次 `attemptNo`）；批量在 `buildPrompt` 闭包按调用点传入的 `{ taskId, attempt }` 延迟注入（`bgt-` taskId 在 `prepareTask` 后可得；strict 重写 attempt=2 用 `#2` 分片前缀）。
+  - **分片协议纯函数**（`src/deliverable.ts`）：`deliverablePartFileName` / `deliverablePartPrefix`、`collectDeliverableParts(workspace, taskId, attempt) → { parts, text, exists, directory }`（只读同目录、匹配自有前缀 `part-<编号>.md` 的分片，编号必须为正整数、按数字升序拼接，分隔符 `DELIVERABLE_PART_SEPARATOR = "\n\n"`，逐片原样不裁剪；忽略其它 taskId / attempt / 非 .md / 非法编号；fail-soft 不抛错）。`writeDeliverable` 新增可选 `keepIfExists`（兜底出口用：已有交付文件不被裁剪后的 result/detail 覆盖；缺省行为仍为同路径补写覆盖）。
+  - **运行时收尾**：`delegate.ts` 成功出口（4578 附近）与 `delegate_batch.ts` 单项成功出口（1324 附近）写交付文件前先收集分片——有分片时正文 = 分片拼接文本（不被 `rawText` 摘要覆盖），无分片才用 `rawText`，头部 `stopReason` / `truncated` 口径不变；max-tokens / 失败出口（`delegate.ts` 4772 附近、`delegate_batch.ts` 1440 附近）同样优先已有 partial 分片；后台/终态兜底出口（`delegate.ts` 5213 附近、`delegate_batch.ts` 2211 附近）分片优先 + `keepIfExists: true`。
+  - **测试与文案**：新增 `test/chunked-deliverable.ts`（37 条断言：分片命名/排序/忽略无关/消毒/降级/同号去重/keepIfExists；单发与批量提示词注入；成功结算有分片 vs 无分片；max-tokens 与失败路径分片优先且既有截断行为保持；静态接线守卫）；同步 `test/delegate-handoff.ts`、`test/handoff-context-injection.ts` 中受提示词追加影响的逐字节断言；README「子代理交付文件」节与 `skills/`（explorer / fixer / planner / orchestrator / co-team-lead / co-team-member）补「长内容分片写」，README「测试」清单补 `test/chunked-deliverable.ts` 与 `test/max-tokens-recovery.ts` 两条命令；重跑 `bun run scripts/generate-skills.ts`（`src/skills.ts` 与 `src/client/role-catalog.data.js` 生成物一致、无漂移）。
+
 ## [0.31.4] - 2027-01-02
 
 ### 新增

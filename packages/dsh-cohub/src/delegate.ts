@@ -74,6 +74,8 @@ import { EnvSignatureLearner, envFingerprint, normalizeErrorSignature, pickEnvCo
 import { contentText } from "./text-utils.ts";
 import { formatTruncatedFailureFooter, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
 import {
+  buildDeliverableChunkProtocol,
+  collectDeliverableParts,
   deliverablePromptDigest,
   formatDeliverableReceiptLine,
   resolveDeliverableWorkspace,
@@ -3501,6 +3503,11 @@ export function buildDelegatePrompt(params: {
    * 单发 delegate 显式传 true；缺省 false → 与旧版逐字节一致（既有调用方 / 测试 / 批量路径不受影响）。
    */
   handoffGuide?: boolean;
+  /**
+   * 0.31.5：固定交付文件与分段写入协议段（buildDeliverableChunkProtocol 生成；拼在最末尾）。
+   * 缺省 ""/undefined → 与旧版逐字节一致（既有调用方 / 测试不受影响）。
+   */
+  deliverableChunkText?: string;
 }): string {
   const custom = (params.customPrompt ?? "").trim();
   const roleText = custom.length > 0 ? params.customPrompt! : (params.skill.brief || params.skill.content);
@@ -3514,7 +3521,8 @@ export function buildDelegatePrompt(params: {
     params.tier === undefined ? {} : { tier: params.tier },
   );
   return roleText + params.contractText + graphifyHint + (params.handoffGuide === true ? DELEGATE_HANDOFF_GUIDE : "")
-    + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "");
+    + "\n\n--- 你的具体任务 ---\n\n" + params.userPrompt + (params.retryNote ?? "") + (params.outputContractText ?? "")
+    + (params.deliverableChunkText ?? "");
 }
 
 /**
@@ -3990,6 +3998,13 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             retryNote,
             // off 时为空串 → 与旧版逐字节一致（空串拼接不改变任何字符）
             outputContractText,
+            // 0.31.5：固定交付文件与分段写入协议（路径与成功/失败出口写出的交付文件同一口径：
+            // taskId = 控制表 id（后台）或本次 dispatchId（前台），attempt = 本次 attemptNo）。
+            deliverableChunkText: buildDeliverableChunkProtocol({
+              workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
+              taskId: bgTaskRef?.taskId ?? dispatchId,
+              attempt: attemptNo,
+            }),
           });
           // 固定交付文件头部的 prompt 摘要（sha256 前 16 位，不落原文）。
           lastPromptDigest = deliverablePromptDigest(promptText);
@@ -4575,15 +4590,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             const rawResult = contentText(outcome.output);
             // 固定交付文件（成功出口，正文定稿后、契约/预算之前）：写未裁剪全文。
             // taskId 取控制表 id（后台）或本次派发的 dispatchId（前台单发无控制表 id）。
+            // 0.31.5 分片协议：子代理按提示词把长内容分片写到同目录 part-NN.md；有分片时交付文件正文
+            // = 分片拼接文本（保留完整正文，不被摘要覆盖），无分片才用最终回复 rawResult。
+            const deliverableTaskId = bgTaskRef?.taskId ?? dispatchId;
+            const deliverableWorkspace = resolveDeliverableWorkspace(ctx, exec?.agent);
+            const collectedParts = collectDeliverableParts(deliverableWorkspace, deliverableTaskId, attemptNo);
             lastDeliverable = writeDeliverable({
-              workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
-              taskId: bgTaskRef?.taskId ?? dispatchId,
+              workspace: deliverableWorkspace,
+              taskId: deliverableTaskId,
               attempt: attemptNo,
               skill: skill.name,
               stopReason: "completed",
               truncated: false,
               status: "completed",
-              content: rawResult,
+              content: collectedParts.exists ? collectedParts.text : rawResult,
               ...(lastPromptDigest === undefined ? {} : { promptDigest: lastPromptDigest }),
               onWarn: (message) => ctx.logger?.warn?.(message),
             });
@@ -4769,15 +4789,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
           : errTextBase;
         // 固定交付文件（失败 / max-tokens / 中止出口）：errText 已定稿（含截断标注）→ 立即写全文。
         // taskId 取控制表 id（后台）→ 最后一次派发的 dispatchId（前台单发）→ skill 兜底。
+        // 0.31.5 分片协议：partial 分片保留 —— 有分片时交付文件正文 = 分片拼接文本（不丢已写出的部分）。
+        const failureTaskId = bgTaskRef?.taskId ?? lastDispatch.dispatchId ?? ("delegate-" + skill.name);
+        const failureAttempt = lastDispatch.attemptNo ?? 1;
+        const failureWorkspace = resolveDeliverableWorkspace(ctx, exec?.agent);
+        const failureParts = collectDeliverableParts(failureWorkspace, failureTaskId, failureAttempt);
         lastDeliverable = writeDeliverable({
-          workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
-          taskId: bgTaskRef?.taskId ?? lastDispatch.dispatchId ?? ("delegate-" + skill.name),
-          attempt: lastDispatch.attemptNo ?? 1,
+          workspace: failureWorkspace,
+          taskId: failureTaskId,
+          attempt: failureAttempt,
           skill: skill.name,
           stopReason: lastReason,
           truncated: isTruncatedStopReason(lastReason),
           status: lastReason,
-          content: errText,
+          content: failureParts.exists ? failureParts.text : errText,
           ...(lastPromptDigest === undefined ? {} : { promptDigest: lastPromptDigest }),
           onWarn: (message) => ctx.logger?.warn?.(message),
         });
@@ -5210,15 +5235,22 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                       const finalText = typeof settled?.result === "string" && settled.result.length > 0
                         ? settled.result
                         : (typeof settled?.detail === "string" ? settled.detail : "");
+                      // 0.31.5：分片优先（已写出的分片是完整正文）；keepIfExists 保证已有交付文件
+                      // 不被裁剪后的 result/detail 覆盖（取消 / 超时 / 启动失败等终态兜底）。
+                      const fallbackWorkspace = resolveDeliverableWorkspace(ctx, exec?.agent);
+                      const fallbackParts = collectDeliverableParts(fallbackWorkspace, bgTask.taskId, lastBgAttemptNo);
                       lastDeliverable = writeDeliverable({
-                        workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
+                        workspace: fallbackWorkspace,
                         taskId: bgTask.taskId,
                         attempt: lastBgAttemptNo,
                         skill: skill.name,
                         stopReason: status,
                         truncated: status === MAX_TOKENS_STOP_REASON,
                         status,
-                        content: finalText.length > 0 ? finalText : "（无正文）\nreason: " + status,
+                        content: fallbackParts.exists
+                          ? fallbackParts.text
+                          : (finalText.length > 0 ? finalText : "（无正文）\nreason: " + status),
+                        keepIfExists: true,
                         onWarn: (message) => ctx.logger?.warn?.(message),
                       });
                     }

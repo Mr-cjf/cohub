@@ -97,6 +97,8 @@ import {
 import { contentText } from "./text-utils.ts";
 import { formatTruncatedResultHeader, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
 import {
+  buildDeliverableChunkProtocol,
+  collectDeliverableParts,
   deliverablePromptDigest,
   formatDeliverableReceiptLine,
   resolveDeliverableWorkspace,
@@ -631,7 +633,7 @@ export function createDelegateBatchTool(
     skillTag: string;
     route: SkillRouteConfig | undefined;
     /** 第二个参数 = S2 现场注入块（放在 task.prompt 之前；缺省时拼接结果逐字不变）。 */
-    buildPrompt: (rewriteNote?: string, handoffContext?: string) => string;
+    buildPrompt: (rewriteNote?: string, handoffContext?: string, deliverable?: { taskId?: string; attempt?: number }) => string;
     /** S2：接手重派时生成的有界现场 + 裁决注入块；普通派发缺省（undefined）→ 行为零变化。 */
     handoffContext?: string;
     outputContract: ReturnType<typeof resolveRouteOutputContract>;
@@ -1255,7 +1257,13 @@ export function createDelegateBatchTool(
           try { input.cancelAc.signal.removeEventListener("abort", onCancel); } catch { /* 已释放 */ }
         });
       }
-      const outcome = await spawnAttempt(input.buildPrompt(undefined, input.handoffContext));
+      // 0.31.5：本次派发的交付文件分片协议 —— attempt = 即将由 spawnAttempt 递增出的编号
+      // （officeAttempts.no + 1），taskId 与控制表 / 交付文件同一口径（backgroundTaskId 优先）。
+      const deliverableTaskId = input.backgroundTaskId ?? input.taskId;
+      const outcome = await spawnAttempt(input.buildPrompt(undefined, input.handoffContext, {
+        taskId: deliverableTaskId,
+        attempt: officeAttempts.no + 1,
+      }));
       // 输出上限截断（stopReason="max-tokens"）：不是错误，partial 是真实产出 →
       // 与 completed 走同一取数 / 契约标记 / 预算（超长 spill 成受管 result）/ 路由回执出口，
       // 只多一条截断标记（truncated: true + stopReason "max-tokens"）并在终态透传 stopReason。
@@ -1285,6 +1293,8 @@ export function createDelegateBatchTool(
               "\n\n[契约重写] 上次输出未满足以下约束：" + firstErrors.join("；")
               + "。请重新输出一个完整合法的 JSON 对象（不要解释）。",
               input.handoffContext,
+              // strict 重写 attempt=2：路径用对应 attempt（首派已占用 #1）。
+              { taskId: deliverableTaskId, attempt: officeAttempts.no + 1 },
             ));
             if (retried?.stopReason === "completed") {
               const again = contentText(retried.output);
@@ -1318,18 +1328,28 @@ export function createDelegateBatchTool(
         // 固定交付文件（单项正文定稿后、预算裁剪前）：写未裁剪完整 rawText（含 strict 重写后的最终版）。
         // 写失败不阻断任务（exists:false + warn），回执头部行照旧标出失败。
         const promptForDigest = ((): string | undefined => {
-          try { return input.buildPrompt(undefined, input.handoffContext); } catch { return undefined; }
+          try {
+            return input.buildPrompt(undefined, input.handoffContext, {
+              taskId: deliverableTaskId,
+              attempt: rawAssociation.attemptNo ?? 1,
+            });
+          } catch { return undefined; }
         })();
         const promptDigest = deliverablePromptDigest(promptForDigest);
+        // 0.31.5 分片协议：子代理按提示词把长内容分片写到同目录 part-NN.md；有分片时交付文件正文
+        // = 分片拼接文本（保留完整正文，不被摘要覆盖），无分片才用最终回复 rawText。
+        const deliverableAttempt = rawAssociation.attemptNo ?? 1;
+        const deliverableWorkspace = resolveDeliverableWorkspace(ctx, input.parent);
+        const deliverableParts = collectDeliverableParts(deliverableWorkspace, deliverableTaskId, deliverableAttempt);
         const deliverable: DeliverableInfo = writeDeliverable({
-          workspace: resolveDeliverableWorkspace(ctx, input.parent),
-          taskId: input.backgroundTaskId ?? input.taskId,
-          attempt: rawAssociation.attemptNo ?? 1,
+          workspace: deliverableWorkspace,
+          taskId: deliverableTaskId,
+          attempt: deliverableAttempt,
           skill: input.skillTag,
           stopReason: truncatedByLimit ? MAX_TOKENS_STOP_REASON : "completed",
           truncated: truncatedByLimit,
           status: "completed",
-          content: rawText,
+          content: deliverableParts.exists ? deliverableParts.text : rawText,
           ...(promptDigest === undefined ? {} : { promptDigest }),
           onWarn: (message) => ctx.logger?.warn?.(message),
         });
@@ -1437,16 +1457,21 @@ export function createDelegateBatchTool(
       });
       recordRouteReceipt(config.routeReceipts, failureReceipt);
       // 固定交付文件（失败出口）：失败原文定稿后写出，回执头部带交付文件行（不参与预算）。
+      // 0.31.5 分片协议：已写出的分片优先（partial 分片保留，不丢已写内容）。
+      const failureTaskId = input.backgroundTaskId ?? input.taskId;
+      const failureAttempt = rawAssociation.attemptNo ?? 1;
+      const failureWorkspace = resolveDeliverableWorkspace(ctx, input.parent);
+      const failureParts = collectDeliverableParts(failureWorkspace, failureTaskId, failureAttempt);
       const failureDeliverable = writeDeliverable({
-        workspace: resolveDeliverableWorkspace(ctx, input.parent),
-        taskId: input.backgroundTaskId ?? input.taskId,
-        attempt: rawAssociation.attemptNo ?? 1,
+        workspace: failureWorkspace,
+        taskId: failureTaskId,
+        attempt: failureAttempt,
         skill: input.skillTag,
         stopReason: typeof outcome?.stopReason === "string" && outcome.stopReason.length > 0
           ? outcome.stopReason : "failed",
         truncated: false,
         status: "failed",
-        content: failure.text,
+        content: failureParts.exists ? failureParts.text : failure.text,
         onWarn: (message) => ctx.logger?.warn?.(message),
       });
       return {
@@ -1639,7 +1664,7 @@ export function createDelegateBatchTool(
            * `handoffContext` = S2 注入块（接手重派时的上一轮现场摘要 + 裁决），**放在 task.prompt 之前**；
            * 缺省时不改变拼接结果（普通重派逐字不变）。第二个参数由调用点传入，故本闭包自身保持无状态。
            */
-          buildPrompt: (rewriteNote?: string, handoffContext?: string) => string;
+          buildPrompt: (rewriteNote?: string, handoffContext?: string, deliverable?: { taskId?: string; attempt?: number }) => string;
           toolFilter: any;
           agentPreset: any;
           /** T3：本项真实档位（ro / ro-net = 只读任务，任何父组合都不得隐式继承） */
@@ -1670,7 +1695,11 @@ export function createDelegateBatchTool(
           : "";
         // 契约段插在任务正文之后（理由见 buildOutputContractBlock 注释）；
         // rewriteNote 仅在 strict 重写时传入，正常路径为 undefined → 拼接结果不变。
-        const buildPrompt = (rewriteNote?: string, handoffContext?: string): string => buildDelegatePrompt({
+        const buildPrompt = (
+          rewriteNote?: string,
+          handoffContext?: string,
+          deliverable?: { taskId?: string; attempt?: number },
+        ): string => buildDelegatePrompt({
           skill,
           // Graphify 短提示按**实际最终档位**定权限（同一份有效判定，含 tools-only 派生档）；
           // 缺失时省略该键 → 回退内置档位，与接线前一致。
@@ -1685,6 +1714,15 @@ export function createDelegateBatchTool(
             : handoffContext + "\n\n" + task.prompt,
           ...(rewriteNote === undefined ? {} : { retryNote: rewriteNote }),
           outputContractText,
+          // 0.31.5：固定交付文件与分段写入协议（taskId/attempt 由调用点在 spawn 前传入——
+          // 此处闭包是惰性求值，bgt- taskId 在 prepareTask 后才有；strict 重写传对应 attempt）。
+          ...(deliverable === undefined ? {} : {
+            deliverableChunkText: buildDeliverableChunkProtocol({
+              workspace: resolveDeliverableWorkspace(ctx, parent),
+              taskId: deliverable.taskId ?? taskId,
+              attempt: deliverable.attempt ?? 1,
+            }),
+          }),
         });
         const toolFilter = resolveSkillToolFilter(skill.name, toolFilterEnabled, ctx.logger, roleTables.customRoles, roleTables.roleOverrides, rolePolicy);
         const agentPreset = resolveSkillAgentPreset(skill.name, presetEnabled, roleTables.customRoles, ctx.logger, roleTables.roleOverrides, rolePolicy);
@@ -1979,8 +2017,8 @@ export function createDelegateBatchTool(
       }
       const promptForRun = sharedTask === undefined
         ? buildPrompt
-        : (rewriteNote?: string, handoffContext?: string): string =>
-          appendSharedTaskGuidance(buildPrompt(rewriteNote, handoffContext), sharedTask.id);
+        : (rewriteNote?: string, handoffContext?: string, deliverable?: { taskId?: string; attempt?: number }): string =>
+          appendSharedTaskGuidance(buildPrompt(rewriteNote, handoffContext, deliverable), sharedTask.id);
 
       let jobId: string | undefined;
       try {
@@ -2208,15 +2246,22 @@ export function createDelegateBatchTool(
                     ? settled.result
                     : (typeof settled?.detail === "string" ? settled.detail : "");
                   const settledStatus = typeof settled?.status === "string" ? settled.status : "unknown";
+                  // 0.31.5：分片优先（已写出的分片是完整正文）；keepIfExists 保证已有交付文件
+                  // 不被裁剪后的 result/detail 覆盖（取消 / 超时 / 挂起 / 启动失败等终态兜底）。
+                  const fallbackWorkspace = resolveDeliverableWorkspace(ctx, parent);
+                  const fallbackParts = collectDeliverableParts(fallbackWorkspace, bgTask.taskId, lastAttemptNo);
                   settleDeliverable = writeDeliverable({
-                    workspace: resolveDeliverableWorkspace(ctx, parent),
+                    workspace: fallbackWorkspace,
                     taskId: bgTask.taskId,
                     attempt: lastAttemptNo,
                     skill: skill.name,
                     stopReason: settledStatus,
                     truncated: pendingStopReason === MAX_TOKENS_STOP_REASON,
                     status: settledStatus,
-                    content: finalText.length > 0 ? finalText : "（无正文）\nreason: " + settledStatus,
+                    content: fallbackParts.exists
+                      ? fallbackParts.text
+                      : (finalText.length > 0 ? finalText : "（无正文）\nreason: " + settledStatus),
+                    keepIfExists: true,
                     onWarn: (message) => ctx.logger?.warn?.(message),
                   });
                 }

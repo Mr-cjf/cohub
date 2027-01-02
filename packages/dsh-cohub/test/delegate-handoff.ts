@@ -424,13 +424,32 @@ if (process.env.COHUB_HANDOFF_CHILD === "1") {
   const batchSepIdx = batchTail.indexOf("\n\n--- 你的具体任务 ---\n\n交接测试任务");
   const batchContract = batchSepIdx >= 0 ? batchTail.slice(0, batchSepIdx) : "<无分隔>";
   const batchLegacyExpected = SKILL.brief + batchContract + "\n\n--- 你的具体任务 ---\n\n交接测试任务";
-  check("批量启动提示逐字节等于旧拼接（skill.brief + 契约段 + 任务分隔 + 正文，无交接约定）",
-    batchSepIdx >= 0 && batchPrompt === batchLegacyExpected
-    && batchPrompt === buildDelegatePrompt({ skill: SKILL as any, contractText: batchContract, userPrompt: "交接测试任务" }),
+  // 0.31.5：任务书末尾追加「固定交付文件与分段写入协议」段（含交付路径与分片前缀）；
+  // 剥掉协议段后，旧拼接逐字节保持不变（单发 = 批量在任务分隔前原位插入 DELEGATE_HANDOFF_GUIDE）。
+  const CHUNK_MARK = "\n\n--- 固定交付文件与分段写入协议 ---\n\n";
+  const splitChunk = (text: string): { core: string; chunk: string } => {
+    const idx = text.indexOf(CHUNK_MARK);
+    return idx < 0 ? { core: text, chunk: "" } : { core: text.slice(0, idx), chunk: text.slice(idx) };
+  };
+  const batchSplit = splitChunk(batchPrompt);
+  const singleSplit = splitChunk(singlePrompt);
+  check("批量启动提示逐字节等于旧拼接（skill.brief + 契约段 + 任务分隔 + 正文，无交接约定；协议段另算）",
+    batchSepIdx >= 0 && batchSplit.core === batchLegacyExpected
+    && batchSplit.core === buildDelegatePrompt({ skill: SKILL as any, contractText: batchContract, userPrompt: "交接测试任务" }),
     JSON.stringify({ hasSep: batchSepIdx >= 0, contractLen: batchContract.length, tail: batchPrompt.slice(-160) }));
-  check("单发提示 === 批量提示在任务分隔前原位插入 DELEGATE_HANDOFF_GUIDE（其余逐字节一致）",
-    singlePrompt === batchPrompt.replace("\n\n--- 你的具体任务 ---\n\n", DELEGATE_HANDOFF_GUIDE + "\n\n--- 你的具体任务 ---\n\n"),
+  check("单发提示 === 批量提示在任务分隔前原位插入 DELEGATE_HANDOFF_GUIDE（协议段之外逐字节一致）",
+    singleSplit.core === batchSplit.core.replace("\n\n--- 你的具体任务 ---\n\n", DELEGATE_HANDOFF_GUIDE + "\n\n--- 你的具体任务 ---\n\n"),
     JSON.stringify({ singleTail: singlePrompt.slice(-200), batchTail: batchPrompt.slice(-200) }));
+  check("单发与批量启动提示都注入分段写入协议（含交付路径与分片前缀 #1.part-01.md）",
+    singleSplit.chunk.includes("--- 固定交付文件与分段写入协议 ---")
+    && singleSplit.chunk.includes("deliverables")
+    && singleSplit.chunk.includes("固定交付文件（本次任务")
+    && singleSplit.chunk.includes("#1.part-01.md")
+    && batchSplit.chunk.includes("--- 固定交付文件与分段写入协议 ---")
+    && batchSplit.chunk.includes("deliverables")
+    && batchSplit.chunk.includes("固定交付文件（本次任务")
+    && batchSplit.chunk.includes("#1.part-01.md"),
+    JSON.stringify({ singleChunk: singleSplit.chunk.slice(0, 200), batchChunk: batchSplit.chunk.slice(0, 200) }));
 }
 
 // ── 1.3 摘要辅助函数单测 ────────────────────────────────────────────────────

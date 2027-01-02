@@ -15,6 +15,7 @@ import {
 } from "../src/background-handoff.ts";
 import { buildDelegatePrompt } from "../src/delegate.ts";
 import { COHUB_SKILLS } from "../src/skills.ts";
+import { buildDeliverableChunkProtocol } from "../src/deliverable.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
 const MISSING = "（上一轮现场摘要不可得，按新任务执行）";
@@ -234,7 +235,8 @@ test("缺摘要的真实接手 prompt 显式标记且保留裁决和原文", asy
   assert.equal(h.prompts.length, 1);
   assert.ok(h.prompts[0]!.includes(MISSING));
   assert.ok(h.prompts[0]!.includes("S2裁决唯一标记"));
-  assert.ok(h.prompts[0]!.endsWith(RAW_PROMPT));
+  // 0.31.5：任务书之后追加分段写入协议段 → 原文后紧跟协议段（原文本身仍逐字完整）。
+  assert.ok(h.prompts[0]!.includes(RAW_PROMPT + "\n\n--- 固定交付文件与分段写入协议 ---"));
 });
 
 test("无 fromHandoffId 时逐字保持原 prompt，台账中已有记录也不得串入", async () => {
@@ -243,7 +245,9 @@ test("无 fromHandoffId 时逐字保持原 prompt，台账中已有记录也不�
   assert.equal(h.getWaitReads(), 0);
   const skill = COHUB_SKILLS.find((s) => s.name === "co-fixer")!;
   const legacy = buildDelegatePrompt({ skill, contractText: "", userPrompt: RAW_PROMPT });
-  assert.equal(h.prompts[0], legacy);
+  // 0.31.5：任务书之后追加分段写入协议段（taskId=new-task-1、attempt=1；workspace 降级 DSH 主目录）。
+  const protocol = buildDeliverableChunkProtocol({ workspace: undefined, taskId: "new-task-1", attempt: 1 });
+  assert.equal(h.prompts[0], legacy + protocol);
   assert.ok(!h.prompts[0]!.includes("S2现场唯一标记"));
   assert.ok(!h.prompts[0]!.includes("S2裁决唯一标记"));
 });

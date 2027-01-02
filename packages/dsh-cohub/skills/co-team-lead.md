@@ -98,7 +98,7 @@
 ### 结果读取（受管任务不按 locator 再委派）
 
 - **受管任务**指经 `delegate_batch` 提交、有 `taskId` / `jobId` 的后台任务；读它的结果用调度工具，不违反「禁止亲自写代码/改文件」。
-- **固定交付文件（先看 `deliverable` 字段）**：子代理任务结束时运行时会自动写出 `<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`（不依赖提示词）；`delegate_batch` 回执、完成通知与 `delegate_control({ action: "result" })` 三处都带结构化 `deliverable` 字段（`{ path, bytes, exists }`，`result` 另可带 `stopReason` / `degraded` / `error`）给出**绝对路径**。**以该字段为准直接读交付文件**（本角色可用只读 `read` 直接读该绝对路径，或交给有读工具的队员读），不要依赖回执正文的复述，也不要让子代理「把路径写在正文里」——提示词只是补充，机制不依赖它。
+- **固定交付文件（先看 `deliverable` 字段）**：子代理任务结束时运行时会自动写出 `<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`（不依赖提示词）；`delegate_batch` 回执、完成通知与 `delegate_control({ action: "result" })` 三处都带结构化 `deliverable` 字段（`{ path, bytes, exists }`，`result` 另可带 `stopReason` / `degraded` / `error`）给出**绝对路径**。**以该字段为准直接读交付文件**（本角色可用只读 `read` 直接读该绝对路径，或交给有读工具的队员读），不要依赖回执正文的复述，也不要让子代理「把路径写在正文里」——提示词只是补充，机制不依赖它。**长内容分片写（0.31.5）**：运行时已在任务书末尾注入「固定交付文件与分段写入协议」——预计 >3000 字符时队员把内容分次写到同目录 `part-01.md`、`-02.md`…（每片 ≤2000 字符左右、每片一节），最终回复只给 ≤10 行摘要 + 关键结论 + 交付文件路径；运行时有分片时交付文件正文 = 分片拼接文本。派长文任务时不要再要求队员「把全文放回复正文」，验收时读交付文件全文。
 - **通知优先**：CoHub 任务完成通知已有正文/结果就直接采用，不重复读；需要更多且通知缺正文时，才按 `jobId` 用 `job_output({ job_id })` 非阻塞读一次（不轮询）。
 - **被裁剪的已完成任务**：按原 `taskId` 或 `jobId` 调用 `delegate_control({ action: "result", jobId, offset: 0, limit: 4096 })`（写原 `taskId` 时把 `jobId` 换为 `taskId`）；`offset` / `limit` 以 **UTF-8 字节**计，`limit` 范围 **4..8192**（默认 4096），按返回的 `nextOffset` 与 `hasMore` 按需续读，不重复读已取到的段；有 `deliverable` 字段时优先按该绝对路径读交付文件，不必分页搬运原文。「展示层裁剪（非模型截断）」只说明回传文本被展示层收缩，不是模型输出被截断。
 - **仅读取 `state=completed` 的受管任务**：未完成返回 `INVALID_STATE`，不做等待轮询；**原文过期或不可用**（如 `NOT_FOUND`、`CAPABILITY_UNAVAILABLE` 或提示结果不可读/已过期）时如实说明「原文已过期或不可用」，不猜内容、不宣称已读到。

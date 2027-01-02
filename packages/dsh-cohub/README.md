@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.31.4。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.5。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -469,7 +469,8 @@ skills:
 
 - **路径**：`<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`（`taskId` 做路径消毒、防穿越；`attempt` 为第几次尝试，避免同任务重试相互覆盖）。工作区不可写时会降级到 `$DSH_HOME/cohub/deliverables/` 下同名文件并在字段里标 `degraded:true`——**以返回的 `path` 绝对路径为准**。
 - **写入时机**：子代理 run 结束（completed / max-tokens / failed / 取消 / 超时）时由运行时代码写出，写入失败**不阻断**任务终态（字段 `exists:false`，可能带 `degraded` / `error`）。
-- **文件头部字段**：`taskId` / `skill` / `attempt` / `stopReason` / `truncated` / `status` / `writtenAt` / `promptDigest`；头部之后是**未裁剪的完整正文**（展示层裁剪只发生在回传给父会话的文本里，交付文件始终是全文）。
+- **长内容分片写（0.31.5，从源头避免单次输出打满 maxTokens）**：`delegate` / `delegate_batch` 在任务书末尾注入「固定交付文件与分段写入协议」——预计内容 **>3000 字符**时，子代理不要一次性在最终回复输出全文、也不要一次 `write` 整篇：先列目录，再分次写同目录分片 `<消毒 taskId>#<attempt>.part-01.md`、`-02.md`…（编号两位以上递增、按数字排序，每片 **≤2000 字符左右**、每片一节），全部写完后最终回复只给 **≤10 行摘要 + 关键结论 + 交付文件路径**。运行时收尾（成功 / max-tokens / 失败出口）用 `collectDeliverableParts` 收集分片：**有分片时交付文件正文 = 分片拼接文本**（分隔符 `\n\n`，逐片原样不裁剪，不被最终回复摘要覆盖），**无分片才用最终回复全文**；取消/超时/启动失败等兜底出口同样优先已有分片，且 `keepIfExists` 保证不覆盖已存在的交付文件。子代理直接按协议书写分片即可，分片文件与交付文件同目录、同前缀，父代理仍只读 `deliverable.path` 指向的交付文件。
+- **文件头部字段**：`taskId` / `skill` / `attempt` / `stopReason` / `truncated` / `status` / `writtenAt` / `promptDigest`；头部之后是**未裁剪的完整正文**（展示层裁剪只发生在回传给父会话的文本里，交付文件始终是全文；有分片时为分片拼接文本）。
 - **三处结构化字段**：`delegate_batch` 回执、任务完成通知、`delegate_control({ action: "result" })` 的返回里都有 `deliverable` 字段（`{ path, bytes, exists }`，`result` 另可带 `stopReason` / `degraded` / `error`）。该字段来自任务记录、不做文本裁剪，也不进 `result` 的分页字节 / `nextOffset`。
 - **父代理怎么用**：以回执里的 `deliverable.path` 为准**直接读交付文件**（有读工具的代理直接 read——纯调度主代理同样挂只读 `read`，可直接读该路径，也可交给 co-explorer 读），不要依赖回执正文里的复述，也不需要子代理「把路径写在正文里」——提示词只是补充，机制上路径由运行时给出。
 - **保留策略**：交付文件**默认不自动删除**（`fileRetention` 只清理 `os.tmpdir()` 下的 spill 临时文件，不碰工作区交付物），可随时手动清理 `.cohub/deliverables/`。`.cohub/` 已列入 `.gitignore`，不入库。
@@ -735,6 +736,8 @@ node test/skills-contract.ts # 技能契约：四角色验证纪律 + 证据复�
 node test/delegation-without-context-gate.ts # 移除 250K 上下文门控回归（超 250K 仍可单发 / 批量派发）
 node --no-warnings test/spill-gc.ts  # 中间文件清理（fileRetention）：TTL + 总量上限 + 安全边界（不碰工作区交付物）
 node --no-warnings test/deliverable.ts  # 固定交付文件：路径消毒 / 三通道字段 / 展示层裁剪文案 / 写失败不阻断
+node --no-warnings test/chunked-deliverable.ts  # 长内容分片写：分片命名 / 数字序拼接 / 忽略无关 / keepIfExists / 提示词注入 / 成功·max-tokens·失败出口分片优先
+node --no-warnings test/max-tokens-recovery.ts  # 输出上限截断（stopReason=max-tokens）恢复
 npm run test:runtime      # DSH 0.2 运行期契约（真实 schemastery/Volatile/defineTool + cordis 挂载）
 npm run test:host         # DSH 0.2 宿主集成门禁（真实 Loader/SettingsForms/subagents/app-boot preflight）
 npm run test:dsh-compat -- --sdk <独立安装 @deepseek-ai/dsh 后的 node_modules 绝对路径> --version <精确版本>
