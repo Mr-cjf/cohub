@@ -19,6 +19,7 @@ import { Config, CohubSettingsSchema } from "../lib/index.js";
 import * as cohub from "../lib/index.js";
 import { createDelegateTool } from "../src/delegate.ts";
 import { makeToolRunContext, makeSessionHeader, makeStubFs } from "./types/test-stubs.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 /**
  * 最小 fs 后端（测试边界，同 test/host-integration.ts:50-60）：dsh-fs 真实后端
@@ -206,7 +207,7 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
     delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 50 } },
   }));
   const out = await tool3.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
-  check("settings.stall 生效 → 提前中止后重试成功", out === "OK" && spawnCount === 2);
+  check("settings.stall 生效 → 提前中止后重试成功", stripDeliverableReceipts(out) === "OK" && spawnCount === 2);
 }
 
 console.log("");

@@ -25,6 +25,7 @@ import { createDelegateTool, maskSecrets } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { extractLastVisibleText, failureFallbackText, resolveFailureRawText } from "../src/delegate-failure.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 import { makeSessionHeader, makeToolRunContext } from "./types/test-stubs.ts";
 
 let pass = 0;
@@ -340,7 +341,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     sessionQuery: sq.service,
   });
   check("抛错（失败状态保留）", err instanceof Error);
-  check("Error.message === 子会话最后可见原文", err?.message === RAW);
+  check("Error.message === 子会话最后可见原文", stripDeliverableReceipts(err?.message) === RAW);
   check("不再出现 generic 模板", !String(err?.message).includes("stopped with reason")
     && !String(err?.message).includes("partial:"));
   check("case.cause.stopReason 保留", err?.cause?.stopReason === "error");
@@ -354,8 +355,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     outcome: { output: [{ type: "text", text: longOut }], stopReason: "error" },
     id: "child-long",
   });
-  check("长于 500 的 output 原文回传", errLong?.message === longOut);
-  check("换行保持原样", String(errLong?.message).split("\n").length === 3);
+  check("长于 500 的 output 原文回传", stripDeliverableReceipts(errLong?.message) === longOut);
+  check("换行保持原样", stripDeliverableReceipts(errLong?.message).split("\n").length === 3);
 
   // 会话末尾有可见正文 → 会话原文优先（outcome.diagnostic 不再遮它）；cause.diagnostic 照旧保留
   const errDiag = await delegateError({
@@ -363,7 +364,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     id: "child-diag",
     sessionQuery: makeSessionQuery(assistantEvents("会话内容")).service,
   });
-  check("会话最后可见正文优先于 outcome.diagnostic", errDiag?.message === "会话内容");
+  check("会话最后可见正文优先于 outcome.diagnostic", stripDeliverableReceipts(errDiag?.message) === "会话内容");
   check("cause.diagnostic 保留宿主原文", errDiag?.cause?.diagnostic === "host diagnostic: provider 502");
 
   // 会话读不到可见文本 → diagnostic 原文回传
@@ -372,12 +373,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     id: "child-diag2",
     sessionQuery: makeSessionQuery([]).service,
   });
-  check("会话无可见文本时 diagnostic 原文回传", errDiagOnly?.message === "host diagnostic: provider 502");
+  check("会话无可见文本时 diagnostic 原文回传", stripDeliverableReceipts(errDiagOnly?.message) === "host diagnostic: provider 502");
 
   // 全空 + 无 sessionQuery → 明确说明未取得最后内容
   const errEmpty = await delegateError({ outcome: { output: [], stopReason: "error" }, id: "child-empty" });
   check("全空时回传兜底说明（含会话 ID）",
-    errEmpty?.message === failureFallbackText("child-empty"));
+    stripDeliverableReceipts(errEmpty?.message) === failureFallbackText("child-empty"));
   check("兜底说明不含 generic 模板", !String(errEmpty?.message).includes("stopped with reason"));
 
   // 成功路径不受影响
@@ -433,7 +434,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     !submitted.text.includes(RAW) && !submitted.text.includes("## 失败/错误任务"));
   const [outcome] = await jobs.settleAll(submitted);
   check("job 终态为 failed（不伪装成功）", outcome?.status === "failed");
-  check("job detail === 原文", outcome?.detail === RAW);
+  check("job detail === 原文", stripDeliverableReceipts(outcome?.detail) === RAW);
   check("job detail 不含 generic 模板/前台失败段", !String(outcome?.detail).includes("stopReason:")
     && !String(outcome?.detail).includes("## 失败/错误任务"));
   check("读取的是 run.id（childId）", sq.calls[0] === "b-child-raw");
@@ -468,8 +469,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   check("长失败提交回执不含 diagnostic 原文", !submitted2.text.includes(longText));
   const [outcome2] = await jobs2.settleAll(submitted2);
   check("批量长文本原文回传（>500、换行保留）",
-    outcome2?.status === "failed" && outcome2?.detail === longText
-    && String(outcome2?.detail).split("\n").length === 3 && String(outcome2?.detail).length > 500);
+    outcome2?.status === "failed" && stripDeliverableReceipts(outcome2?.detail) === longText
+    && stripDeliverableReceipts(outcome2?.detail).split("\n").length === 3 && String(outcome2?.detail).length > 500);
 }
 
 // ── 用例 5：后台 delegate job —— detail 就是原文 ──
@@ -501,7 +502,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   check("job 已启动", await waitFor(() => jobs.started.length === 1));
   const settled = await jobs.started[0].done;
   check("job 终态 failed（保留失败状态）", settled?.status === "failed");
-  check("job detail === 原文", settled?.detail === RAW);
+  check("job detail === 原文", stripDeliverableReceipts(settled?.detail) === RAW);
   check("job detail 无 Error: 前缀", !String(settled?.detail).startsWith("Error:"));
   check("job detail 无 generic 模板", !String(settled?.detail).includes("stopped with reason"));
 }
@@ -546,7 +547,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
   check("job 已启动", await waitFor(() => jobs.started.length === 1));
   const settled = await jobs.started[0].done;
   check("job 终态 failed（保留失败状态）", settled?.status === "failed");
-  check("job detail === 原文", settled?.detail === RAW);
+  check("job detail === 原文", stripDeliverableReceipts(settled?.detail) === RAW);
   check("job detail 无 generic 模板", !String(settled?.detail).includes("stopReason:"));
 }
 
@@ -735,7 +736,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<boo
     && !String(failOutcome?.detail).includes("## 失败/错误任务")
     && !String(failOutcome?.detail).includes("状态: failed"));
   check("极小总预算下失败 job detail 仍带完整原文（>500 字、多行，不被总预算吞掉）",
-    failOutcome?.detail === LONG_FAIL && String(failOutcome?.detail).split("\n").length === 3
+    stripDeliverableReceipts(failOutcome?.detail) === LONG_FAIL && stripDeliverableReceipts(failOutcome?.detail).split("\n").length === 3
     && String(failOutcome?.detail).length > 500);
 }
 

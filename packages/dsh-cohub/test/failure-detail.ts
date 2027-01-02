@@ -19,6 +19,7 @@
 import { createDelegateTool, describeFailureDetail } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 
 let pass = 0;
@@ -128,7 +129,8 @@ async function delegateError(outcome: any): Promise<any> {
   check("cause.diagnostic 带来源前缀 subagent error: ",
     err?.cause?.diagnostic === "subagent error: " + RAW_ERROR);
   check("cause.stopReason 仍为纯 error（未被诊断污染）", err?.cause?.stopReason === "error");
-  check("message 就是原文本身（不再套 generic 模板）", msg === RAW_ERROR);
+  check("message 就是原文本身（剥掉交付文件回执行后不再套 generic 模板）",
+    stripDeliverableReceipts(msg) === RAW_ERROR);
 
   // 另一条真实来源：spawn / result 抛出的原始 err 必须原样上抛（不吞成「stopped with reason」）
   const tool = createDelegateTool(makeDelegateCtx(() => {
@@ -167,7 +169,7 @@ async function delegateError(outcome: any): Promise<any> {
     String(err?.message ?? "").length > 500);
   check("message 保留原始换行（不折叠堆栈）",
     String(err?.message ?? "").includes("\n"));
-  check("message 与原始错误逐字一致", String(err?.message ?? "") === longError);
+  check("message 与原始错误逐字一致", stripDeliverableReceipts(err?.message) === longError);
   check("整条 message 不含 generic 模板",
     !String(err?.message ?? "").includes("stopped with reason"));
 }
@@ -214,7 +216,8 @@ async function delegateError(outcome: any): Promise<any> {
   const [outcome] = await jobs.settleAll(submitted);
   check("job 终态为 failed（stopReason 归一，非 error 出口）", outcome?.status === "failed");
   check("job detail 含原始错误全文", String(outcome?.detail ?? "").includes(RAW_ERROR));
-  check("job detail 就是原文（不再拼来源前缀）", outcome?.detail === RAW_ERROR);
+  check("job detail 就是原文（剥掉交付文件回执行后不再拼来源前缀）",
+    stripDeliverableReceipts(outcome?.detail) === RAW_ERROR);
   check("失败正文不带前台 diagnostic 来源前缀（后台 detail 为裸原文）",
     !String(outcome?.detail ?? "").startsWith("subagent error: "));
 }

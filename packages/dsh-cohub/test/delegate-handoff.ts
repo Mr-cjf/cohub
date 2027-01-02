@@ -67,6 +67,16 @@ function utf8Bytes(text: string): number {
 function deepEqual(a: any, b: any): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
+/**
+ * 控制表 settle 负载的核心三态（去掉结构化 `deliverable` 字段）：
+ * 交付文件字段（path/bytes/exists）由交付文件用例单独断言；三态断言仍按
+ * { state, outcome, stopReason, reason } 逐字段比对，避免新增结构化字段把旧断言撑爆。
+ */
+function settleCore(settlement: any): any {
+  if (settlement === null || typeof settlement !== "object") return settlement;
+  const { deliverable: _deliverable, ...rest } = settlement;
+  return rest;
+}
 
 const FIVE_HEADINGS = [
   "1. 已完成工作：",
@@ -1347,7 +1357,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
     result.slice(0, 800));
   const settlement = bg.settled[0]?.settlement;
   check("后台超时：settleTask 收到 state/outcome/stopReason 全为 timeout，reason=detail",
-    bg.settled.length === 1 && deepEqual(settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
+    bg.settled.length === 1 && deepEqual(settleCore(settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
     JSON.stringify(settlement).slice(0, 400));
   check("后台超时：settleTask 负载里没有 result（result 只回传宿主 jobs，不进控制表）",
     settlement !== undefined && !("result" in settlement));
@@ -1381,7 +1391,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
     settled !== "TIMEOUT" && settled?.status === "timeout", JSON.stringify(settled).slice(0, 300));
   const settlement = bg.settled[0]?.settlement;
   check("后台普通超时：settleTask state/outcome/stopReason 全为 timeout，reason=detail",
-    bg.settled.length === 1 && deepEqual(settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
+    bg.settled.length === 1 && deepEqual(settleCore(settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
     JSON.stringify(settlement).slice(0, 400));
   const detail = String(settled?.detail ?? "");
   check("后台普通超时：detail 含【最后阶段】尝试 1 次 · stopReason=timeout 与【最后工具结果摘要】无",
@@ -1430,7 +1440,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
   const settlement = bg.settled[0]?.settlement;
   check("后台非超时失败：settleTask state/outcome/stopReason 全为 failed，reason=detail，且无 result",
     bg.settled.length === 1
-    && deepEqual(settlement, { state: "failed", outcome: "failed", stopReason: "failed", reason: settled?.detail })
+    && deepEqual(settleCore(settlement), { state: "failed", outcome: "failed", stopReason: "failed", reason: settled?.detail })
     && !("result" in (settlement ?? {})),
     JSON.stringify(settlement).slice(0, 300));
 }
@@ -1645,7 +1655,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
       && detail.includes("【说明】以上为部分产出，非最终结论（不得当作任务成功产出）。"), detail.slice(0, 400));
     const settlement = bg.settled[0]?.settlement;
     check("后台迟到 resolve：settleTask 收到 timeout 三态，reason=detail",
-      bg.settled.length === 1 && deepEqual(settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
+      bg.settled.length === 1 && deepEqual(settleCore(settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: settled?.detail }),
       JSON.stringify(settlement).slice(0, 300));
   }
   {
@@ -1749,7 +1759,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
       && waitView?.runId === "child-susp" && waitView?.verdict === undefined,
       JSON.stringify(waitView).slice(0, 300));
     check("B1 任务表终态：settleTask 恰一次 timeout 三态，reason=detail",
-      bg.settled.length === 1 && deepEqual(bg.settled[0]?.settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
+      bg.settled.length === 1 && deepEqual(settleCore(bg.settled[0]?.settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
       JSON.stringify(bg.settled[0]?.settlement).slice(0, 240));
   }
 
@@ -1807,7 +1817,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
     check("B2 回落：任务表未登记挂起（suspendForHandoff 未调、getHandoffWait 无记录）",
       bg.suspended.length === 0 && taskId !== undefined && bg.getHandoffWait(taskId) === undefined, JSON.stringify({ suspended: bg.suspended.length }));
     check("B2 任务表终态仍为 timeout 三态，reason=detail",
-      bg.settled.length === 1 && deepEqual(bg.settled[0]?.settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
+      bg.settled.length === 1 && deepEqual(settleCore(bg.settled[0]?.settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
       JSON.stringify(bg.settled[0]?.settlement).slice(0, 200));
   }
 
@@ -1865,7 +1875,7 @@ function withTimeout(promise: Promise<any>, ms: number, sentinel: any): Promise<
     const taskId = bg.prepared[0]?.taskId;
     check("B2b 任务表登记挂起（suspendForHandoff 1 次、getHandoffWait stage=suspended），终态 timeout 三态且 reason=detail",
       bg.suspended.length === 1 && taskId !== undefined && bg.getHandoffWait(taskId)?.stage === "suspended" && bg.getHandoffWait(taskId)?.handoffId === rec?.handoffId && bg.settled.length === 1
-      && deepEqual(bg.settled[0]?.settlement, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
+      && deepEqual(settleCore(bg.settled[0]?.settlement), { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: done?.detail }),
       JSON.stringify(bg.settled[0]?.settlement).slice(0, 200));
   }
 

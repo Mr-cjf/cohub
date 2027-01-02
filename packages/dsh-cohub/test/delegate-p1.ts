@@ -4,6 +4,7 @@
 // 用法：bun run test/delegate-p1.ts（或 node test/delegate-p1.ts，node >= 24 类型剥离）
 import { createDelegateTool, DELEGATE_PERSONA } from "../src/delegate.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 /** delegate 注入的特有标记：技能内容里 P0 已有「## 执行器环境契约」段落，故用带围栏的「--- … ---」区分 */
 const DELEGATE_CONTRACT_MARKER = "--- 执行器环境契约（通用原则 + 探测式自适应） ---";
@@ -225,7 +226,7 @@ function check(name: string, cond: boolean) {
   };
   const tool = createDelegateTool(makeCtx(start), () => []);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
-  check("返回完成结果", out === "完成结果");
+  check("返回完成结果", stripDeliverableReceipts(out) === "完成结果");
 }
 
 // ---- 用例 6：agentOptions 路由不回归 ----
@@ -296,7 +297,10 @@ function check(name: string, cond: boolean) {
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   // 路由回执（0.13.34）会在正文后追加 `\n\n[路由回执 …]` 尾段：正文语义不变，断言行首即可。
   check("listModels 抛错时委派仍成功",
-    out === "OK" || (typeof out === "string" && out.startsWith("OK\n\n[路由回执")));
+    (() => {
+      const stripped = stripDeliverableReceipts(out);
+      return stripped === "OK" || stripped.startsWith("OK\n\n[路由回执");
+    })());
   check("降级为不传 model（provider 仍覆盖）", captured?.agentOptions?.provider === "ghost" && captured?.agentOptions?.model === undefined);
 }
 
@@ -352,8 +356,10 @@ function check(name: string, cond: boolean) {
   tool = createDelegateTool(ctx, () => [{ name: "co-planner", provider: "p1", model: "m2", reasoningEffort: "low" }]);
   const outUnsupported = await tool.execute({ skill: "co-planner", prompt: "任务", background: false }, makeExec());
   check("模型无 reasoning 元数据 → 丢弃强度但保留 provider/model",
-    (outUnsupported === "OK"
-      || (typeof outUnsupported === "string" && outUnsupported.startsWith("OK\n\n[路由回执")))
+    (() => {
+      const stripped = stripDeliverableReceipts(outUnsupported);
+      return stripped === "OK" || stripped.startsWith("OK\n\n[路由回执");
+    })()
     && captured?.agentOptions?.provider === "p1"
     && captured?.agentOptions?.model === "m2" && captured?.agentOptions?.reasoningEffort === undefined);
   check("丢弃强度时记录告警", warns.some(w => w.includes("不支持推理强度")));
@@ -439,7 +445,10 @@ function check(name: string, cond: boolean) {
   const tool = createDelegateTool(ctx, () => [{ name: "co-fixer", provider: "deepseek-official", model: "m1" }]);
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("delegate 正常返回结果",
-    out === "0.2.1 完成" || (typeof out === "string" && out.startsWith("0.2.1 完成\n\n[路由回执")));
+    (() => {
+      const stripped = stripDeliverableReceipts(out);
+      return stripped === "0.2.1 完成" || stripped.startsWith("0.2.1 完成\n\n[路由回执");
+    })());
   check("spawn 次数 = 1", spawnCount === 1);
 
   const spec = rawSpecs[0];
@@ -518,7 +527,7 @@ function check(name: string, cond: boolean) {
   // helper 的取值优先级（delegate-failure.ts，会话 → 诊断 → 残留载荷 → 输出）是已锁定基线：
   // partial 正文排在诊断之后（旧 partial 可能过期，不得遮掉真正终止原因），
   // 但它仍逐字保留在 cause.partial 里（结构化 metadata 不丢）。
-  check("错误消息回传宿主诊断原文", msg === DIAG);
+  check("错误消息回传宿主诊断原文", stripDeliverableReceipts(msg) === DIAG);
   check("错误消息不再拼 diagnostic: 标签", !msg.includes("; diagnostic: "));
   check("错误消息不再套 stopped with reason 模板", !msg.includes("stopped with reason"));
   check("partial 正文保留在 cause.partial", err?.cause?.partial === "半成品");

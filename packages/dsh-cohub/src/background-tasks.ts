@@ -91,6 +91,8 @@ export type {
 } from "./background-pause.ts";
 import { readBackgroundResult } from "./background-result.ts";
 import type { BackgroundResultRef, BackgroundResultSlice } from "./background-result.ts";
+// 固定交付文件元信息（结构化字段，进任务记录与快照；不参与任何文本预算）。
+import type { DeliverableInfo } from "./deliverable.ts";
 // 超时挂起后的主代理裁决通道（第 1–2 步）：只值导入服务名常量与纯校验函数；
 // background-handoff.ts 不反向值导入本文件（background-pause 只 type 导入本文件），无循环依赖。
 import {
@@ -234,6 +236,8 @@ export interface BackgroundTaskSettlement {
   readonly runId?: string;
   /** 可选：最终原文的私有引用凭据；仅由提交方在首次 completed 结算时附带，不参与快照/事件。 */
   readonly fullResult?: BackgroundFullResultClaim;
+  /** 可选：固定交付文件元信息（path / bytes / exists，写失败也带 exists:false）；随终态持久化。 */
+  readonly deliverable?: DeliverableInfo;
 }
 
 /** 最近一次 cancel 失败（抛错 / 异步 reject / 返回 ok:false）的记录。 */
@@ -302,6 +306,8 @@ export interface BackgroundTaskSnapshot {
   readonly reason?: string;
   /** stop 裁决后的可复用窗口（只读视图；从未 park 时省略）。 */
   readonly reusable?: BackgroundReusableView;
+  /** 固定交付文件元信息（path / bytes / exists / stopReason / degraded / error）；未结算时省略。 */
+  readonly deliverable?: DeliverableInfo;
 }
 
 export interface BackgroundTaskListFilter {
@@ -831,6 +837,8 @@ interface Entry {
   handoffReclaim?: HandoffReclaim;
   /** 私有：stop 确认后的可复用窗口（句柄所有权唯一；快照只给只读视图 BackgroundReusableView）。 */
   park?: HandoffPark;
+  /** 固定交付文件元信息（终态结算时写入；快照只读暴露，绝不进事件正文）。 */
+  deliverable?: DeliverableInfo;
   readonly lock: Mutex;
 }
 
@@ -1837,6 +1845,7 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       ...(entry.stopReason === undefined ? {} : { stopReason: entry.stopReason }),
       ...(entry.reason === undefined ? {} : { reason: entry.reason }),
       ...(entry.park === undefined ? {} : { reusable: reusableView(entry.park) }),
+      ...(entry.deliverable === undefined ? {} : { deliverable: Object.freeze({ ...entry.deliverable }) }),
     };
   }
 
@@ -2181,6 +2190,8 @@ export function createBackgroundTaskRegistry(options: BackgroundTaskRegistryOpti
       if (nonEmpty(settlement.dispatchId)) entry.dispatchId = settlement.dispatchId;
       if (nonEmpty(settlement.childSessionId)) entry.childSessionId = settlement.childSessionId;
       if (nonEmpty(settlement.runId)) entry.runId = settlement.runId;
+      // 固定交付文件元信息：随终态结算持久化（写失败也带 exists:false，终态照常结算）。
+      if (settlement.deliverable !== undefined) entry.deliverable = settlement.deliverable;
       if (!Number.isInteger(entry.attempt) || entry.attempt < 1) entry.attempt = 1;
       if (nonEmpty(entry.dispatchId)) {
         rememberAttempt(entry, {

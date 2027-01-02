@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.31.2。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.3。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -463,6 +463,17 @@ skills:
 - 空串与纯空白视为「未配置」；在角色卡运行模型区点选「默认」会清空该字段。
 - 本字段可选、无默认值：不配置时解析结果不含该键，设置页也不会把默认档写回每条路由。
 
+### 子代理交付文件（.cohub/deliverables）
+
+每个子代理任务都有一个**固定交付文件**，由运行时在任务结束时**自动写出**（不依赖提示词要求、也不依赖子代理自觉落盘）：
+
+- **路径**：`<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`（`taskId` 做路径消毒、防穿越；`attempt` 为第几次尝试，避免同任务重试相互覆盖）。工作区不可写时会降级到 `$DSH_HOME/cohub/deliverables/` 下同名文件并在字段里标 `degraded:true`——**以返回的 `path` 绝对路径为准**。
+- **写入时机**：子代理 run 结束（completed / max-tokens / failed / 取消 / 超时）时由运行时代码写出，写入失败**不阻断**任务终态（字段 `exists:false`，可能带 `degraded` / `error`）。
+- **文件头部字段**：`taskId` / `skill` / `attempt` / `stopReason` / `truncated` / `status` / `writtenAt` / `promptDigest`；头部之后是**未裁剪的完整正文**（展示层裁剪只发生在回传给父会话的文本里，交付文件始终是全文）。
+- **三处结构化字段**：`delegate_batch` 回执、任务完成通知、`delegate_control({ action: "result" })` 的返回里都有 `deliverable` 字段（`{ path, bytes, exists }`，`result` 另可带 `stopReason` / `degraded` / `error`）。该字段来自任务记录、不做文本裁剪，也不进 `result` 的分页字节 / `nextOffset`。
+- **父代理怎么用**：以回执里的 `deliverable.path` 为准**直接读交付文件**（有读工具的代理直接 read；纯调度代理把该路径交给 co-explorer 读），不要依赖回执正文里的复述，也不需要子代理「把路径写在正文里」——提示词只是补充，机制上路径由运行时给出。
+- **保留策略**：交付文件**默认不自动删除**（`fileRetention` 只清理 `os.tmpdir()` 下的 spill 临时文件，不碰工作区交付物），可随时手动清理 `.cohub/deliverables/`。`.cohub/` 已列入 `.gitignore`，不入库。
+
 ### 中间文件清理（fileRetention）
 
 CoHub 的中间文件（子代理结果/后台任务全文的 spill 落盘）由宿主 `spillStore`
@@ -723,6 +734,7 @@ node test/env-sig-p3.ts    # 环境契约持久化（50 用例）
 node test/skills-contract.ts # 技能契约：四角色验证纪律 + 证据复用 + 扩大条件（直接读 skills/*.md）
 node test/delegation-without-context-gate.ts # 移除 250K 上下文门控回归（超 250K 仍可单发 / 批量派发）
 node --no-warnings test/spill-gc.ts  # 中间文件清理（fileRetention）：TTL + 总量上限 + 安全边界（不碰工作区交付物）
+node --no-warnings test/deliverable.ts  # 固定交付文件：路径消毒 / 三通道字段 / 展示层裁剪文案 / 写失败不阻断
 npm run test:runtime      # DSH 0.2 运行期契约（真实 schemastery/Volatile/defineTool + cordis 挂载）
 npm run test:host         # DSH 0.2 宿主集成门禁（真实 Loader/SettingsForms/subagents/app-boot preflight）
 npm run test:dsh-compat -- --sdk <独立安装 @deepseek-ai/dsh 后的 node_modules 绝对路径> --version <精确版本>
@@ -754,6 +766,7 @@ src/
   env-signatures.ts     环境契约持久化（EnvSignatureLearner + 缓存）
   chinese.ts            中文身份与提示词文本
   result-budget.ts      子代理输出预算裁剪
+  deliverable.ts        子代理固定交付文件（任务结束自动写出 .cohub/deliverables/<taskId>#<attempt>.md）
   spill-gc.ts           中间文件自动清理（fileRetention：TTL / 总量上限 / 只扫 dsh-spill-* 临时目录）
   text-utils.ts         文本处理小工具
   skills.ts             generate-skills.ts 生成物（禁止手编）
@@ -777,12 +790,14 @@ test/
   skills-contract.ts    技能契约（四角色验证纪律 + 证据复用）
   delegation-without-context-gate.ts  移除 250K 上下文门控回归（超 250K 仍可派发）
   spill-gc.ts           中间文件自动清理（fileRetention：TTL / 总量上限 / 安全边界）
+  deliverable.ts        固定交付文件（路径消毒 / 三通道字段 / 展示层裁剪文案 / 写失败不阻断）
   route-receipt-rc5.ts  旧版 0.2.2-rc.5 路由回执生命周期离线验收（test:rc5）
   preset-copy.ts        preset 递归复制（含真实 preset 结构断言）
   preset-install.ts     preset 安装/升级台账（用户改动保护 + 孤儿清理 + 降级）
   preset-schema.ts      preset YAML schema 断言（persona.prefix / 无 text: / 不挂 tool-cordis / 无 tab 缩进）
   preset-persona-prompt.ts  persona 模板真实插值回归（未知变量 {{cwd}} 必须抛错；修复后模板可装配）
   types/                strict 类型检查入口（runtime-0.2.ts）
+  helpers/deliverable.ts  交付文件回执剥离辅助（断言正文逐字时剥掉回执行）
 cordis.patch.yml     bundle patch（含 P1/P3 全部 profile 字段示例）
 CHANGELOG.md         变更历史
 package.json         包定义与脚本

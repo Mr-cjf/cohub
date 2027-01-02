@@ -73,6 +73,13 @@ import {
 import { EnvSignatureLearner, envFingerprint, normalizeErrorSignature, pickEnvContractText, readEnvSignatures, writeEnvSignatures, type EnvContractFacts, type EnvFingerprint, type EnvSignaturesConfig } from "./env-signatures.ts";
 import { contentText } from "./text-utils.ts";
 import { formatTruncatedFailureFooter, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
+import {
+  deliverablePromptDigest,
+  formatDeliverableReceiptLine,
+  resolveDeliverableWorkspace,
+  writeDeliverable,
+  type DeliverableInfo,
+} from "./deliverable.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import {
   applyResultBudget,
@@ -3223,6 +3230,12 @@ export interface SubagentBudgetOptions {
   /** 来源工具名（用于落盘命名） */
   toolName?: string;
   /**
+   * 固定交付文件绝对路径（`.cohub/deliverables/<taskId>#<attempt>.md`）。
+   * 透传给 result-budget：非受管文案的省略标记写明「完整原文见交付文件 <路径>」；
+   * 受管（onFullResult）文案继续用 jobId 续读，不受影响。
+   */
+  deliverablePath?: string;
+  /**
    * 完整原文引用的可选回调（后台调用方接线用）。
    * 仅在产生引用后触发一次：引用与裁剪开关解耦——被裁剪时复用预算落盘并要求原文校验成功；
    * 未裁剪的短结果（含空文本）内联；未裁剪的大文本独立走同一原生 spill。保存失败不产生引用。
@@ -3269,6 +3282,8 @@ export async function budgetSubagentResult(
         // 后台委派已接线 onFullResult → 输出走受管文案：不暴露真实 locator，
         // 引导按回执 jobId 调 delegate_control 的 result / nextOffset 续读；落盘失败明确不可读回。
         managed: onFullResult !== undefined,
+        // 固定交付文件路径（仅非受管文案使用）：省略标记里写明「完整原文见交付文件 <路径>」。
+        ...(options.deliverablePath === undefined ? {} : { deliverablePath: options.deliverablePath }),
       });
       resultText = budgeted.text;
       truncated = budgeted.truncated;
@@ -3816,6 +3831,11 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
       // 批2：后台任务草稿（仅后台提交时设置）。reportAttemptBind 据此把 dispatchId / attempt /
       // childSessionId / runId 写回控制表 —— 补上「jobId → childSessionId」记录。
       let bgTaskRef: BackgroundTaskDraft | undefined;
+      // 固定交付文件（运行时保证写，不靠提示词）：最近一次写出的结构化元信息。
+      // 后台 settle 兜底据此判断「是否已写」；前台 success / failed 出口用它拼回执行。
+      let lastDeliverable: DeliverableInfo | undefined;
+      // 交付文件头部的 prompt 摘要（sha256 前 16 位；由 attempt 循环内的 promptText 生成后记录）。
+      let lastPromptDigest: string | undefined;
       // 主动取消「先交接再停」的运行态观测（仅后台单发读取；前台不读，零行为变化）：
       // lastBgChildSessionId 在 reportAttemptBind 同步记录（不等 lastRunId 循环外赋值）；
       let lastBgChildSessionId = "";
@@ -3971,6 +3991,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             // off 时为空串 → 与旧版逐字节一致（空串拼接不改变任何字符）
             outputContractText,
           });
+          // 固定交付文件头部的 prompt 摘要（sha256 前 16 位，不落原文）。
+          lastPromptDigest = deliverablePromptDigest(promptText);
 
           // N2（P3-1）：启用时自建 AbortController 并转发 exec.signal（T3：父中止 → 子中止）；
           // 看门狗在 start 之前挂事件总线；enabled=false 时保持 P1 原路径（signal 直传，不注册监听）。
@@ -4551,6 +4573,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             // P4：成功路径 —— childSessionId 用 run.id（契约上等于子会话 session.id）
             reportAttempt(String(run?.id ?? ""), "completed", "completed");
             const rawResult = contentText(outcome.output);
+            // 固定交付文件（成功出口，正文定稿后、契约/预算之前）：写未裁剪全文。
+            // taskId 取控制表 id（后台）或本次派发的 dispatchId（前台单发无控制表 id）。
+            lastDeliverable = writeDeliverable({
+              workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
+              taskId: bgTaskRef?.taskId ?? dispatchId,
+              attempt: attemptNo,
+              skill: skill.name,
+              stopReason: "completed",
+              truncated: false,
+              status: "completed",
+              content: rawResult,
+              ...(lastPromptDigest === undefined ? {} : { promptDigest: lastPromptDigest }),
+              onWarn: (message) => ctx.logger?.warn?.(message),
+            });
             // 波3 校验点（delegate）：仅 lite | strict 且该角色登记了契约时进入。
             // 违约标记 contractMark 拼在 budgeted + degradeNotes **之后**（与降级提示同一位置逻辑：
             // 放进被裁剪的文本里会被 applyResultBudget 切掉，等于标记静默）。
@@ -4584,6 +4620,8 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               scope: "delegate",
               label: skillTag,
               enabled: budget.enabled,
+              // 固定交付文件路径 → 裁剪省略标记里直接给出可读路径（不参与预算/不丢头）。
+              ...(lastDeliverable?.path === undefined ? {} : { deliverablePath: lastDeliverable.path }),
             });
             // 主动取消/外层中止（outerSignal 在预算落盘期间新触发 abort）时，saveText 挂起不得拖住收口：
             // 迟到预算结果不充当正文；预先挂拒绝消费防无主拒绝。
@@ -4639,7 +4677,10 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
               }
               return budgeted + clippedNotes + contractMark;
             }
-            return budgeted + clippedNotes + formatRouteReceipt(routeReceipt) + contractMark;
+            // 固定交付文件行（不参与预算裁剪）：恒在正文之前 —— 正文被裁剪时它也始终可见。
+            const deliverableLine = formatDeliverableReceiptLine(lastDeliverable);
+            return (deliverableLine.length > 0 ? deliverableLine + "\n" : "")
+              + budgeted + clippedNotes + formatRouteReceipt(routeReceipt) + contractMark;
           }
           lastReason = String(outcome?.stopReason ?? "unknown");
           // 兜底取真实错误（宿主把失败归一成 stopReason="error" 时 diagnostic 恒为 undefined）：
@@ -4726,6 +4767,20 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
         const errText = isTruncatedStopReason(lastReason)
           ? errTextBase + formatTruncatedFailureFooter()
           : errTextBase;
+        // 固定交付文件（失败 / max-tokens / 中止出口）：errText 已定稿（含截断标注）→ 立即写全文。
+        // taskId 取控制表 id（后台）→ 最后一次派发的 dispatchId（前台单发）→ skill 兜底。
+        lastDeliverable = writeDeliverable({
+          workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
+          taskId: bgTaskRef?.taskId ?? lastDispatch.dispatchId ?? ("delegate-" + skill.name),
+          attempt: lastDispatch.attemptNo ?? 1,
+          skill: skill.name,
+          stopReason: lastReason,
+          truncated: isTruncatedStopReason(lastReason),
+          status: lastReason,
+          content: errText,
+          ...(lastPromptDigest === undefined ? {} : { promptDigest: lastPromptDigest }),
+          onWarn: (message) => ctx.logger?.warn?.(message),
+        });
         // 输出上限截断：partial 是唯一产出 → 允许落盘（不再整段丢弃）。只在最终失败出口落盘一次；
         // 落盘有界等待（PARTIAL_SPILL_TIMEOUT_MS），超时 / 失败回落纯裁剪，绝不挂住失败出口。
         if (budget.enabled && isTruncatedStopReason(lastReason) && lastPartialRaw.length > budget.partialMaxChars) {
@@ -4825,9 +4880,14 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
             ...(timeoutToolDigest === undefined ? {} : { toolDigest: timeoutToolDigest }),
           })
           : undefined;
-        const err: any = new Error(errText + formatRouteReceipt(failureReceipt));
+        // 固定交付文件行：与路由回执同位置追加在失败原文之后（不参与预算裁剪）。
+        const failureDeliverableLine = formatDeliverableReceiptLine(lastDeliverable);
+        const err: any = new Error(errText
+          + (failureDeliverableLine.length > 0 ? "\n\n" + failureDeliverableLine : "")
+          + formatRouteReceipt(failureReceipt));
         err.cause = {
           stopReason: lastReason,
+          ...(lastDeliverable === undefined ? {} : { deliverable: lastDeliverable }),
           ...(lastDiagnostic === undefined ? {} : { diagnostic: lastDiagnostic }),
           partial: lastPartial,
           ...(lastPartialBudget === lastPartial ? {} : { partialBudget: lastPartialBudget }),
@@ -5143,22 +5203,48 @@ export function createDelegateTool(ctx: any, getRoutes: SkillRouteSource, config
                 // 批2：终态结算（first-wins）。经控制表取消时已先结算 cancelled，这里对 killed 的结算会被忽略。
                 const settledDone = done.then(async (settled: any) => {
                   try {
+                    // 固定交付文件兜底：上面各出口都没写成功（取消 / 超时 / 启动失败 / 其它终态）时补写，
+                    // 用最终可交付文本（job result / detail）；无正文写占位。保证路径确定 + exists 明确。
+                    if (lastDeliverable?.exists !== true) {
+                      const status = typeof settled?.status === "string" ? settled.status : "unknown";
+                      const finalText = typeof settled?.result === "string" && settled.result.length > 0
+                        ? settled.result
+                        : (typeof settled?.detail === "string" ? settled.detail : "");
+                      lastDeliverable = writeDeliverable({
+                        workspace: resolveDeliverableWorkspace(ctx, exec?.agent),
+                        taskId: bgTask.taskId,
+                        attempt: lastBgAttemptNo,
+                        skill: skill.name,
+                        stopReason: status,
+                        truncated: status === MAX_TOKENS_STOP_REASON,
+                        status,
+                        content: finalText.length > 0 ? finalText : "（无正文）\nreason: " + status,
+                        onWarn: (message) => ctx.logger?.warn?.(message),
+                      });
+                    }
+                    const deliverableField = lastDeliverable === undefined ? {} : { deliverable: lastDeliverable };
                     if (settled?.status === "completed") {
-                      await backgroundTasks.settleTask(bgTask.taskId, { state: "completed", outcome: "completed", stopReason: "completed" });
+                      await backgroundTasks.settleTask(bgTask.taskId, {
+                        state: "completed", outcome: "completed", stopReason: "completed", ...deliverableField,
+                      });
                     } else if (settled?.status === "killed") {
                       const parentAborted = parentSig?.aborted === true;
                       await backgroundTasks.settleTask(bgTask.taskId, parentAborted
-                        ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
-                        : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                        ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted", ...deliverableField }
+                        : { state: "cancelled", stopReason: "killed", reason: "job-killed", ...deliverableField });
                     } else if (settled?.status === "timeout") {
                       // 任务 #4：超时统一记 timeout（与 delegate_batch 同一语义）；result 由宿主 jobs 记下（不在这里改）。
                       const detail = typeof settled?.detail === "string" && settled.detail.length > 0
                         ? settled.detail
                         : "delegate 超时（部分产出，非最终结论）";
-                      await backgroundTasks.settleTask(bgTask.taskId, { state: "timeout", outcome: "timeout", stopReason: "timeout", reason: detail });
+                      await backgroundTasks.settleTask(bgTask.taskId, {
+                        state: "timeout", outcome: "timeout", stopReason: "timeout", reason: detail, ...deliverableField,
+                      });
                     } else {
                       const detail = typeof settled?.detail === "string" ? settled.detail : "子代理未完成";
-                      await backgroundTasks.settleTask(bgTask.taskId, { state: "failed", outcome: "failed", stopReason: "failed", reason: detail });
+                      await backgroundTasks.settleTask(bgTask.taskId, {
+                        state: "failed", outcome: "failed", stopReason: "failed", reason: detail, ...deliverableField,
+                      });
                     }
                   } catch (error) {
                     ctx.logger?.warn?.("[cohub background] 控制表终态结算失败（已忽略）：" + describeBgFallback(error));

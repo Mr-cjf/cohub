@@ -239,6 +239,43 @@ function idsOf(snapshot: BackgroundTaskSnapshot): Record<string, any> {
   return out;
 }
 
+/**
+ * 任务记录上的交付文件字段（宽松读取：字段由运行时在任务结束时写入，类型可能晚于本文件落地）。
+ * 归一保留 path（非空字符串）、bytes（非负有限数）、exists（布尔）；三者缺一即省略，
+ * 另透传 stopReason / degraded / error 等诊断字段（不伪造）。
+ */
+interface ResultDeliverableView {
+  path: string;
+  bytes: number;
+  exists: boolean;
+  stopReason?: string;
+  degraded?: boolean;
+  error?: string;
+}
+
+function deliverableViewOf(snapshot: unknown): ResultDeliverableView | undefined {
+  if (snapshot === null || typeof snapshot !== "object") return undefined;
+  let raw: unknown;
+  try {
+    raw = Reflect.get(snapshot as object, "deliverable");
+  } catch {
+    return undefined;
+  }
+  if (raw === null || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const path = typeof record.path === "string" && record.path.length > 0 ? record.path : undefined;
+  const bytes = typeof record.bytes === "number" && Number.isFinite(record.bytes) && record.bytes >= 0
+    ? record.bytes
+    : undefined;
+  const exists = typeof record.exists === "boolean" ? record.exists : undefined;
+  if (path === undefined || bytes === undefined || exists === undefined) return undefined;
+  const view: ResultDeliverableView = { path, bytes, exists };
+  if (typeof record.stopReason === "string" && record.stopReason.length > 0) view.stopReason = record.stopReason;
+  if (typeof record.degraded === "boolean") view.degraded = record.degraded;
+  if (typeof record.error === "string" && record.error.length > 0) view.error = record.error;
+  return view;
+}
+
 function reject(action: string, code: BackgroundControlRejectCode, reason: string, snapshot?: BackgroundTaskSnapshot, extra: Record<string, any> = {}): Record<string, any> {
   return {
     ok: false,
@@ -716,6 +753,9 @@ export async function executeDelegateControl(
     if (!validResultSlice(slice)) {
       return reject(action, "NOT_FOUND", "暂无可读的任务结果：任务未产出最终文本，或结果已过期。", snapshot, context);
     }
+    // 固定交付文件（运行时自动写出，结构化短字段）：不进分页字节，不影响 nextOffset / limit / total；
+    // 任务记录尚无该字段时省略，绝不伪造路径或字节数。
+    const deliverable = deliverableViewOf(snapshot);
     return {
       ok: true,
       action,
@@ -727,6 +767,7 @@ export async function executeDelegateControl(
       total: slice.total,
       hasMore: slice.hasMore,
       text: slice.text,
+      ...(deliverable === undefined ? {} : { deliverable }),
     };
   }
 
@@ -927,12 +968,12 @@ export async function executeDelegateControl(
 const DESCRIPTION = [
   "后台任务控制面（delegate_control）：查看并控制本会话经 delegate_batch 提交的后台任务（数据源为 cohubBackgroundTasks 服务）。",
   "【按需查看】list / status 按需调用（例如需要找回 taskId / jobId，或核实某个任务的控制结果时）；不要求每轮调用 list。需要定位任务时用 list（默认只列未终态；includeTerminal:true 含终态），不要沿用记忆里的旧 jobId。",
-  "【结果读取】通知已内联完整正文时直接使用，不重复读；缺正文时才按 jobId 用 job_output 非阻塞读一次。result 只对被裁剪的受管任务按需调用（taskId 或 jobId；不接受 path / locator 等路径或外部定位参数），仅对 state=completed 的任务有效；长正文按 nextOffset 分页续读（UTF-8 字节 offset/limit），不重复读已取到的段。list / status 不读取结果正文，也不自动触发任何查询；status 可附已固化的有界交接摘要。附加通道：result 带 continuationId 时读取续作 service 的分页正文；该通道不读取旧 task/job 结果，也不自动查询，失败不附底层错误与文件路径。",
+  "【结果读取】通知已内联完整正文时直接使用，不重复读；缺正文时才按 jobId 用 job_output 非阻塞读一次。result 只对被裁剪的受管任务按需调用（taskId 或 jobId；不接受 path / locator 等路径或外部定位参数），仅对 state=completed 的任务有效；长正文按 nextOffset 分页续读（UTF-8 字节 offset/limit），不重复读已取到的段。list / status 不读取结果正文，也不自动触发任何查询；status 可附已固化的有界交接摘要。附加通道：result 带 continuationId 时读取续作 service 的分页正文；该通道不读取旧 task/job 结果，也不自动查询，失败不附底层错误与文件路径。固定交付文件：任务结束时运行时自动写出 `<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`，回执 / 通知 / result 的结构化 `deliverable` 字段给出其绝对路径；父代理以该字段为准直接读交付文件，不必为取正文反复按 result 分页搬运。",
   "【身份与权限】调用方身份只取自宿主注入的 exec.agent（当前会话上下文），不接受任何模型自报的 actorSessionId / ownerSessionId 参数。只有任务 owner 会话，或当前真实存活的祖先会话（沿存活 agent 的 parentSession 链可走到当前 agent 实例）才能控制 / 读取该任务；否则 UNAUTHORIZED。任务不存在 NOT_FOUND；任务已终态 TERMINAL。整批 / 成员取消（batchId[/itemId]）只允许任务 owner 会话发起。",
   "【动作】",
   "· list：按需列出本会话（owner 或存活祖先）可见的后台任务。可选 batchId / itemId 过滤；includeTerminal（默认 false）。返回 {ok:true, action:\"list\", count, tasks:[{taskId, jobId, childSessionId, attempt, dispatchId, state, directionVersion, batchId, itemId, terminal, ...}]}，不附 gate。",
   "· status：按需查看单个任务（taskId 或 jobId）。返回 {ok:true, action:\"status\", 任务快照字段…}，不附 gate。任务有挂起交接时另附只读 handoff 投影：{handoffId, stage（suspended=等待裁决 | resuming=已接受续作裁决 | closing=收口中、停止待核实 | closed=已收口）, expiresAt（裁决绝对截止时间）, verdict, controlId, partialSummary（已有脱敏、有界摘要正文）, partialSummaryBytes, takeoverState, takeoverNewTaskId}；不附 verdictText 正文。有可复用窗口时另附快照的只读 reusable 状态（available / childSessionId / handoffId / parkedAt / expiresAt / consumedAt / releasedReason）；缺失字段不补造，查询不唤醒、不续期。",
-  "· result：读取已完成任务（state=completed）的最终文本，需 taskId（或 jobId）；仅 owner 或真实存活祖先会话可读（跨会话 UNAUTHORIZED）。按 UTF-8 字节分页：offset 默认 0（非负安全整数），limit 默认 4096（安全整数，范围 4..8192）。返回 {ok:true, action:\"result\", taskId, jobId, childSessionId, attempt, dispatchId, state, terminal, directionVersion, callerSessionId, authorizedAs, offset, nextOffset, total, hasMore, text}：total 为 UTF-8 总字节数，text 为从 offset 起的至多 limit 字节的完整 UTF-8 片段（不会切断多字节字符），下一段从 nextOffset 读取，hasMore=false 表示已读完。暂无可读结果 / 已过期 / 未完成时返回简明 ok:false（NOT_FOUND / INVALID_STATE，不附底层错误与文件路径）；不接受的路径类参数或分页参数非法返回 CONFLICT。",
+  "· result：读取已完成任务（state=completed）的最终文本，需 taskId（或 jobId）；仅 owner 或真实存活祖先会话可读（跨会话 UNAUTHORIZED）。按 UTF-8 字节分页：offset 默认 0（非负安全整数），limit 默认 4096（安全整数，范围 4..8192）。返回 {ok:true, action:\"result\", taskId, jobId, childSessionId, attempt, dispatchId, state, terminal, directionVersion, callerSessionId, authorizedAs, offset, nextOffset, total, hasMore, text, deliverable?}：total 为 UTF-8 总字节数，text 为从 offset 起的至多 limit 字节的完整 UTF-8 片段（不会切断多字节字符），下一段从 nextOffset 读取，hasMore=false 表示已读完；deliverable 是任务记录上的固定交付文件短字段 {path, bytes, exists, stopReason?, degraded?, error?}（绝对路径；写入失败 / 缺失时 exists:false），不进分页字节、不改 nextOffset / limit。暂无可读结果 / 已过期 / 未完成时返回简明 ok:false（NOT_FOUND / INVALID_STATE，不附底层错误与文件路径）；不接受的路径类参数或分页参数非法返回 CONFLICT。",
   "· steer：给运行中的后台子代理追加新方向；需要 taskId（或 jobId）+ 非空 message。任务必须 running 且已绑定子代理，否则 INVALID_STATE / CONFLICT；成功 directionVersion 递增。返回 code=STALE_DIRECTION 或 TERMINAL 时表示：本次消息可能已送达子代理（进入其 inbox），仅结果作废（STALE_DIRECTION 以最新方向为准 / TERMINAL 已终态不回滚）。等待主代理裁决的挂起任务改用【裁决】段的 handoffId + verdict（不需要 message）；等待裁决期间无三字段的普通 steer 会被拒绝。",
   "【裁决】超时挂起、等待主代理裁决的后台任务，沿用 action:\"steer\" 的可选参数 handoffId + verdict（+ verdictText）提交（不是新动作，不需要 message）。四种裁决：continue=保留原目标与未完成项、按原验收条件继续（由主代理按回执以新任务接手，不保留进程）；redirect=改向，必须带非空 verdictText 写明新目标及验收条件；guide=引导，必须带非空 verdictText 写指导语（不改变原目标；要改目标用 redirect）；stop=停止（可省略 verdictText；不派新任务）。handoffId 与 verdict 必须成对同时提供，verdictText 只能随二者出现；三者只传其一或只传 verdictText 返回 CONFLICT。verdict 只接受 continue / redirect / guide / stop；guide / redirect 缺非空 verdictText 返回 CONFLICT；continue / stop 可省略 verdictText（带非空 verdictText 会被拒绝）。verdictText 超过 2000 字符按上限截断（末尾 …）并在回执标注 verdictTextTruncated:true。返回 {ok:true, action:\"steer\", handoffId, verdict, verdictStatus:claimed|replayed, handoffStage:resuming|closing|closed, verdictText?}；stop 未确认时 ok:false（CONFLICT，handoffStage:closing，不冒充已停）。等待裁决期间普通 steer 被拒绝。例：action:\"steer\", taskId:\"<原任务>\", handoffId:\"<本轮>\", verdict:\"guide\", verdictText:\"先复现失败用例，保留原验收条件\"。",
   "· pause / resume：需要 taskId（或 jobId），可选 reason。受宿主能力门控：宿主不支持时返回 {ok:false, code:\"CAPABILITY_UNAVAILABLE\"} 与简短原因，任务状态不变，绝不表示已暂停 / 已恢复。pause 返回 state:\"interrupting\" 时仅表示暂停申请已登记、尚未确认暂停（不要当作已暂停），只有 state:\"paused\" 才确认已暂停；resume 成功且 state:\"running\" 才表示已恢复运行。",

@@ -38,6 +38,7 @@ import {
 import type { RouteReceipt } from "../src/route-receipt.ts";
 import { makeToolRunContext, makeSessionHeader, makeSessionId } from "./types/test-stubs.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 let pass = 0;
 let fail = 0;
@@ -399,7 +400,7 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   check("未配路由 → phase=confirmed", String(inherited.text ?? "").includes("confirmed"));
   check("未配路由 → 说明实际值取自子会话",
     String(inherited.text ?? "").includes("未指定 provider/model，实际值取自子会话"));
-  check("未配路由 → 正文仍在（回执只追加尾段）", String(inherited.text ?? "").startsWith("OK"));
+  check("未配路由 → 正文仍在（回执只追加尾段）", stripDeliverableReceipts(inherited.text).startsWith("OK"));
   check("未配路由 → 全程未读盘", inherited.reads.length === 0);
 
   // 批量同契约
@@ -659,7 +660,7 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   const jobText = String(settled?.result ?? "");
   check("后台 job 结果含 confirmed 回执", jobText.includes("confirmed") && jobText.includes("child=c1"));
   check("后台 job 结果写实际 provider", jobText.includes("实际 pa/m1"));
-  check("后台 job 结果以正文开头", jobText.startsWith("OK"));
+  check("后台 job 结果以正文开头", stripDeliverableReceipts(jobText).startsWith("OK"));
   check("后台 job 路径也未读盘", bg.reads.length === 0);
 
   // 批量后台提交：selected 回执同行归属 jobId
@@ -682,7 +683,8 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   const bgResult = String(bgOutcome?.result ?? "");
   check("批量后台 job 最终 completed，result 才带实际路由 pa/m1",
     bgOutcome?.status === "completed" && bgResult.includes("confirmed")
-    && bgResult.includes("child=c1") && bgResult.includes("实际 pa/m1") && bgResult.startsWith("OK"), bgOutcome);
+    && bgResult.includes("child=c1") && bgResult.includes("实际 pa/m1")
+    && stripDeliverableReceipts(bgOutcome?.result).startsWith("OK"), bgOutcome);
   check("批量后台 job 结算后未读盘", bgBatch.reads.length === 0);
 }
 
@@ -707,7 +709,7 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   check("job result 标出「实际≠预选：provider」", swapText.includes("实际≠预选：provider"));
   check("job result 仍是 confirmed 且带 childId",
     swapText.includes("confirmed") && swapText.includes("child=c1"));
-  check("job result 以正文开头（回执只追加尾段，job_output 渲染不被破坏）", swapText.startsWith("OK"));
+  check("job result 以正文开头（回执只追加尾段，job_output 渲染不被破坏）", stripDeliverableReceipts(swapText).startsWith("OK"));
   check("换商后台路径也未读盘", bgSwap.reads.length === 0);
 }
 
@@ -737,7 +739,7 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
     routes: [],
     withoutSessionsService: true,
   });
-  check("delegate 无路由无 sessions 服务：正文逐字等于子代理输出", single.text === "OK");
+  check("delegate 无路由无 sessions 服务：正文逐字等于子代理输出", stripDeliverableReceipts(single.text) === "OK");
   const batch = await runBatch({
     providers: ["pa"],
     models: { pa: ["m1"] },
@@ -756,7 +758,7 @@ const LEGAL = JSON.stringify(sampleFor(EXPLORER_SCHEMA));
   check("零噪音路径也未读盘", batch.reads.length === 0);
   const [plainOutcome] = await batch.settleAll();
   check("delegate_batch 同类情形：job 最终正文逐字等于子代理输出，无回执尾段",
-    plainOutcome?.status === "completed" && plainOutcome?.result === "OK"
+    plainOutcome?.status === "completed" && stripDeliverableReceipts(plainOutcome?.result) === "OK"
     && !String(plainOutcome?.result ?? "").includes("路由回执"), plainOutcome);
   check("delegate_batch 同类情形：job 结算后也未读盘", batch.reads.length === 0);
 }

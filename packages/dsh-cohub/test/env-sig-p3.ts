@@ -14,6 +14,7 @@ import {
 import { createDelegateTool } from "../src/delegate.ts";
 import { normalizeErrorSignature } from "../src/error-signature.mjs";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 const DELEGATE_DEFAULT_MARKER = "--- 执行器环境契约（通用原则 + 探测式自适应） ---";
 const VERIFIED_MARKER = "--- 执行器环境契约（本环境已验证） ---";
@@ -251,7 +252,7 @@ function makeTmpDir(): string {
   });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath } });
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
-  check("自动写: 正常完成", out === "OK");
+  check("自动写: 正常完成", stripDeliverableReceipts(out) === "OK");
   check("自动写: 缓存文件已写出", existsSync(cachePath));
   const cached = readEnvSignatures(cachePath);
   const fp = envFingerprint();
@@ -273,7 +274,7 @@ function makeTmpDir(): string {
   });
   const tool = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath } });
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
-  check("不达标: 正常完成", out === "OK");
+  check("不达标: 正常完成", stripDeliverableReceipts(out) === "OK");
   check("不达标: 未写出缓存文件", !existsSync(cachePath));
 }
 
@@ -320,7 +321,7 @@ function makeTmpDir(): string {
   });
   const toolW = createDelegateTool(ctx, () => [], { envSignatures: { use: "auto", confirmCount: 2, cachePath: badPath } });
   const out = await toolW.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
-  check("写失败: 不抛错且正常完成", out === "OK");
+  check("写失败: 不抛错且正常完成", stripDeliverableReceipts(out) === "OK");
 }
 
 // ---- 用例 8：纯函数（renderEnvContract / classify / isCacheValid / pick 优先级） ----

@@ -69,8 +69,62 @@ export interface BackgroundTerminalNotice {
   readonly outcome?: BackgroundTerminalOutcome;
   readonly stopReason?: string;
   readonly reason?: string;
+  /**
+   * 固定交付文件的短字段（结构清晰、取自任务记录，绝不参与任何文本裁剪/字节预算）：
+   * 运行时在子代理任务结束时自动写出 `<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`，
+   * 父代理以此绝对路径为准直接读交付文件；任务记录尚无该字段时省略（绝不伪造 path / bytes）。
+   */
+  readonly deliverable?: BackgroundTerminalDeliverable;
   /** 事件时间（宿主时间戳；缺失时取本机时钟）。 */
   readonly at: number;
+}
+
+/** 终态通知 / 回执 / result 三处共用的交付文件短字段。 */
+export interface BackgroundTerminalDeliverable {
+  /** 固定交付文件的绝对路径（`.cohub/deliverables/<taskId>#<attempt>.md` 或降级目录下的同名文件）。 */
+  readonly path: string;
+  /** 写入字节数（UTF-8）。 */
+  readonly bytes: number;
+  /** 文件是否真实存在于该路径（写失败 / 缺失时 false）。 */
+  readonly exists: boolean;
+}
+
+/**
+ * 把任务记录 / 事件上的 `deliverable` 宽松归一成短字段。
+ *
+ * 只接受 path 非空字符串、bytes 非负有限数、exists 布尔；任一缺失或非法 → undefined
+ * （宁可不给，也不伪造路径 / 字节数）。宽松读取是为兼容任务记录字段由运行时/并行改动补齐的时序。
+ */
+export function normalizeBackgroundDeliverable(value: unknown): BackgroundTerminalDeliverable | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  let path: unknown;
+  let bytes: unknown;
+  let exists: unknown;
+  try {
+    path = record.path;
+    bytes = record.bytes;
+    exists = record.exists;
+  } catch {
+    return undefined;
+  }
+  if (typeof path !== "string" || path.length === 0) return undefined;
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return undefined;
+  if (typeof exists !== "boolean") return undefined;
+  return Object.freeze({ path, bytes, exists });
+}
+
+/**
+ * 通知正文里的一行短文本（`交付文件: <路径>`）。
+ *
+ * 正文的 2048 字节上限不变（见 {@link TERMINAL_BACKGROUND_HANDOFF_NOTICE_BYTES}）：
+ * 调用方把这一行嵌进通知正文时须计入 2048 字节上限，超限时压缩摘要正文而不是丢掉这一行。
+ * 交付文件路径之外的字段（bytes / exists）走结构化 `deliverable` 字段，不写进正文。
+ */
+export function formatDeliverableNoticeLine(value: unknown): string | undefined {
+  const deliverable = normalizeBackgroundDeliverable(value);
+  if (deliverable === undefined) return undefined;
+  return "交付文件: " + deliverable.path;
 }
 
 /** 中继的累计计数（只增不减；dispose 不清零，没有 reset）。 */
@@ -107,6 +161,12 @@ export interface CreateBackgroundNoticeRelayOptions {
    * 它的 notifiedJobs / meta / maxAttempt 记忆；元数据与 attempt 记忆各自按最久未更新淘汰。
    */
   maxNotices?: number;
+  /**
+   * 可选的交付文件解析器：从任务记录（如 `cohubBackgroundTasks` 的 task 快照）按 taskId 读 `deliverable`。
+   * 未提供（或返回 undefined）时退回从 `background/state` 事件本体宽松读取同名字段；
+   * 归一结果不合规则不写入通知（不伪造）。
+   */
+  resolveDeliverable?: (taskId: string) => unknown;
 }
 
 export interface BackgroundNoticeRelay {
@@ -149,6 +209,7 @@ const DEFAULT_MAX_NOTICES = 512;
  */
 export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelayOptions = {}): BackgroundNoticeRelay {
   const deliver = typeof options.deliver === "function" ? options.deliver : undefined;
+  const resolveDeliverable = typeof options.resolveDeliverable === "function" ? options.resolveDeliverable : undefined;
   const logger = options.logger;
   const clock = typeof options.now === "function" ? options.now : () => Date.now();
   const maxNotices = typeof options.maxNotices === "number"
@@ -250,6 +311,24 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
     }
     const meta = metaByTask.get(state.taskId);
     const terminalState = state.state as BackgroundTerminalState;
+    // 交付文件短字段：优先从任务记录解析（resolveDeliverable），否则宽松读取事件上的同名可选字段。
+    // 解析失败 / 缺失一律省略，绝不影响通知入账与投递。
+    let rawDeliverable: unknown;
+    if (resolveDeliverable !== undefined) {
+      try {
+        rawDeliverable = resolveDeliverable(state.taskId);
+      } catch {
+        rawDeliverable = undefined;
+      }
+    }
+    if (rawDeliverable === undefined) {
+      try {
+        rawDeliverable = (state as unknown as { deliverable?: unknown }).deliverable;
+      } catch {
+        rawDeliverable = undefined;
+      }
+    }
+    const deliverable = normalizeBackgroundDeliverable(rawDeliverable);
     const notice: BackgroundTerminalNotice = Object.freeze({
       noticeId: "bgn:" + state.taskId,
       taskId: state.taskId,
@@ -267,6 +346,7 @@ export function createBackgroundNoticeRelay(options: CreateBackgroundNoticeRelay
       ...(state.outcome === undefined ? {} : { outcome: state.outcome }),
       ...(state.stopReason === undefined ? {} : { stopReason: state.stopReason }),
       ...(state.reason === undefined ? {} : { reason: state.reason }),
+      ...(deliverable === undefined ? {} : { deliverable }),
       at: typeof state.at === "number" ? state.at : clock(),
     });
     // 先入账再投递：即使 deliver 抛错或重入，也不会为同一任务再发第二条。
@@ -356,6 +436,11 @@ export type BackgroundHandoffNoticeStage = (typeof BACKGROUND_HANDOFF_NOTICE_STA
 export const DEFAULT_BACKGROUND_HANDOFF_NOTICE_BYTES = 4096;
 /** 终态通道（宿主 job 完成通知正文上限 2048 字节，含头）用的摘要预算：留约 250 字节给头。 */
 export const TERMINAL_BACKGROUND_HANDOFF_NOTICE_BYTES = 1800;
+/**
+ * 交付文件路径在通知正文里只放一行短文本（`交付文件: <path>`，用 {@link formatDeliverableNoticeLine} 生成）：
+ * 正文的 2048 字节上限**不变**，这一行计入上限（超限时压缩摘要正文，不丢路径行）；
+ * bytes / exists 等走结构化 `deliverable` 字段，不写进正文。
+ */
 
 // ── M3：待投通知的**有界**重试策略 ──────────────────────────────────────────────────────────
 /** 单条通知的最大投递尝试次数（含首次；用尽后不再重试，摘要转入超限滞留区）。 */

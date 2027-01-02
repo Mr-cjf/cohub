@@ -6,6 +6,7 @@
 // 用法：bun run test/stall-p3.ts（或 node test/stall-p3.ts，node >= 24 类型剥离）
 import { createDelegateTool, normalizeAdvisorySignals, StallWatchdog } from "../src/delegate.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -140,7 +141,7 @@ function check(name: string, cond: boolean) {
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { maxRetries: 1, retryDelayMs: 1, stall: { enabled: true, consecutiveErrors: 3, checkIntervalMs: 50 } } });
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
   check("S1: spawn=2（1 初始 + 1 重试）", spawnCount === 2);
-  check("S1: 最终完成", out === "OK");
+  check("S1: 最终完成", stripDeliverableReceipts(out) === "OK");
   check("S1: 重试 prompt 含 [重试 #1]", prompts[1]?.includes("[重试 #1]"));
   check("S1: 重试 prompt 含停滞诊断", prompts[1]?.includes("停滞诊断"));
   check("S1: 重试 prompt 含 S1 信号", prompts[1]?.includes("S1"));
@@ -166,7 +167,7 @@ function check(name: string, cond: boolean) {
   }
   const out = await p;
   check("健康: spawn=1（无误杀）", spawnCount === 1);
-  check("健康: 正常完成", out === "OK");
+  check("健康: 正常完成", stripDeliverableReceipts(out) === "OK");
 }
 
 // ---- 用例 4：宽限窗口——最近 30s 内成功过 → 不触发 ----
@@ -190,7 +191,7 @@ function check(name: string, cond: boolean) {
   }
   const out = await p;
   check("宽限: 不触发（spawn=1）", spawnCount === 1);
-  check("宽限: 正常完成", out === "OK");
+  check("宽限: 正常完成", stripDeliverableReceipts(out) === "OK");
 }
 
 // ---- 用例 5：maxRetries 预算不被停滞重试突破（maxRetries=2 → 停滞重试 ≤2，spawn ≤3） ----
@@ -243,7 +244,7 @@ function check(name: string, cond: boolean) {
   }
   const out = await p;
   check("S3: spawn=2", spawnCount === 2);
-  check("S3: 完成", out === "OK");
+  check("S3: 完成", stripDeliverableReceipts(out) === "OK");
   check("S3: 重试 prompt 含 S3", prompts[1]?.includes("S3"));
 }
 
@@ -270,7 +271,7 @@ function check(name: string, cond: boolean) {
   }
   const out = await p;
   check("S4: spawn=2", spawnCount === 2);
-  check("S4: 完成", out === "OK");
+  check("S4: 完成", stripDeliverableReceipts(out) === "OK");
   check("S4: 重试 prompt 含 S4", prompts[1]?.includes("S4"));
 }
 
@@ -296,7 +297,7 @@ function check(name: string, cond: boolean) {
   ctx._emit("child-1", { type: "assistant/chunk", data: { chunk: { type: "reasoning-delta", index: 0, text: "还在想" } } });
   const out = await p;
   check("S2: spawn=2", spawnCount === 2);
-  check("S2: 完成", out === "OK");
+  check("S2: 完成", stripDeliverableReceipts(out) === "OK");
 }
 
 // ---- 用例 9：recoverable=false → 停滞中止不重试，直接抛错带 cause.stall ----
@@ -342,7 +343,7 @@ function check(name: string, cond: boolean) {
   };
   const tool = createDelegateTool(ctx, () => [], { delegateRetry: { stall: { enabled: true } } });
   const out = await tool.execute({ skill: "co-fixer", prompt: "任务", background: false }, makeExec());
-  check("降级: 无事件源仍正常完成", out === "OK");
+  check("降级: 无事件源仍正常完成", stripDeliverableReceipts(out) === "OK");
   check("降级: spawn=1", spawnCount === 1);
 }
 

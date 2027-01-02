@@ -2,6 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.3] - 2027-01-02
+
+### 新增
+
+- **固定交付文件（`src/deliverable.ts`）。** 每个子代理任务结束时，**由运行时自动**把未裁剪的完整正文写到确定路径 `<workspace>/.cohub/deliverables/<taskId>#<attempt>.md`（不依赖提示词要求）：`taskId` 严格消毒防路径穿越、`attempt` 避免同任务重试互相覆盖，工作区不可用时降级到 `$DSH_HOME/cohub/deliverables/` 并标 `degraded:true`；文件头部是 HTML 注释块（`taskId` / `skill` / `attempt` / `stopReason` / `truncated` / `status` / `writtenAt` / `promptDigest`）。
+  - **三通道结构化 `deliverable` 字段（`path` / `bytes` / `exists`）**：`delegate_batch` 回执、任务完成通知、`delegate_control` 的 `result` 返回都带该字段；字段来自任务记录、不参与文本预算裁剪，也不计入 `result` 的分页字节 / `nextOffset`。父代理按回执给出的 `path` 直接读交付文件，不必再「找文件」。
+  - **预算裁剪文案改为「展示层裁剪（非模型截断）」并带交付文件路径 / 实际 `jobId`**：预算裁剪只发生在回传给父会话的展示文本，模型输出与交付文件始终是全文；非受管路径的省略标记写明交付文件路径（保留全文 locator 兜底），受管路径继续使用实际 `jobId` / `nextOffset` 读回文案。
+  - **写失败不阻断**：交付文件写入失败时任务终态不变，返回 `exists:false` 并 `warn`（含 `degraded` / `error`）；原子写（mkdir -p → 临时文件 → rename）不留半写文件。
+  - `.cohub/` 入 `.gitignore`（交付文件默认保留、不自动删除）；README 新增「子代理交付文件（.cohub/deliverables）」一节并同步目录结构与测试命令，`skills/*.md` 同步交付文件口径；新增 `test/deliverable.ts` 与 `test/helpers/deliverable.ts`；版本号升至 0.31.3。
+
 ## [0.31.2] - 2027-01-02
 
 ### 新增

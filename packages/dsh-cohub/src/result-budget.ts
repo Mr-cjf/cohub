@@ -111,6 +111,12 @@ const TAIL_RATIO = 0.35;
 const SEP = "\n\n";
 /** 无 locator 时的占位文案（落盘失败/未尝试写盘） */
 const LOCATOR_FALLBACK = "落盘失败";
+/**
+ * 展示层裁剪说明：预算裁剪只发生在**展示层**（回传给父会话的文本），
+ * 不是模型/子代理的输出被截断；完整原文由交付文件或受管 result 承载。
+ * 该说明固定出现在所有中段省略标记与使用指引里，不得只写「已省略」。
+ */
+export const RESULT_BUDGET_DISPLAY_NOTE = "展示层裁剪（非模型截断）";
 /** 固定开销预留（分隔符 + 数字长度抖动的最坏情况） */
 const OVERHEAD_RESERVE = 24;
 
@@ -129,7 +135,7 @@ const MANAGED_UNAVAILABLE_CLAUSE = "落盘失败，被省略的完整原文不�
 const MANAGED_UNAVAILABLE_HINT = "（完整原文落盘失败，被省略的内容无法通过 delegate_control 的 result 读回；无需按文件路径另派子代理，需要完整内容请重新委派。子代理无需为控字数删减内容）";
 
 /** 契约段自身的收缩标记（仅当契约段自己就把预算吃穿时出现） */
-const CONTRACT_CLIP_MARK = "\n…[契约段自身超预算，已中段省略]…\n";
+const CONTRACT_CLIP_MARK = "\n…（展示层裁剪，非模型截断；契约段自身超预算，已中段省略）…\n";
 
 /** 字符数 → 估算 token 数（向上取整，保守）。 */
 export function approxTokens(chars: number): number {
@@ -181,6 +187,12 @@ export interface ResultBudgetOptions {
    * 没有 locator（落盘失败）时明确不可读回，不承诺可读。非受管调用保持原行为。
    */
   managed?: boolean;
+  /**
+   * 固定交付文件绝对路径（`.cohub/deliverables/<taskId>#<attempt>.md`，由运行时在任务结束时自动写出）。
+   * 仅非受管路径使用：省略标记里写明「完整原文见交付文件 <路径>」，并保留全文 locator 作为兜底；
+   * 受管路径继续用 jobId / nextOffset 文案（不把路径写进受管文本）。
+   */
+  deliverablePath?: string;
 }
 
 /** 预算裁剪结果 */
@@ -331,7 +343,8 @@ function clipContract(text: string, budget: number): string {
 function measureOverhead(fullChars: number, fullTextClause: string, usageHint: string): number {
   const tokenText = String(approxTokens(fullChars));
   const charsText = String(fullChars);
-  const marker = "…[已省略 " + charsText + " 字符 ≈ " + tokenText + " tokens；" + fullTextClause + "]";
+  const marker = "…[已省略 " + charsText + " 字符 ≈ " + tokenText + " tokens；"
+    + RESULT_BUDGET_DISPLAY_NOTE + "；" + fullTextClause + "]";
   const meta = "--- 原文共 " + charsText + " 字符 ≈ " + tokenText + " tokens；本次保留 " + charsText + " 字符 ---";
   return marker.length + meta.length + usageHint.length + SEP.length * 4 + OVERHEAD_RESERVE;
 }
@@ -341,7 +354,7 @@ function measureOverhead(fullChars: number, fullTextClause: string, usageHint: s
  *
  * @param raw 原始结果文本
  * @param maxChars 本段字符上限（调用方已归一）
- * @param fullTextClause 省略标记中「已省略 N 字符 ≈ M tokens；」之后、方括号之前的整句
+ * @param fullTextClause 省略标记中「已省略 N 字符 ≈ M tokens；展示层裁剪（非模型截断）；」之后、方括号之前的整句
  * @param usageHint 尾部使用指引（非受管 / 受管可读 / 受管不可读各不相同）
  * @returns 布局结果（含最终文本）
  */
@@ -378,7 +391,7 @@ function computeLayout(raw: string, maxChars: number, fullTextClause: string, us
   const omittedText = String(omittedChars);
 
   const marker = "…[已省略 " + omittedText + " 字符 ≈ " + approxTokens(omittedChars) + " tokens；"
-    + fullTextClause + "]";
+    + RESULT_BUDGET_DISPLAY_NOTE + "；" + fullTextClause + "]";
   const meta = "--- 原文共 " + fullChars + " 字符 ≈ " + approxTokens(fullChars) + " tokens；本次保留 "
     + keptChars + " 字符 ---";
 
@@ -431,7 +444,8 @@ export function planResultBudget(raw: string, maxChars: number): BudgetPlan {
  *   - 未超预算 → **原样返回**（零行为变化，不误伤短结果）；
  *   - 超预算 → 契约段（`## 结论` / `## 摘要` / `<results>` / `<answer>` / `<summary>` /
  *     `<changes>` / `<verification>` / `<risk>`）优先保留并置顶，剩余正文保留头 55% + 尾 35%，
- *     中间插入「已省略 N 字符 ≈ M tokens；全文 locator：…」标记，尾部追加中文使用指引；
+ *     中间插入「已省略 N 字符 ≈ M tokens；展示层裁剪（非模型截断）；全文 locator / 交付文件 …」标记
+ *     （这是展示层裁剪，不是模型或子代理的输出被截断），尾部追加中文使用指引；
  *   - `fullChars` 始终保留（告知父代理原文多大）。
  *
  * 全程同步、无 I/O、无外部依赖 → 可安全用于失败路径。
@@ -449,6 +463,9 @@ export function applyResultBudget(raw: string, options: ResultBudgetOptions): Re
     ?? (typeof options?.locatorFallback === "string" && options.locatorFallback.length > 0
       ? options.locatorFallback
       : LOCATOR_FALLBACK);
+  const deliverablePath = typeof options?.deliverablePath === "string" && options.deliverablePath.length > 0
+    ? options.deliverablePath
+    : undefined;
   const layout = managed
     ? computeLayout(
       source,
@@ -456,7 +473,14 @@ export function applyResultBudget(raw: string, options: ResultBudgetOptions): Re
       locator === undefined ? MANAGED_UNAVAILABLE_CLAUSE : MANAGED_FETCH_CLAUSE,
       locator === undefined ? MANAGED_UNAVAILABLE_HINT : MANAGED_FETCH_HINT,
     )
-    : computeLayout(source, cap, "全文 locator：" + locatorText, USAGE_HINT);
+    : computeLayout(
+      source,
+      cap,
+      deliverablePath === undefined
+        ? "全文 locator：" + locatorText
+        : "完整原文见交付文件 " + deliverablePath + "（或按全文 locator：" + locatorText + " 读取）",
+      USAGE_HINT,
+    );
   return {
     text: layout.text,
     fullChars: layout.fullChars,
@@ -616,6 +640,7 @@ export async function budgetResultWithSpill(
     managed: options?.managed === true,
     ...(spill.locator === undefined ? {} : { locator: spill.locator }),
     ...(options?.locatorFallback === undefined ? {} : { locatorFallback: options.locatorFallback }),
+    ...(options?.deliverablePath === undefined ? {} : { deliverablePath: options.deliverablePath }),
   });
 
   return {
@@ -642,10 +667,13 @@ export async function budgetResultWithSpill(
 /** 尾部诊断段保留头部比例：其余留给尾部（末次失败 / 收尾事件信息量更高）。 */
 const TRAILER_HEAD_RATIO = 0.6;
 
-/** 尾部诊断段的省略标记（单行、**不含 locator**：本段不经过 spill 通道，不能承诺读回位置）。 */
+/**
+ * 尾部诊断段的省略标记（单行、**不含 locator**：本段不经过 spill 通道，不能承诺读回位置）。
+ * 同样标明「展示层裁剪（非模型截断）」——这只是展示层收缩，不是模型输出被截断。
+ */
 function renderTrailerMark(omittedChars: number): string {
   return "\n…[运行摘要已省略 " + omittedChars + " 字符 ≈ " + approxTokens(omittedChars)
-    + " tokens；尾部保留最后事件]…\n";
+    + " tokens；" + RESULT_BUDGET_DISPLAY_NOTE + "；尾部保留最后事件]…\n";
 }
 
 /** 尾部诊断段裁剪结果 */

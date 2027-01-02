@@ -22,6 +22,7 @@ import {
   type BackgroundJobRecord,
   type BackgroundJobsStubOptions,
 } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 let pass = 0;
 let fail = 0;
@@ -263,9 +264,9 @@ function hasSubmitTiming(entry: any): boolean {
     JSON.stringify(retryPhases) === JSON.stringify(["queued", "submitted"]));
   check("多相位重写下每 task 事件数仍 ≤5", retryEvents.length <= 5);
   check("第二次派发的 prompt 含重写说明", String(retryRun.prompts[1] ?? "").includes("[契约重写]"));
-  check("重写后合规：job.done completed、结果恰为合规正文且不带 [契约] 标记",
+  check("重写后合规：job.done completed、结果正文恰为合规正文（剥掉交付文件回执行）且不带 [契约] 标记",
     retryRun.outcomes.length === 1 && retryRun.outcomes[0]?.status === "completed"
-    && retryRun.outcomes[0]?.result === strictValid
+    && stripDeliverableReceipts(retryRun.outcomes[0]?.result) === strictValid
     && !String(retryRun.outcomes[0]?.result ?? "").includes("[契约]"));
 
   // 3b 仍违约：只重写一次，最终 job 仍 completed 且保留正文并追加 [契约] 违约标记
@@ -348,8 +349,13 @@ function hasSubmitTiming(entry: any): boolean {
   check("job.done 均 completed 且预算裁剪确实发生（结果含省略标记与正文头）",
     run.outcomes.length === 2 && run.outcomes.every(o => o.status === "completed"
       && String(o.result ?? "").includes("…[已省略")));
-  check("较小总预算下结果正文确实被裁短（≤200 字符量级）",
-    run.outcomes.every(o => String(o.result ?? "").length <= 200));
+  // 交付文件回执行（`交付文件: <path>（…）\n`）恒在正文之前、不参与预算裁剪：
+  // 先剥掉它再断言预算正文被真实裁短（原文 1200+ 字符的长串不得留在结果里）。
+  check("较小总预算下结果正文确实被裁短（不含原文长串、保留量远小于原文）",
+    run.outcomes.every(o => {
+      const kept = stripDeliverableReceipts(o.result);
+      return !kept.includes("x".repeat(60)) && kept.length <= 400;
+    }));
   check("提交回执不含被裁剪的任务正文（提交与结算分离）",
     !run.text.includes("xxxx") && !run.text.includes("正文-1"));
   check("极小预算下提交回执仍保留统计行与两个 jobId",

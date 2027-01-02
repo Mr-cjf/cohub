@@ -1004,6 +1004,15 @@ export function apply(ctx: any, config: any) {
   //     · S5：订阅登记进同一个 effect：释放时先退订（停止把新事件投进将释放的 relay），再 dispose relay。
   const backgroundNotices = createBackgroundNoticeRelay({
     ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+    // 终态通知的交付文件短字段：从任务记录（任务结算时持久化到任务快照）读取，缺失则省略（不伪造）。
+    // 事件本身不携带 deliverable（不进事件正文），因此必须由任务记录解析器提供。
+    resolveDeliverable: (taskId) => {
+      try {
+        return backgroundTasks.get(taskId)?.deliverable;
+      } catch {
+        return undefined;
+      }
+    },
   });
   try {
     if (typeof ctx.provide === "function") ctx.provide(COHUB_BACKGROUND_NOTICES_SERVICE, backgroundNotices);

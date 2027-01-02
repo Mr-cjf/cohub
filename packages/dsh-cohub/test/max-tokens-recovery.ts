@@ -26,6 +26,7 @@ import {
   isTruncatedStopReason,
 } from "../src/stop-reason.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -243,9 +244,10 @@ async function main(): Promise<void> {
       readBack.ok === true && readBack.text === LONG_PARTIAL && readBack.pages >= 1,
       { ok: readBack.ok, pages: readBack.pages, len: readBack.text.length, expect: LONG_PARTIAL.length });
 
+    const resultDoneCore = stripDeliverableReceipts(resultDone);
     check("completed 路径不变：结果无截断标记、正文逐字一致",
-      outDone?.status === "completed" && resultDone === DONE_TEXT
-      && !resultDone.includes("truncated: true") && !resultDone.includes("max-tokens"),
+      outDone?.status === "completed" && resultDoneCore === DONE_TEXT
+      && !resultDoneCore.includes("truncated: true") && !resultDoneCore.includes("max-tokens"),
       { status: outDone?.status, result: resultDone.slice(0, 200) });
     check("completed 路径控制表不变：stopReason=completed、无截断 reason",
       snapDone?.state === "completed" && snapDone?.stopReason === "completed" && snapDone?.reason === undefined,

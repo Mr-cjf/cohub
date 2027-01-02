@@ -19,6 +19,7 @@ import { createDelegateTool } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 let pass = 0;
 let fail = 0;
@@ -184,7 +185,7 @@ function check(name: string, cond: boolean) {
   check("maxRetries=0 → 单次尝试后抛错", err1 && err1.cause?.retries === 0 && spawnCount === 1);
   // 新契约：人话错误 = 子代理最后可见原文（本例是 partial 正文 "partial"）；
   // 失败原因仍完整保留在 cause.stopReason（结构化 metadata 不丢）。
-  check("错误信息回传子代理最后可见原文（partial）", err1 && String(err1.message) === "partial");
+  check("错误信息回传子代理最后可见原文（partial）", err1 && stripDeliverableReceipts(err1.message) === "partial");
   check("aborted 保留在 cause.stopReason", err1 && err1.cause?.stopReason === "aborted");
 
   // ② volatile 更新（模拟 loader volatile-update 提交）：maxRetries 0→1 + schedule
@@ -195,7 +196,7 @@ function check(name: string, cond: boolean) {
 
   // ③ 下次 execute：aborted 后因 maxRetries=1 重试 1 次并成功（spawn 共 2 次）
   const out2 = await tool.execute({ skill: "co-fixer", prompt: "任务 B", background: false }, makeToolRunContext({ agent: { id: "p", session: { header: makeSessionHeader({ delegationDepth: 0 }) } }, signal: new AbortController().signal }));
-  check("volatile 更新后下次 execute 重试生效（spawn=2）", out2 === "ok-retry" && spawnCount === 2);
+  check("volatile 更新后下次 execute 重试生效（spawn=2）", stripDeliverableReceipts(out2) === "ok-retry" && spawnCount === 2);
 
   // ④ AbortSignal：exec.signal 已中止 → start 请求携带已中止 signal（delegate 原样转发链）
   const ac = new AbortController();

@@ -96,6 +96,13 @@ import {
 } from "./roles.ts";
 import { contentText } from "./text-utils.ts";
 import { formatTruncatedResultHeader, isTruncatedStopReason, MAX_TOKENS_STOP_REASON } from "./stop-reason.ts";
+import {
+  deliverablePromptDigest,
+  formatDeliverableReceiptLine,
+  resolveDeliverableWorkspace,
+  writeDeliverable,
+  type DeliverableInfo,
+} from "./deliverable.ts";
 import { evaluateInheritanceGate } from "./delegate-preset-gate.ts";
 import { WALL_CLOCK_BUDGET_MS } from "./shared/constants.ts";
 import { validateTaskScope } from "./granularity.ts";
@@ -333,6 +340,9 @@ export interface DelegateBatchResult {
    *  - submitted：phase 恒为 selected + jobId（job 尚未派发，实际值此刻不存在，绝不伪造）；
    *  - 未配路由时为 undefined（字段不出现，逐字节兼容）。 */
   routeReceipt?: RouteReceipt;
+  /** 固定交付文件元信息（path / bytes / exists / stopReason / degraded / error）。
+   *  后台提交（submitted）时任务尚未产出正文 → 字段不出现（绝不伪造）；终态结果侧带上。 */
+  deliverable?: DeliverableInfo;
 }
 
 /** 批量事件阶段枚举 */
@@ -684,8 +694,8 @@ export function createDelegateBatchTool(
   async function runBackgroundTask(
     input: BackgroundTaskInput,
   ): Promise<
-    | { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim; stopReason?: typeof MAX_TOKENS_STOP_REASON }
-    | { status: "failed"; error: string; handoffSuspended?: BackgroundHandoffSuspension }
+    | { status: "completed"; result: string; fullResult?: BackgroundFullResultClaim; stopReason?: typeof MAX_TOKENS_STOP_REASON; deliverable?: DeliverableInfo }
+    | { status: "failed"; error: string; handoffSuspended?: BackgroundHandoffSuspension; deliverable?: DeliverableInfo }
   > {
     const jobStartedAt = Date.now();
     const ac = new AbortController();
@@ -1305,6 +1315,24 @@ export function createDelegateBatchTool(
         }
         // 重写 / 预算期间被取消或超时：绝不把已完成的首版当作 completed 结算
         throwIfInterrupted();
+        // 固定交付文件（单项正文定稿后、预算裁剪前）：写未裁剪完整 rawText（含 strict 重写后的最终版）。
+        // 写失败不阻断任务（exists:false + warn），回执头部行照旧标出失败。
+        const promptForDigest = ((): string | undefined => {
+          try { return input.buildPrompt(undefined, input.handoffContext); } catch { return undefined; }
+        })();
+        const promptDigest = deliverablePromptDigest(promptForDigest);
+        const deliverable: DeliverableInfo = writeDeliverable({
+          workspace: resolveDeliverableWorkspace(ctx, input.parent),
+          taskId: input.backgroundTaskId ?? input.taskId,
+          attempt: rawAssociation.attemptNo ?? 1,
+          skill: input.skillTag,
+          stopReason: truncatedByLimit ? MAX_TOKENS_STOP_REASON : "completed",
+          truncated: truncatedByLimit,
+          status: "completed",
+          content: rawText,
+          ...(promptDigest === undefined ? {} : { promptDigest }),
+          onWarn: (message) => ctx.logger?.warn?.(message),
+        });
         // **预算落盘也必须竞速**：超预算时 budgetSubagentResult 会经 spillStore.saveText 落盘，
         // 这个 I/O 可能长时间挂起（远端 / 大文件 / 磁盘慢）。裸 await 会让 kill / 父轮 abort / deadline
         // 在落盘阶段完全不结算，甚至 deadline 已过仍以 completed 收尾。异步 saveText 自身不可取消，
@@ -1315,6 +1343,8 @@ export function createDelegateBatchTool(
           label: input.taskId + ":" + input.skillTag,
           enabled: input.budget.enabled,
           toolName: "delegate_batch",
+          // 固定交付文件路径 → 省略标记里写明「完整原文见交付文件 <路径>」（受管文案继续用 jobId 续读）。
+          deliverablePath: deliverable.path,
           // 接线 b：拿到底层已登记的可信引用后只暂存到本次运行闭包，不写正文 / 事件 / job 输出。
           onFullResult: (ref: BackgroundResultRef) => {
             // 迟到（已取消 / 超时 / 中断）一律丢弃，绝不为已中断任务留下可读引用。
@@ -1361,11 +1391,16 @@ export function createDelegateBatchTool(
           result: string;
           fullResult?: BackgroundFullResultClaim;
           stopReason?: typeof MAX_TOKENS_STOP_REASON;
+          deliverable?: DeliverableInfo;
         } = {
           status: "completed",
-          result: (truncatedByLimit ? formatTruncatedResultHeader() : "") + resultText + receiptText + contractMark,
+          // 固定头部行：交付文件路径（不参与预算裁剪，恒在 budgeted 文本之前 → 正文被裁剪也可见）。
+          result: (truncatedByLimit ? formatTruncatedResultHeader() : "")
+            + formatDeliverableReceiptLine(deliverable) + "\n"
+            + resultText + receiptText + contractMark,
           // 截断终态把宿主 stopReason 原样透传；completed 路径不出现该字段（结果逐字不变）。
           ...(truncatedByLimit ? { stopReason: MAX_TOKENS_STOP_REASON } : {}),
+          deliverable,
         };
         // 私有引用凭据只走内部返回值 → 结算闭包 → settleTask；绝不拼进 result / 回执 / 事件 / 快照。
         if (fullResultClaim !== undefined) completedResult.fullResult = fullResultClaim;
@@ -1401,7 +1436,24 @@ export function createDelegateBatchTool(
         ...bgReceiptAssociation(),
       });
       recordRouteReceipt(config.routeReceipts, failureReceipt);
-      return { status: "failed", error: failure.text + formatRouteReceipt(failureReceipt) };
+      // 固定交付文件（失败出口）：失败原文定稿后写出，回执头部带交付文件行（不参与预算）。
+      const failureDeliverable = writeDeliverable({
+        workspace: resolveDeliverableWorkspace(ctx, input.parent),
+        taskId: input.backgroundTaskId ?? input.taskId,
+        attempt: rawAssociation.attemptNo ?? 1,
+        skill: input.skillTag,
+        stopReason: typeof outcome?.stopReason === "string" && outcome.stopReason.length > 0
+          ? outcome.stopReason : "failed",
+        truncated: false,
+        status: "failed",
+        content: failure.text,
+        onWarn: (message) => ctx.logger?.warn?.(message),
+      });
+      return {
+        status: "failed",
+        error: formatDeliverableReceiptLine(failureDeliverable) + "\n" + failure.text + formatRouteReceipt(failureReceipt),
+        deliverable: failureDeliverable,
+      };
     } catch (error) {
       // M1：已挂起（超时交接成功）→ run() 体交还控制权，绝不按失败/强停结算；由 job done 按 timeout 收口。
       let suspendedNow = currentSuspension();
@@ -2032,6 +2084,8 @@ export function createDelegateBatchTool(
             let pendingFullResult: BackgroundFullResultClaim | undefined;
             /** 截断终态槽：只在「输出上限截断」的 completed 分支装入 → settleTask 的 stopReason 用（透传给父代理）。 */
             let pendingStopReason: typeof MAX_TOKENS_STOP_REASON | undefined;
+            /** 固定交付文件元信息槽：由 runBackgroundTask 结果带入 → settleTask 持久化（兜底补写见 settle）。 */
+            let pendingDeliverable: DeliverableInfo | undefined;
             // 整项生命周期（截止 / 取消 / 启动 / 结果 / strict 重写）都在 runBackgroundTask 内闭环
             const body = runBackgroundTask({
               cancelAc: innerCancelAc, taskId, skillName: skill.name, skillTag, route,
@@ -2090,6 +2144,7 @@ export function createDelegateBatchTool(
                 if (cancelSettlesAsKilled || innerCancelAc.signal.aborted) {
                   pendingFullResult = undefined;
                   pendingStopReason = undefined;
+                  pendingDeliverable = undefined;
                   return { status: "killed", detail: "delegate_batch 已取消（job_kill / owner 释放）" };
                 }
                 if (outcome?.status === "completed") {
@@ -2099,23 +2154,28 @@ export function createDelegateBatchTool(
                   pendingFullResult = outcome.fullResult;
                   // 输出上限截断的 stopReason 透传（completed 路径恒为 undefined → 行为不变）。
                   pendingStopReason = outcome.stopReason === MAX_TOKENS_STOP_REASON ? MAX_TOKENS_STOP_REASON : undefined;
+                  // 固定交付文件元信息：正文定稿时已写出（不进 result 文本预算，只作结构化字段）。
+                  pendingDeliverable = outcome.deliverable;
                   return { status: "completed", result: String(outcome.result ?? "") };
                 }
                 if (outcome?.handoffSuspended !== undefined) {
                   // M1：已挂起（超时交接成功）：job done 按 timeout 收口（detail=说明、result=有界现场摘要），不是失败也不是强停。
                   pendingFullResult = undefined;
                   pendingStopReason = undefined;
+                  pendingDeliverable = undefined;
                   const hs = outcome.handoffSuspended;
                   return { status: "timeout", detail: hs.detail, result: hs.summary };
                 }
                 pendingFullResult = undefined;
                 pendingStopReason = undefined;
+                pendingDeliverable = outcome?.deliverable;
                 return { status: "failed", detail: String(outcome?.error ?? "子代理未完成") };
               },
               async (error: any): Promise<any> => {
                 await waitCancelHandoff();
                 pendingFullResult = undefined;
                 pendingStopReason = undefined;
+                pendingDeliverable = undefined;
                 const kind = (error as any)?.batchInterrupt;
                 // 原文优先（子会话最后可见错误）：describeJobStartError 只作非 Error 兜底，
                 // 不再把「原文压成首行 + 200 字」当作可见 detail 的唯一来源。
@@ -2140,6 +2200,27 @@ export function createDelegateBatchTool(
               // 批2：终态结算（first-wins）。取消经控制表已先结算 cancelled，这里对 killed 的结算会被忽略；
               // 自然完成先结算则后续 cancel 得到 TERMINAL —— 取消与完成的竞态只结算一次。
               try {
+                // 固定交付文件兜底：上面收口点都没写成功（取消 / 超时 / 挂起 / 中断抛出等终态）时补写，
+                // 用最终可交付文本（job result / detail）；无正文写占位。保证路径确定 + exists 明确。
+                let settleDeliverable = pendingDeliverable;
+                if (settleDeliverable?.exists !== true) {
+                  const finalText = typeof settled?.result === "string" && settled.result.length > 0
+                    ? settled.result
+                    : (typeof settled?.detail === "string" ? settled.detail : "");
+                  const settledStatus = typeof settled?.status === "string" ? settled.status : "unknown";
+                  settleDeliverable = writeDeliverable({
+                    workspace: resolveDeliverableWorkspace(ctx, parent),
+                    taskId: bgTask.taskId,
+                    attempt: lastAttemptNo,
+                    skill: skill.name,
+                    stopReason: settledStatus,
+                    truncated: pendingStopReason === MAX_TOKENS_STOP_REASON,
+                    status: settledStatus,
+                    content: finalText.length > 0 ? finalText : "（无正文）\nreason: " + settledStatus,
+                    onWarn: (message) => ctx.logger?.warn?.(message),
+                  });
+                }
+                const deliverableField = settleDeliverable === undefined ? {} : { deliverable: settleDeliverable };
                 if (settled?.status === "completed") {
                   // 仅把完整原文引用随首次 completed 结算交给控制表；由控制表在锁内校验 task/attempt/dispatch。
                   // 输出上限截断：state/outcome 仍是 completed（结果可交付、受管原文可读），
@@ -2150,32 +2231,38 @@ export function createDelegateBatchTool(
                     stopReason: truncated ? MAX_TOKENS_STOP_REASON : "completed",
                     ...(truncated ? { reason: "子代理输出达到上限被截断（stopReason=max-tokens），partial 已保留" } : {}),
                     ...(pendingFullResult === undefined ? {} : { fullResult: pendingFullResult }),
+                    ...deliverableField,
                   });
                 } else if (settled?.status === "killed") {
                   const parentAborted = parentSig?.aborted === true;
                   await backgroundTasks.settleTask(bgTask.taskId, parentAborted
-                    ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted" }
-                    : { state: "cancelled", stopReason: "killed", reason: "job-killed" });
+                    ? { state: "aborted", outcome: "aborted", stopReason: "aborted", reason: "parent-aborted", ...deliverableField }
+                    : { state: "cancelled", stopReason: "killed", reason: "job-killed", ...deliverableField });
                 } else if (settled?.status === "timeout") {
                   // M1：挂起超时 job 仍以 timeout 终态结算（原 timeout 口径）；settleTask 不清 handoffWait —— 挂起与裁决通道保持可用。
                   await backgroundTasks.settleTask(bgTask.taskId, {
                     state: "timeout", outcome: "timeout", stopReason: "timeout",
                     reason: typeof settled?.detail === "string" ? settled.detail : "wall-clock-timeout",
+                    ...deliverableField,
                   });
                 } else if (bgTimeoutHint) {
                   await backgroundTasks.settleTask(bgTask.taskId, {
                     state: "timeout", outcome: "timeout", stopReason: "timeout",
                     reason: typeof settled?.detail === "string" ? settled.detail : "wall-clock-timeout",
+                    ...deliverableField,
                   });
                 } else {
                   const detail = typeof settled?.detail === "string" ? settled.detail : "子代理未完成";
-                  await backgroundTasks.settleTask(bgTask.taskId, { state: "failed", outcome: "failed", stopReason: "failed", reason: detail });
+                  await backgroundTasks.settleTask(bgTask.taskId, {
+                    state: "failed", outcome: "failed", stopReason: "failed", reason: detail, ...deliverableField,
+                  });
                 }
               } catch (error) {
                 ctx.logger?.warn?.("[cohub background-batch] 控制表终态结算失败（已忽略）：" + describeJobStartError(error));
               } finally {
                 pendingFullResult = undefined;
                 pendingStopReason = undefined;
+                pendingDeliverable = undefined;
               }
               if (sharedTask !== undefined && teamTasks !== undefined) {
                 try {

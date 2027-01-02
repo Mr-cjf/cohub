@@ -29,6 +29,7 @@ import {
 import type { OutputContractSchema } from "../src/output-contract.ts";
 import { createDelegateTool } from "../src/delegate.ts";
 import type { SkillRouteConfig } from "../src/delegate.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 let pass = 0;
 let fail = 0;
@@ -316,7 +317,7 @@ function hasPath(errors: string[], path: string): boolean {
   });
   check("off：spawn=1（不重写）", offRun.spawns === 1);
   check("off：prompt 不含「输出契约」字样", !String(offRun.prompts[0] ?? "").includes("输出契约"));
-  check("off：非 JSON 结果被原样返回（不校验）", offRun.text === GARBAGE);
+  check("off：非 JSON 结果被原样返回（不校验）", stripDeliverableReceipts(offRun.text) === GARBAGE);
   check("off：结果不带 [契约] 标记", !offRun.text.includes("[契约]"));
   check("off：onDelegateResult 从未被调用（无 contractViolated）", offRun.reports.length === 0);
 

@@ -18,6 +18,7 @@ import type { SkillRouteConfig } from "../src/delegate.ts";
 import { createDelegateBatchTool } from "../src/delegate_batch.ts";
 import { makeToolRunContext, makeSessionHeader } from "./types/test-stubs.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 
 let pass = 0;
 let fail = 0;
@@ -165,7 +166,7 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
   check("返回文本回显配置的强度 max", text.includes('"max"'));
   check("返回文本列出支持档位 off/low/high", text.includes("（支持：off/low/high）"));
   check("返回文本说明按默认档执行", text.includes("默认档"));
-  check("运行未失败（返回子代理结果开头为 OK）", text.startsWith("OK"));
+  check("运行未失败（返回子代理结果开头为 OK）", stripDeliverableReceipts(text).startsWith("OK"));
   check("子代理被 spawn", spawns === 1);
   check("不传 reasoningEffort（强度确实没生效）", agentOptions?.reasoningEffort === undefined);
   check("model 仍按配置生效", agentOptions?.model === "m1");
@@ -210,7 +211,7 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
 
   // route 完全未命中（skill 没配路由）：最常见情况，**故意不提示**，避免每任务噪音
   const delegateNoRoute = await runDelegate({ providers: ["tokenproto"], routes: [] });
-  check("delegate route 未命中：返回文本逐字等于子代理输出", delegateNoRoute.text === "OK");
+  check("delegate route 未命中：返回文本逐字等于子代理输出", stripDeliverableReceipts(delegateNoRoute.text) === "OK");
   check("delegate route 未命中：不含任何路由降级文案",
     !delegateNoRoute.text.includes("未注册") && !delegateNoRoute.text.includes("回退")
     && !delegateNoRoute.text.includes("不支持"));
@@ -227,7 +228,7 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
     batchNoRoute.envelope?.results?.[0]?.status === "submitted");
   const [noRouteOutcome] = await batchNoRoute.settleAll();
   check("delegate_batch route 未命中：job 最终 completed 且无降级提示",
-    noRouteOutcome?.status === "completed" && noRouteOutcome?.result === "OK"
+    noRouteOutcome?.status === "completed" && stripDeliverableReceipts(noRouteOutcome?.result) === "OK"
     && !String(noRouteOutcome?.result ?? "").includes("降级提示"), noRouteOutcome);
 }
 
@@ -261,7 +262,7 @@ async function runBatch(options: CtxOptions & { routes: SkillRouteConfig[]; task
   check("两个 task 都被 spawn（降级不阻断 job 运行）", spawns() === 2);
   check("两个 job 均 completed，最终结果都以子代理正文 OK 开头（降级不改变成败判定）",
     outcomes.length === 2 && outcomes.every((outcome) => outcome.status === "completed"
-      && String(outcome.result ?? "").startsWith("OK")),
+      && stripDeliverableReceipts(outcome.result).startsWith("OK")),
     outcomes);
 }
 

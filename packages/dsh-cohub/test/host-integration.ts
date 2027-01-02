@@ -43,6 +43,7 @@ import { Session } from "@deepseek-ai/dsh-session";
 import { normalize, resolve as resolvePath } from "node:path";
 import { makeToolRunContext, makeSessionId, makeSubagentRun, makeStubFs } from "./types/test-stubs.ts";
 import { failureAbortedText } from "../src/delegate-failure.ts";
+import { stripDeliverableReceipts } from "./helpers/deliverable.ts";
 import { buildPresetPatchDeclarations } from "../src/preset-install.ts";
 import { createBackgroundJobsFixture } from "./helpers/background-batch.ts";
 
@@ -782,8 +783,11 @@ async function registerParentAgent(root: any, id: string) {
     delegateMessage.startsWith(abortText));
   check("delegate 取消链: 中止文案本身含 aborted 与子会话 ID",
     abortText.includes("aborted") && abortText.includes("delegate-mid"));
+  // 交付文件回执行（失败出口在原文之后追加 `\n\n交付文件: …`）不参与本断言：先剥掉，
+  // 再按「原文 + 路由回执尾段」判定，语义（准确原文、尾部只允许回执）不变。
+  const delegateMessageCore = stripDeliverableReceipts(delegateMessage);
   check("delegate 取消链: 原文之后只允许路由回执尾段（不夹带其他内容）",
-    delegateMessage === abortText || delegateMessage.slice(abortText.length).startsWith("\n\n[路由回执 "));
+    delegateMessageCore === abortText || delegateMessageCore.slice(abortText.length).startsWith("\n\n[路由回执 "));
   check("delegate 取消链: 路由回执按本 run 的 childId 归属",
     typeof execOutcome?.error?.cause?.routeReceipt === "object"
       && execOutcome?.error?.cause?.routeReceipt !== null
