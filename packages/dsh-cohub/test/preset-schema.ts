@@ -109,10 +109,11 @@ for (const name of presetNames) {
 
   // ② 关键工具行必须在（缺行会让 preset 功能静默缺失）
   //
-  // **纯调度主代理是例外**（co-orchestrator 与 cohub-team-*）：它按设计**不挂** tool-fs /
+  // **纯调度主代理是例外**（co-orchestrator 与 cohub-team-*）：它按设计**只挂**只读 fs 行
+  // `tool-fs-read`（read:true / readImage:false / write:false / edit:false），**不挂** tool-fs /
   // tool-fs-search / shell / terminal —— 见 presets/co-orchestrator/agent.cordis.yml 顶部
-  // 「工具面 = 本文件 plugins 里挂了哪些行，这就是真隔离」与 team-presets.ts 的 EXEC_TOOL_LINES
-  // 分流（leadOnly 时不挂执行行）。对它们改做**反向断言**（见下方 ②b），否则这条断言会把
+  // 「工具面 = 本文件 plugins 里挂了哪些行，这就是真隔离」与 team-presets.ts 的 LEAD_READ_FS_LINE
+  // 分流（leadOnly 时只挂只读行）。对它们改做**反向断言**（见下方 ②b），否则这条断言会把
   // 正确的纯调度设计判成缺陷。
   const isSchedulerPreset = SCHEDULER_PRESETS.has(name);
   if (!isSchedulerPreset) {
@@ -120,7 +121,12 @@ for (const name of presetNames) {
       check(`含 ${id} 行`, byId.has(id));
     }
   } else {
-    check("纯调度主代理不挂 tool-fs（拿不到 read/write/edit）", !byId.has("tool-fs"));
+    check("纯调度主代理不挂 tool-fs（拿不到 write/edit）", !byId.has("tool-fs"));
+    check("纯调度主代理挂只读 fs 行 tool-fs-read（只拿到 read）", byId.has("tool-fs-read"));
+    const readFs = byId.get("tool-fs-read") ?? "";
+    check("纯调度主代理的只读 fs 行显式 read:true / readImage:false / write:false / edit:false",
+      /read:\s*true/.test(readFs) && /readImage:\s*false/.test(readFs)
+      && /write:\s*false/.test(readFs) && /edit:\s*false/.test(readFs));
   }
   // ②b 纯调度主代理的**反向**硬断言：执行类插件行一个都不许挂。
   //    persona 只能软约束，真正的边界是「不挂插件行」——工具表里就没有 read / write / shell。

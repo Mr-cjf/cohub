@@ -161,7 +161,7 @@ function renderTeamPersona(team: TeamPresetSource, members: readonly string[], l
   const head = `你是 cohub 团队「${team.name}」的主代理（团队 id ${team.id}；队长 ${lead || "（未指定）"}）。`;
   const body = brief.length > 0
     ? brief
-    : `你的职责：分析需求 → 委派给本团队的专职子代理 → 审核并汇总结果；绝不亲自操作文件（除非你本身是执行型角色）。`;
+    : `你的职责：分析需求 → 委派给本团队的专职子代理 → 审核并汇总结果；不亲自写文件、不改代码、不跑命令（读交付文件可用 read；除非你本身是执行型角色）。`;
 
   const lines: string[] = [];
   for (const name of members) {
@@ -184,7 +184,9 @@ function renderTeamPersona(team: TeamPresetSource, members: readonly string[], l
 export interface BuildTeamPresetPluginsOptions {
   /**
    * true = 纯调度队长（`kind: "lead"`，即 co-orchestrator / co-team-lead）的预设：
-   * **不挂**文件 / 文件搜索 / Shell 执行工具行。缺省 false（执行型队长的行为一字不变）。
+   * **只挂只读文件读取行**（{@link LEAD_READ_FS_LINE}：`read:true` / `write:false` /
+   * `edit:false` / `readImage:false`，读子代理交付文件），**不挂**写、文件搜索与 Shell
+   * 执行工具行。缺省 false（执行型队长的行为一字不变）。
    */
   readonly leadOnly?: boolean;
   /** 纯调度角色不能用 skill 加载队员指令。保留自己的手册及非角色技能。 */
@@ -234,7 +236,7 @@ export interface BuildTeamPresetPluginsOptions {
   readonly compaction?: boolean;
 }
 
-/** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长一律不挂 */
+/** 执行工具行（文件 / 文件搜索 / Shell）：只有**执行型**队长才挂；纯调度队长只挂只读 read 行 */
 const EXEC_TOOL_LINES: readonly unknown[] = [
   { id: "tool-bash", name: "@deepseek-ai/dsh-tool-bash", disabled: process.platform === "win32" },
   { id: "tool-pwsh", name: "@deepseek-ai/dsh-tool-pwsh", disabled: process.platform !== "win32" },
@@ -243,17 +245,38 @@ const EXEC_TOOL_LINES: readonly unknown[] = [
 ];
 
 /**
+ * 纯调度队长的**只读文件**行（读子代理交付文件 `<workspace>/.cohub/deliverables/*.md`）。
+ *
+ * 宿主 `@deepseek-ai/dsh-tool-fs` 的 Config 默认全 true，所以只读挂法**必须显式**
+ * `{ read: true, readImage: false, write: false, edit: false }`：
+ *   · `write` / `edit` 关闭 → 主代理拿不到写文件能力；
+ *   · `readImage` 关闭 → 图片解析同样不是纯调度要做的事（要视觉分析派 co-observer）；
+ *   · 只有 `read` 保留 → 父代理能自己读交付文件，不必为取正文再派 co-explorer。
+ *
+ * 为什么不复用 {@link EXEC_TOOL_LINES}：那组还会带进 `tool-bash` / `tool-pwsh` /
+ * `tool-fs-search`（shell 与 glob/grep 搜索），与「只读、不执行、不搜索」的边界冲突。
+ */
+export const LEAD_READ_FS_LINE: Readonly<Record<string, unknown>> = {
+  id: "tool-fs-read",
+  name: "@deepseek-ai/dsh-tool-fs",
+  config: { read: true, readImage: false, write: false, edit: false },
+};
+
+/**
  * 团队预设的 plugins 行。
  *
  * 与 `presets/co-orchestrator/agent.cordis.yml` 的主代理工具面同源：
  *   persona / 委派（subagent + fork + control）/ 待办 / 后台任务 / 追问用户 / 目标 / 技能，
- *   外加外网、文件系统技能行。
+ *   外加外网、**只读 read 行**（{@link LEAD_READ_FS_LINE}）与文件系统技能行。
  *
  * **执行工具行按队长类型分流**（`options.leadOnly`）：宿主 preset 的 Config 只有
  * `id / name / description / order / plugins` 五个键，**没有** tools / allow / deny / permissions——
- * 工具面 100% 由 plugins 里挂了哪些行决定。因此「不挂 dsh-tool-fs」就是真的没有 read / write /
- * edit，而不是靠 persona 软约束：纯调度队长在长会话里再也无法绕过委派自己改代码 / 跑测试 / 发版。
- *   · 队长是纯调度角色（`resolveRoleKind(lead) === "lead"`）→ 只返回调度工具行；
+ * 工具面 100% 由 plugins 里挂了哪些行决定。因此「只挂只读 fs 行（只 `read`）」就是真的没有
+ * write / edit，**不挂** dsh-tool-fs-search / dsh-tool-bash / dsh-tool-pwsh 就是真的没有
+ * glob / grep / shell，而不是靠 persona 软约束：纯调度队长在长会话里再也无法绕过委派自己改代码 /
+ * 跑测试 / 发版；主代理只多拿到读交付文件的能力（`read`）。
+ *   · 队长是纯调度角色（`resolveRoleKind(lead) === "lead"`）→ 只返回调度工具行 +
+ *     {@link LEAD_READ_FS_LINE}（`read:true` / `write:false` / `edit:false` / `readImage:false`）；
  *   · 队长是执行型队员（成员回退 / 用户显式写 `lead: co-fixer` 之类）→ 保留执行工具行，
  *     否则这个「队长」自己就干不了活。
  *
@@ -321,8 +344,11 @@ export function buildTeamPresetPlugins(persona: string, options: BuildTeamPreset
       ...(leadOnly && options.excludedSkills ? { config: { excludedSkills: options.excludedSkills } } : {}) },
   ];
   if (leadOnly) plugins.push({ id: "cohub-lead-tools", name: "dsh-cohub/lead-tools" });
-  // ── 执行工具行：只有执行型队长才挂（纯调度队长拿不到 read / write / edit / shell）──
-  if (!leadOnly) plugins.push(...EXEC_TOOL_LINES);
+  // ── 文件 / 执行工具行按队长类型分流 ──────────────────────────────────────
+  // 纯调度队长：只挂只读 read 行（能读子代理交付文件；写 / 搜索 / shell 一律拿不到）。
+  // 执行型队长：挂全套执行行（tool-bash / tool-pwsh / tool-fs / tool-fs-search）。
+  if (leadOnly) plugins.push(LEAD_READ_FS_LINE);
+  else plugins.push(...EXEC_TOOL_LINES);
   // 纯调度队长不挂 tool-web：外部检索一律派 co-librarian（联网档位 cohub-subagent-readonly-net
   // 独立挂 tool-web 且 fetch:true），主代理自己不需要联网工具；执行型队长仍保留。
   if (!dispatchOnly) plugins.push({ id: "tool-web", name: "@deepseek-ai/dsh-tool-web", config: { fetch: false } });
@@ -389,7 +415,7 @@ function buildTeamDef(
     customRoles,
     roleOverrides,
   });
-  // 纯调度队长（co-orchestrator / co-team-lead，kind=lead）→ 不挂执行工具行；
+  // 纯调度队长（co-orchestrator / co-team-lead，kind=lead）→ 只挂只读 read 行、不挂执行工具行；
   // 执行型队长（回退到成员，如 co-fixer 当 lead）→ 保留执行行，否则队长自己干不了活。
   const leadOnly = resolveRoleKind(lead, customRoles, roleOverrides) === "lead";
   const snapshot = resolveSkillSnapshot({ customRoles, roleOverrides });

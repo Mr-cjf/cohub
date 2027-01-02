@@ -141,8 +141,10 @@ const excludedRoles = customTeam.plugins.find((line: any) => line.id === "tool-s
 check("自定义队长保留自己的技能，过滤其他角色，跳过旧版非法名称",
   excludedRoles.includes("my-helper") && excludedRoles.includes("co-orchestrator")
   && !excludedRoles.includes("my-lead") && !excludedRoles.includes("old_invalid"));
-check("纯调度队长含委派控制 / 待办 / 追问 / 目标 / 后台任务 / 定时任务 / 技能行",
-  ["tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-schedule", "tool-skill"].every((id) => allPluginIds.includes(id)));
+check("纯调度队长含只读文件 / 委派控制 / 待办 / 追问 / 目标 / 后台任务 / 定时任务 / 技能行",
+  ["tool-fs-read", "tool-subagent-control", "tool-todo", "tool-ask-user", "tool-goal", "tool-jobs", "tool-schedule", "tool-skill"].every((id) => allPluginIds.includes(id)));
+check("纯调度队长不挂写 / 搜索 / shell 行（只挂只读 tool-fs-read）",
+  ["tool-fs", "tool-fs-search", "tool-bash", "tool-pwsh", "tool-terminal"].every((id) => !allPluginIds.includes(id)));
 // 定时任务行必须紧跟 tool-jobs、在 tool-ask-user 之前：与
 // presets/co-orchestrator/agent.cordis.yml 同序（官方 standard.patch.yml 亦如此）。
 check("tool-schedule 排在 tool-jobs 之后、tool-ask-user 之前",
@@ -289,7 +291,7 @@ const selfLead = buildTeamPersona(
   [],
 );
 check("队长自己标「（你）」且只出现一次",
-  selfLead.includes("- co-orchestrator：纯调度——分析需求→委派→审核（禁止直接文件操作）（你）")
+  selfLead.includes("- co-orchestrator：纯调度——分析需求→委派→审核（仅只读 read，禁止写/执行）（你）")
   && selfLead.split("- co-orchestrator：").length === 2);
 console.log("  样例 persona：\n" + pairPersona.split("\n").map((line) => "    " + line).join("\n"));
 

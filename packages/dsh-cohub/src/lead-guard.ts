@@ -3,9 +3,9 @@
 //
 // 背景（本文件要解决的问题）：
 //   preset 的硬隔离只覆盖 preset **自己挂**的插件行。主代理 preset（co-orchestrator /
-//   cohub-team-*）故意不挂 tool-fs / tool-fs-search / tool-pwsh / tool-bash，于是主代理
-//   看不到 read / write / edit / grep / glob / shell —— 只要它真的在挂载时**没有**从别处
-//   继承到这些工具行。而「继承」在 DSH 里是常态：
+//   cohub-team-*）只挂**只读** fs 行（`read`）与 tool-fs-search / tool-pwsh / tool-bash 不挂，
+//   于是主代理能看到 read，但看不到 write / edit / grep / glob / shell —— 只要它真的在挂载时
+//   **没有**从别处继承到这些工具行。而「继承」在 DSH 里是常态：
 //     · `tools` 是 host 单例，加载器可以在 host 层（cordis.patch.yml / 部署默认组合）挂
 //       tool-fs，此时该工具进的是 **global 层**，任何 agent 的 view() 都能看到它；
 //     · 部署方为了让某些会话能干活，常给「部署默认 persona」挂全套执行行，主代理一旦
@@ -13,8 +13,8 @@
 //     · 旧安装里残留的执行类插件行同理；
 //     · MCP / 侧栏 / 浏览器这类插件是**运行期**注册的（连了 MCP server 才有工具），
 //       枚举式的「执行工具黑名单」永远追不上它们。
-//   一旦发生，persona 里那句「禁止亲自操作文件」就只剩劝告，长会话里模型迟早会自己 read
-//   一次、grep 一次、跑一次测试 —— 这正是本文件要堵住的洞。
+//   一旦发生，persona 里那句「禁止亲自操作文件」就只剩劝告，长会话里模型迟早会自己 grep
+//   一次、改一次文件、跑一次测试 —— 这正是本文件要堵住的洞。
 //
 // 做法（三层，从强到弱）：
 //   ① **白名单减法**（主手段）：在 `agent/created` 时对该 agent 自己的 scope 下发
@@ -176,15 +176,20 @@ export function leadDenyReason(name: string): string {
  *
  * 从 0.13.26 起真实拦截改由 {@link LEAD_SCHEDULER_TOOL_ALLOW} 白名单完成——黑名单永远追
  * 不上运行期注册的 MCP / 侧栏 / 浏览器工具，这正是旧实现漏裁的根因。本清单保留两个用途：
- *   ① 测试断言「白名单与黑名单无交集」（防止有人手滑把 read 加回白名单）；
+ *   ① 测试断言「白名单与黑名单无交集」（防止有人手滑把 write / edit / grep 之类加回白名单）；
  *   ② 诊断日志里点出「本 scope 实际裁掉了哪些已知执行工具」。
+ *
+ * **不含 `read`**（0.31.x 起）：只读 `read` 已放行给主代理（读子代理交付文件
+ * `<workspace>/.cohub/deliverables/*.md` 或任务书指定文件），由 preset 的只读 fs 行
+ * （read:true / readImage:false / write:false / edit:false）提供；写、搜索、执行类工具
+ * （write / edit / apply_patch / read_image / glob / grep / bash / pwsh / terminal_* 等）
+ * 仍在黑名单里，也仍不在白名单里。
  *
  * 名字以宿主实际注册为准（app.asar 内的 dsh-tool-fs / -fs-search / -bash / -pwsh /
  * -str-replace-editor / -terminal / -office / -working-directory / -workspace-dependencies）。
  */
 export const LEAD_EXEC_TOOL_DENY: readonly string[] = [
-  // 文件读写（dsh-tool-fs）
-  "read",
+  // 文件写（dsh-tool-fs；read 已放行给主代理，只读交付文件）
   "write",
   "edit",
   "apply_patch",
@@ -355,7 +360,7 @@ function installDispatchGuard(tools: any, record: LeadGuardRecord, logger?: any)
  *
  * ⚠️ 交集为空时**必须仍下发 `{ allow: [] }`**，不能像黑名单那样「视作已达成直接返回」：
  * allow 是白名单，空交集意味着「白名单工具一个都没有」，此时若不下发 restrict，继承层里的
- * read / bash 会**全部保留**，正好是最坏结果。`{ allow: [] }` 是合法调用（unknown 为空数组，
+ * write / edit / bash 会**全部保留**，正好是最坏结果。`{ allow: [] }` 是合法调用（unknown 为空数组，
  * 不会命中 no-op 检查），语义是继承层全裁。
  *
  * **fail-closed**：拿不到 tools 服务 / restrict 被拒且无法自愈 → 抛
@@ -379,7 +384,7 @@ export function applyLeadToolRestriction(agent: any, logger?: any): void {
   if (tools === undefined || typeof tools.restrict !== "function") {
     throw new LeadToolGuardError(
       "cohub: 主代理工具面兜底未能施加（agent.ctx 上取不到 tools 服务），已 fail-closed 终止该主代理创建："
-      + "纯调度主代理若继承到执行工具，长会话里会绕过委派直接读写文件 / 跑命令",
+      + "纯调度主代理若继承到执行工具，长会话里会绕过委派直接写文件 / 跑命令",
     );
   }
   const allow = [...LEAD_SCHEDULER_TOOL_ALLOW];

@@ -1,6 +1,6 @@
 # dsh-cohub
 
-> 本文对应 v0.31.3。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
+> 本文对应 v0.31.4。完整变更历史见 [CHANGELOG.md](./CHANGELOG.md)。
 
 DeepSeek Harness 版（对照 [OpenCode 版](../oh-my-opencode-cohub/)）：中文智能体编排插件。
 把「纯调度模式 + 内置技能（代理编排体系 + co-cordis 组合创作 + 写作组）+ 多模型共识 + 运行期调度韧性」移植到 DSH 原生能力之上，并在宿主提供 Agent Teams 时自动接入 DSH 共享任务板。
@@ -137,7 +137,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 > pwsh -File scripts/deploy-preset.ps1 -PresetName co-orchestrator
 > ```
 
-在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「窄权限档代理不跑 shell」由工具面物理保证，不再只靠提示词（`write` / `edit` 自 0.31.0 起对子代理开放，见下节）。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。委派、子代理控制、`todo_write` 目标管理、后台作业与定时任务（`schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`）照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
+在 GUI 的 agent preset 选择器中切换。注意：**DSH 0.2.1 起支持 per-child `agentPreset`**（`SubagentStartRequest.agentPreset` 为一等字段，子代理经 `presets.mount()` 独立组装；本包支持的两个版本系列均已提供该能力），子代理不再继承父代理的 preset 组合与工具表——cohub 已用两个独立精简 preset（`cohub-subagent-readonly` / `cohub-subagent-write`）对子代理做**硬隔离**，故「绝不亲自操作文件」「窄权限档代理不跑 shell」由工具面物理保证，不再只靠提示词（`write` / `edit` 自 0.31.0 起对子代理开放，见下节）。`toolFilter` 仍保留作为补充收窄手段（但它对子代理 own 层挂载的工具无效）。主代理侧自 0.13.32 起同样有物理边界：纯调度主代理（`co-orchestrator` 与队长角色为 `lead` 的团队预设）在 agent 创建时由 `src/lead-guard.ts` 对自己的 scope 下发**工具白名单**，继承层里任何执行类工具（含运行期才注册的 MCP / 侧栏 / 浏览器工具）都不进 schema；注册在 agent 自己那层的工具由 dispatch 守卫拒绝执行。文件系统侧主代理**只挂只读 `read`**（读子代理交付文件 `<workspace>/.cohub/deliverables/*.md` 或任务书明确指定的文件；fs 行显式 `read:true` / `readImage:false` / `write:false` / `edit:false`），**不挂 write / edit / grep / glob / shell** 等写 / 搜索 / 执行工具。委派、子代理控制、`todo_write` 目标管理、后台作业与定时任务（`schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view`）照常可用；联网检索（`web_search` / `web_fetch`）与历史会话检索（`session_search` / `session_event_*` / `session_trace`）自 0.13.35 起不在放行集内，分别委派 `co-librarian` 与 `co-explorer`。
 
 完整变更历史（含 v0.3.0–v0.8.2 全部条目）见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -153,7 +153,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 
 | preset | 工具模式 | 委派 | 运行时自改 | 适用场景 |
 |---|---|---|---|---|
-| co-orchestrator | 纯调度（不挂 fs/shell/web + persona 软约束） | ✅ delegate_batch | ✗ | 长链调度 / 多模型共识 / 严格自律 |
+| co-orchestrator | 纯调度（仅只读 `read` 读交付文件，不挂写 / 搜索 / shell / web + persona 软约束） | ✅ delegate_batch | ✗ | 长链调度 / 多模型共识 / 严格自律 |
 | **cohub-cordis** | **标准模式 + 中文身份 + 组合创作技能** | ✅ delegate_batch | ✗（用官方创造模式） | 直接动手 + 委派混合、插件开发日常 |
 | 官方 **创造模式**（`cordis`） | 标准 + **Cordis 自指工具面** | ✅ delegate_batch（host plane，同样可用） | ✅ | 自改 harness / preset 创作 / 插件实验 |
 
@@ -171,7 +171,7 @@ cp presets/co-orchestrator/* ~/.dsh/.agent-presets/co-orchestrator/
 DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_batch` 会按目标技能的档位自动挂载对应 preset。
 
 **0.31.0 起权限变化（不兼容变更）**：除编排主代理 `co-orchestrator`（纯调度，仍不可写）外，**所有子代理开放 `write` / `edit`**：`cohub-subagent-readonly` / `cohub-subagent-readonly-net` 的 `tool-fs` 打开 `write: true` / `edit: true`，`src/roles.ts` 的 `READ_ONLY_DENY` 不再裁剪 `write` / `edit`。档位名 `ro` / `ro-net` 保留为历史名，含义变为「窄权限档」——只表达**无 shell**（`ro` 无联网抓取，`ro-net` 可联网），不再表示禁止写文件。研究/审查/分析类角色（co-explorer / co-oracle / co-librarian / co-observer / co-planner / co-council / co-rule-* / co-editor / co-outliner 等）可写文件但**默认不改项目文件**，落盘输出写到任务书指定路径（co-planner 长计划默认 `.plan-mode/plan.md`）；带 shell 的写类角色（co-fixer / co-designer / co-cordis）仍独有 build / test 能力。
-因此「子代理不跑命令」「主代理不亲自操作」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
+因此「子代理不跑命令」「主代理不写文件 / 不跑命令（仅挂只读 `read` 读交付文件）」由工具面物理保证，不再只靠提示词层软约束；`toolFilter` 仅作为补充收窄手段保留。
 手动 `subagent` 委派时也可显式指定这两个 preset 之一，但常规链路无需关心。
 
 **档位独立、失败不降级（0.13.32）**：`delegate_batch` / `council_session` 为每次派发**显式**解析并挂载独立档位 preset（councillor 一律 `ro`，不从父组合继承）。preset 在宿主侧不可用时按**父组合**分流：只有可证明的执行型父才允许「去掉 preset 继承父组合」重试一次；纯调度父、窄权限档父（`ro` / `ro-net`）、取不到 preset 身份的父，以及**窄权限档任务**一律 fail-closed 终止并抛 `PresetUnavailableError`，错误正文给出真实 preset id 与拒绝原因。去掉 preset 继承纯调度父会得到一个没有 `read` / `write` / shell 的空壳子代理，继承执行型父又会让窄权限档任务凭空多出 shell / 联网抓取权限——两者都不做静默降级（写文件自 0.31.0 起不再是权限升级项）。
@@ -182,7 +182,7 @@ DSH 0.2.1 起 `SubagentStartRequest.agentPreset` 是一等字段，`delegate_bat
 
 ## 技能清单（数量以 `src/skills.ts` 生成物为准，本文不写死）
 
-co-orchestrator（调度，不可写）/ co-planner（方案，可写落盘）/ co-oracle（审查，可写·默认不改项目文件）/
+co-orchestrator（调度，不可写·仅只读 read）/ co-planner（方案，可写落盘）/ co-oracle（审查，可写·默认不改项目文件）/
 co-explorer（搜索，可写·默认不改项目文件）/ co-librarian（研究，可写+Web·默认不改项目文件）/ co-observer（视觉，可写·默认不改项目文件）/
 co-fixer（执行，读写+Bash）/ co-designer（UI，读写）/ co-council（共识，可写·默认不改项目文件）/
 co-rule-user / co-rule-project / co-rule-app（规范分析，可写·默认不改项目文件）/
@@ -471,7 +471,7 @@ skills:
 - **写入时机**：子代理 run 结束（completed / max-tokens / failed / 取消 / 超时）时由运行时代码写出，写入失败**不阻断**任务终态（字段 `exists:false`，可能带 `degraded` / `error`）。
 - **文件头部字段**：`taskId` / `skill` / `attempt` / `stopReason` / `truncated` / `status` / `writtenAt` / `promptDigest`；头部之后是**未裁剪的完整正文**（展示层裁剪只发生在回传给父会话的文本里，交付文件始终是全文）。
 - **三处结构化字段**：`delegate_batch` 回执、任务完成通知、`delegate_control({ action: "result" })` 的返回里都有 `deliverable` 字段（`{ path, bytes, exists }`，`result` 另可带 `stopReason` / `degraded` / `error`）。该字段来自任务记录、不做文本裁剪，也不进 `result` 的分页字节 / `nextOffset`。
-- **父代理怎么用**：以回执里的 `deliverable.path` 为准**直接读交付文件**（有读工具的代理直接 read；纯调度代理把该路径交给 co-explorer 读），不要依赖回执正文里的复述，也不需要子代理「把路径写在正文里」——提示词只是补充，机制上路径由运行时给出。
+- **父代理怎么用**：以回执里的 `deliverable.path` 为准**直接读交付文件**（有读工具的代理直接 read——纯调度主代理同样挂只读 `read`，可直接读该路径，也可交给 co-explorer 读），不要依赖回执正文里的复述，也不需要子代理「把路径写在正文里」——提示词只是补充，机制上路径由运行时给出。
 - **保留策略**：交付文件**默认不自动删除**（`fileRetention` 只清理 `os.tmpdir()` 下的 spill 临时文件，不碰工作区交付物），可随时手动清理 `.cohub/deliverables/`。`.cohub/` 已列入 `.gitignore`，不入库。
 
 ### 中间文件清理（fileRetention）

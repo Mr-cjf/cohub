@@ -2,6 +2,16 @@
 
 本文件记录 dsh-cohub 的所有重要变更。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.31.4] - 2027-01-02
+
+### 新增
+
+- **主代理支持只读 `read` 读取交付文件。** 主代理（`co-orchestrator` 与团队预设的 lead 角色）此前被工具白名单裁掉全部文件工具，拿到子代理 `deliverable.path` 后只能再派 `co-explorer` 代读；现在文件系统侧**只放行只读 `read`**（读子代理交付文件 `<workspace>/.cohub/deliverables/*.md` 或任务书明确指定的文件），写 / 搜索 / 执行边界没有放宽。
+  - **白名单**：`src/lead-tool-names.ts` 的 `LEAD_SCHEDULER_TOOL_ALLOW` 加入 `read`；`src/lead-guard.ts` 的 `LEAD_EXEC_TOOL_DENY` 去掉 `read`（`write` / `edit` / `apply_patch` / `read_image` / `glob` / `grep` / `bash` / `pwsh` / `terminal_*` 等仍在黑名单里，也不在白名单里）。
+  - **只读 fs 行**：`src/team-presets.ts` 新增 `LEAD_READ_FS_LINE`（`id: tool-fs-read`、`name: @deepseek-ai/dsh-tool-fs`、`config: { read: true, readImage: false, write: false, edit: false }`，显式关掉宿主默认全开的 write / edit / readImage），并在 `leadOnly` 分支挂载（仍不挂 `tool-fs-search` / `tool-bash` / `tool-pwsh`；执行型队长走 `EXEC_TOOL_LINES` 不变）；`presets/co-orchestrator/agent.cordis.yml` 同步挂载只读 fs 行。
+  - **提示词与文档同步**：`presets/co-orchestrator/agent.cordis.yml`、`presets/co-orchestrator/preset.yml`、`skills/orchestrator.md`、`skills/co-team-lead.md`、`scripts/generate-skills.ts`、`src/team-presets.ts` 的 persona 与 README 改为「只读 `read` 读交付文件；write / edit / grep / glob / bash / terminal 仍禁，搜索代码 / 读配置仍交 `co-explorer`」；`src/client/role-catalog.data.js` 同步角色描述。
+  - **测试同步**：`test/lead-guard.ts`、`test/lead-tools.ts`、`test/team-presets.ts`、`test/preset-schema.ts`、`test/unit.ts`、`test/skills-background-guidance.ts` 断言白名单含 `read`、黑名单不含 `read`、只读 fs 行配置与挂载分支；版本号升至 0.31.4。
+
 ## [0.31.3] - 2027-01-02
 
 ### 新增

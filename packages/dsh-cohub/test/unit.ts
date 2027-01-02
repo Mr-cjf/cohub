@@ -143,7 +143,8 @@ console.log('delegate 注入 brief:', okDelegate ? 'PASS' : 'FAIL');
 // ③d 编排契约保留：orchestrator 技能关键规则原样存在（纯调度禁止 / schema / 批规模口径 / 失败处理 / 专责审查）
 const orchContent = COHUB_SKILLS.find((s: any) => s.name === 'co-orchestrator')!.content;
 const ORCH_KEYS: [string, string][] = [
-  ['纯调度禁止', '禁止使用任何文件/代码操作工具'],
+  ['纯调度写/执行禁令', '禁止写 / 执行类工具'],
+  ['只读 read 放行', '只允许用 `read` 读取子代理交付文件'],
   ['仅允许调度工具', '仅允许调度工具'],
   ['delegate schema 必填 skill', 'invalid arguments: missing required property "skill"'],
   ['delegate schema 必填 prompt', 'prompt'],

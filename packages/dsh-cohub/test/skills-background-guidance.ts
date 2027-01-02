@@ -72,8 +72,9 @@ check("orchestrator·输出契约改走 result（不再派子代理按 locator �
 
 // ---- 用例 2：orchestrator 旧再委派读法已清除，非任务来源纪律保留 ----
 group("用例 2：orchestrator 旧读法清除与规则 2 边界");
-check("规则 2 文件操作禁令未被放宽", orchestrator.includes("禁止使用任何文件/代码操作工具"));
-check("工作区只读排查仍走 co-explorer", orchestrator.includes("读取文件/搜索代码/查看 git diff → co-explorer"));
+check("规则 2 写 / 执行禁令未被放宽（只读 read 仅限交付文件/任务书指定文件）",
+  orchestrator.includes("禁止写 / 执行类工具") && orchestrator.includes("只允许用 `read` 读取子代理交付文件"));
+check("工作区只读排查仍走 co-explorer", orchestrator.includes("读取文件（非交付文件）/搜索代码/查看 git diff → co-explorer"));
 check("非任务来源 locator 仍按原委派纪律（同一 locator 最多派 2 次）", orchestrator.includes("同一 locator 最多派 2 次"));
 check("输出契约仍不设字数上限、不要求子代理自行压缩", orchestrator.includes("不给子代理设字数上限") && orchestrator.includes("不要要求子代理自行压缩"));
 check("旧短语「locator 读取走委派」已清除", !orchestrator.includes("locator 读取走委派"));
@@ -166,8 +167,8 @@ check("co-orchestrator·role-catalog brief 含后台通知口径", (catalogRole(
 // ---- 用例 9：非受管场景的合理规则保留 ----
 group("用例 9：非受管场景合理规则保留（源 + 生成物）");
 check("orchestrator·源保留非任务来源 locator 委派纪律（同一 locator 最多派 2 次）", orchestrator.includes("非任务来源") && orchestrator.includes("同一 locator 最多派 2 次"));
-check("orchestrator·源保留只读排查走 co-explorer 与文件操作禁令", orchestrator.includes("读取文件/搜索代码/查看 git diff → co-explorer") && orchestrator.includes("禁止使用任何文件/代码操作工具"));
-check("co-orchestrator·生成物保留非任务来源与禁令", generated("co-orchestrator").includes("同一 locator 最多派 2 次") && generated("co-orchestrator").includes("非任务来源") && generated("co-orchestrator").includes("禁止使用任何文件/代码操作工具"));
+check("orchestrator·源保留只读排查走 co-explorer 与写 / 执行禁令", orchestrator.includes("读取文件（非交付文件）/搜索代码/查看 git diff → co-explorer") && orchestrator.includes("禁止写 / 执行类工具"));
+check("co-orchestrator·生成物保留非任务来源与写 / 执行禁令", generated("co-orchestrator").includes("同一 locator 最多派 2 次") && generated("co-orchestrator").includes("非任务来源") && generated("co-orchestrator").includes("禁止写 / 执行类工具"));
 check("co-explorer·源与生成物保留可写但默认不改项目文件边界", explorer.includes("可写（默认不改项目文件）：检查并报告，不修改项目文件") && generated("co-explorer").includes("可写（默认不改项目文件）：检查并报告，不修改项目文件"));
 check("co-fixer·源与生成物保留不研究/不委派/可写边界", fixer.includes("不进行外部研究") && fixer.includes("不委派或启动子代理") && fixer.includes("edit/write 用于目标源码修改") && generated("co-fixer").includes("不进行外部研究") && generated("co-fixer").includes("edit/write 用于目标源码修改"));
 check("co-planner·源与生成物保留禁止再委派与可写落盘边界", planner.includes("禁止调用 `delegate_batch`") && planner.includes("可写（默认不改项目文件）") && planner.includes("长计划先写") && generated("co-planner").includes("禁止调用 `delegate_batch`") && generated("co-planner").includes("可写（默认不改项目文件）"));

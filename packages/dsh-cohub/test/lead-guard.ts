@@ -5,7 +5,8 @@
 //   ① 身份判定：只有「纯调度主代理」（co-orchestrator + lead 型团队预设）才裁；
 //      执行型队长团队、子代理档位 preset、presetId 取不到 → 一律不裁（不误伤）；
 //      **普通 fork（只带 session.header.parentSession）不是子代理，必须照裁**。
-//   ② 白名单：LEAD_SCHEDULER_TOOL_ALLOW 是精确名字集合，不含任何执行工具、不含通配；
+//   ② 白名单：LEAD_SCHEDULER_TOOL_ALLOW 是精确名字集合，只含调度工具与只读 read，
+//      不含任何写 / 搜索 / 执行工具、不含通配；
 //      调度面（delegate / delegate_batch / todo_write / skill / job_* / ask_user_question /
 //      目标 / 压缩 / 子代理控制 / present …）一个都不少；
 //      **历史会话检索（session_search / session_event_* / session_trace）不在放行集**
@@ -23,8 +24,8 @@
 //      切进补裁、切出撤销、只注册一个监听（旧事件名不得再触发同步或残留限制）。
 //
 // 集成用例（用例 6）用**真实** @deepseek-ai/dsh-tools + dsh-scope 构造 ToolsService 与 agent
-// scope（与宿主同一套 restrict/view/guard 实现），验证真实工具视图：文件 / 命令 / 动态 MCP /
-// 浏览器工具不可见、todo_write 与委派保留、兄弟 agent 不受影响、own 层 schema 限制与守卫拦截。
+// scope（与宿主同一套 restrict/view/guard 实现），验证真实工具视图：只读 read 可见、写工具与
+// 命令 / 动态 MCP / 浏览器工具不可见、todo_write 与委派保留、兄弟 agent 不受影响、own 层 schema 限制与守卫拦截。
 import { Context } from "@deepseek-ai/cordis";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
@@ -162,12 +163,15 @@ function makePluginCtx(presetId: string | undefined) {
     }) === false);
 }
 
-// ── 用例 2：白名单只含调度工具 ──────────────────────────────────────────────
+// ── 用例 2：白名单只含调度工具 + 只读 read ──────────────────────────────────
 {
   group("用例 2：LEAD_SCHEDULER_TOOL_ALLOW 的内容边界");
   const allow = new Set(LEAD_SCHEDULER_TOOL_ALLOW);
   const deny = new Set(LEAD_EXEC_TOOL_DENY);
-  for (const name of ["read", "write", "edit", "apply_patch", "str_replace_editor", "glob", "grep", "bash", "pwsh",
+  // 0.31.x 起只读 read 放行给主代理（读子代理交付文件），仍不在执行黑名单；写 / 搜索 / 执行一律不放行
+  check("只读 read 在白名单（读子代理交付文件）", allow.has("read"));
+  check("只读 read 不在执行黑名单", !deny.has("read"));
+  for (const name of ["write", "edit", "apply_patch", "str_replace_editor", "read_image", "glob", "grep", "bash", "pwsh",
     "terminal_open", "terminal_send", "terminal_read", "create_worktree", "office_render", "working_directory"]) {
     check("执行类工具不在白名单：" + name, !allow.has(name));
   }
@@ -258,7 +262,7 @@ function makePluginCtx(presetId: string | undefined) {
   check("isSchedulerToolName(run_code) → false（PTC 传输不是调度工具）",
     isSchedulerToolName("run_code") === false);
   check("isSchedulerToolName 对带空白的 run_code 也不放行", isSchedulerToolName(" run_code ") === false);
-  check("isSchedulerToolName(read) → false", isSchedulerToolName("read") === false);
+  check("isSchedulerToolName(read) → true（只读放行）", isSchedulerToolName("read") === true);
   check("isSchedulerToolName(mcp__x__y) → false", isSchedulerToolName("mcp__x__y") === false);
   check("isSchedulerToolName(browser_click) → false", isSchedulerToolName("browser_click") === false);
 }
@@ -272,8 +276,8 @@ function makePluginCtx(presetId: string | undefined) {
     check("一次性施加成功：restrict 被调用一次", calls.length === 1);
     check("filter 是 allow 白名单（不再用 deny 减法）",
       Array.isArray(calls[0]?.allow) && calls[0]?.deny === undefined);
-    check("白名单不含 read / write / grep / pwsh",
-      !(calls[0]?.allow ?? []).includes("read") && !(calls[0]?.allow ?? []).includes("write")
+    check("白名单含只读 read，不含 write / grep / pwsh",
+      (calls[0]?.allow ?? []).includes("read") && !(calls[0]?.allow ?? []).includes("write")
       && !(calls[0]?.allow ?? []).includes("grep") && !(calls[0]?.allow ?? []).includes("pwsh"));
     check("白名单含 delegate_batch / todo_write / skill",
       ["delegate_batch", "todo_write", "skill"].every(n => (calls[0]?.allow ?? []).includes(n)));
@@ -292,8 +296,8 @@ function makePluginCtx(presetId: string | undefined) {
     });
     applyLeadToolRestriction(agent);
     check(`${scope} 被拒后自愈重试成功（restrict 共调用 2 次）`, round === 2);
-    check(`${scope} 重试的 allow 是与可裁清单的交集（仅 todo_write/skill）`,
-      JSON.stringify((seen[1]?.allow ?? []).slice().sort()) === JSON.stringify(["skill", "todo_write"]));
+    check(`${scope} 重试的 allow 是与可裁清单的交集（read / todo_write / skill）`,
+      JSON.stringify((seen[1]?.allow ?? []).slice().sort()) === JSON.stringify(["read", "skill", "todo_write"]));
   }
   for (const scope of ["global", "inherited"]) {
     // 交集为空 = 本 scope 没有任何白名单工具 → **仍须下发 { allow: [] }** 全裁继承层
@@ -348,7 +352,8 @@ function makePluginCtx(presetId: string | undefined) {
     const { agent, guards } = makeAgent();
     applyLeadToolRestriction(agent);
     const guard = guards[0];
-    check("guard(read) 返回拒绝原因", typeof guard?.({ name: "read" }) === "string");
+    check("guard(read) 放行（只读白名单）", guard?.({ name: "read" }) === undefined);
+    check("guard(write) 返回拒绝原因", typeof guard?.({ name: "write" }) === "string");
     check("guard(bash) 返回拒绝原因", typeof guard?.({ name: "bash" }) === "string");
     check("guard(mcp__x__y) 返回拒绝原因", typeof guard?.({ name: "mcp__x__y" }) === "string");
     check("guard(browser_click) 返回拒绝原因", typeof guard?.({ name: "browser_click" }) === "string");
@@ -523,7 +528,8 @@ function makePluginCtx(presetId: string | undefined) {
   check("真实 tools 服务下施加不抛错", applyError === undefined);
   const namesOf = (tools: any, agent: any): string[] => tools.schemas(agent).map((schema: any) => schema.name);
   const leadNames: string[] = leadTools === undefined ? [] : namesOf(leadTools, lead);
-  check("文件工具不可见：read / write / edit", !leadNames.includes("read") && !leadNames.includes("write") && !leadNames.includes("edit"));
+  check("只读 read 可见；写工具不可见：write / edit",
+    leadNames.includes("read") && !leadNames.includes("write") && !leadNames.includes("edit"));
   check("命令工具不可见：bash / pwsh", !leadNames.includes("bash") && !leadNames.includes("pwsh"));
   check("动态 MCP 不可见：mcp__demo__search", !leadNames.includes("mcp__demo__search"));
   check("浏览器 / 侧栏工具不可见：browser_click", !leadNames.includes("browser_click"));
@@ -834,14 +840,15 @@ function makePluginCtx(presetId: string | undefined) {
 
   const namesOf = (tools: any, agent: any): string[] => tools.schemas(agent).map((schema: any) => schema.name);
   const leadNames: string[] = namesOf(leadTools, lead);
-  check("真实视图：主代理只有面板工具和一种委派工具（delegate_batch）",
-    leadNames.length === scheduled.length && scheduled.every((name) => leadNames.includes(name)));
-  check("真实视图：全局 read 不在主代理视图", !leadNames.includes("read"));
+  const leadExpected = ["read", ...scheduled];
+  check("真实视图：主代理只有面板工具、一种委派工具与只读 read",
+    leadNames.length === leadExpected.length && leadExpected.every((name) => leadNames.includes(name)));
+  check("真实视图：全局 read 在主代理视图（只读放行）", leadNames.includes("read"));
   check("真实视图：任意 MCP（mcp__demo__search）不在主代理视图", !leadNames.includes("mcp__demo__search"));
   check("真实视图：原生 subagent 不在主代理视图", !leadNames.includes("subagent"));
   check("真实视图：run_code 不在主代理视图", !leadNames.includes("run_code"));
   check("白名单收窄有且仅有一条告警（宿主未注册的名字被解析剔除，不静默放行）",
-    warnings.length === 1 && (warnings[0] ?? "").includes(`收窄为 ${scheduled.length} 项`));
+    warnings.length === 1 && (warnings[0] ?? "").includes(`收窄为 ${scheduled.length + 1} 项`));
 
   // own 层工具：restrict 裁不到 own 层 schema（宿主已知限制），只能靠 dispatch 守卫拦；这里走真实 pipeline
   leadTools.register(mkTool("own_exec"));
@@ -865,25 +872,28 @@ function makePluginCtx(presetId: string | undefined) {
   check("白名单调用真实执行到工作体（计数各 1）",
     scheduled.every(name => hits[name] === 1));
 
+  // 只读 read 自 0.31.x 起放行：主代理可直接读子代理交付文件
+  const readRun = await run(lead, [call("read-ok", "read")]);
+  check("真实 pipeline 放行只读 read（白名单内，工作体被执行）",
+    readRun[0]?.err === false && hits["read"] === 1);
+
   const denied = await run(lead, [
-    call("d", "read"), call("e", "mcp__demo__search"), call("f", "subagent"),
+    call("e", "mcp__demo__search"), call("f", "subagent"),
     call("g", "run_code"), call("h", "own_exec"), call("k", "session_search"), call("l", "session_trace"),
   ]);
-  check("真实 pipeline 拒绝 read（错误文本来自 cohub 守卫）",
-    denied[0]?.err === true && denied[0]?.text.includes("纯调度主代理"));
-  check("真实 pipeline 拒绝任意 MCP", denied[1]?.err === true && denied[1]?.text.includes("cohub:"));
-  check("真实 pipeline 拒绝原生 subagent", denied[2]?.err === true && denied[2]?.text.includes("cohub:"));
-  check("真实 pipeline 拒绝 run_code 传输通道", denied[3]?.err === true && denied[3]?.text.includes("传输通道"));
+  check("真实 pipeline 拒绝任意 MCP", denied[0]?.err === true && denied[0]?.text.includes("cohub:"));
+  check("真实 pipeline 拒绝原生 subagent", denied[1]?.err === true && denied[1]?.text.includes("cohub:"));
+  check("真实 pipeline 拒绝 run_code 传输通道", denied[2]?.err === true && denied[2]?.text.includes("传输通道"));
   check("真实 pipeline 拒绝 own 层越权入口（own_exec 已注册、schema 可见，仍被守卫拒绝）",
-    denied[4]?.err === true && denied[4]?.text.includes("不在调度白名单内"));
+    denied[3]?.err === true && denied[3]?.text.includes("不在调度白名单内"));
   check("真实 pipeline 拒绝会话检索（session_search / session_trace），文案指向 co-explorer / co-fixer",
-    denied[5]?.err === true && denied[6]?.err === true
-    && denied[5]?.text.includes("co-explorer") && denied[5]?.text.includes("co-fixer")
-    && denied[6]?.text.includes("co-explorer"));
+    denied[4]?.err === true && denied[5]?.err === true
+    && denied[4]?.text.includes("co-explorer") && denied[4]?.text.includes("co-fixer")
+    && denied[5]?.text.includes("co-explorer"));
   check("会话检索拒绝文案不退化为通用「不在调度白名单内」（说明走了专属分支）",
-    !(denied[5]?.text ?? "").includes("不在调度白名单内") && (denied[5]?.text ?? "").includes("会话"));
-  check("被拒调用一个都没进工作体（own_exec / read / subagent / session_search 计数均为 0）",
-    (hits["own_exec"] ?? 0) === 0 && (hits["read"] ?? 0) === 0 && (hits["subagent"] ?? 0) === 0
+    !(denied[4]?.text ?? "").includes("不在调度白名单内") && (denied[4]?.text ?? "").includes("会话"));
+  check("被拒调用一个都没进工作体（own_exec / subagent / session_search 计数均为 0）",
+    (hits["own_exec"] ?? 0) === 0 && (hits["subagent"] ?? 0) === 0
     && (hits["session_search"] ?? 0) === 0 && (hits["session_trace"] ?? 0) === 0);
 
   // 正对照：同一真实 pipeline 上，兄弟 agent 的 own 层与执行类工具照常走到工作体
@@ -891,7 +901,7 @@ function makePluginCtx(presetId: string | undefined) {
   check("正对照：兄弟 agent 的 own 层工具通过真实 pipeline 执行",
     siblingRun[0]?.err === false && hits["own_ok"] === 1);
   check("正对照：兄弟 agent 的 read 通过真实 pipeline 执行（证明非所有调用都在 guard 前失败）",
-    siblingRun[1]?.err === false && hits["read"] === 1);
+    siblingRun[1]?.err === false && hits["read"] === 2);
   check("正对照：兄弟 agent（co-fixer）仍可按自己 scope 使用会话检索（收窄只作用于主代理）",
     siblingRun[2]?.err === false && hits["session_search"] === 1);
 

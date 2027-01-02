@@ -7,6 +7,9 @@
  *     list_subagent_models；
  *   · 任务与目标：Timeline 五个任务工具、todo_write、create_goal / get_goal / update_goal、
  *     present（交付物呈现）；
+ *   · 只读文件：**只放 `read`**（读子代理交付文件 `<workspace>/.cohub/deliverables/*.md`
+ *     或任务书明确指定的文件）。write / edit / grep / glob / shell 等写 / 执行 / 搜索工具
+ *     仍不在白名单里——「纯调度」的边界没有放宽，只是把「读交付文件」还给了主代理；
  *   · 后台作业：job_list / job_output / job_kill；
  *   · 定时任务：schedule_create / schedule_edit / schedule_list / schedule_view（宿主
  *     `schedule` 服务驱动的自建定时任务；主代理只编排，用它排自己的后续回合，不碰文件）；
@@ -21,10 +24,12 @@
  *   · 团队任务板：team_task_*（多人协作时写的是任务条目，不是代码）；
  *   · 只读诊断：cordis_inspect_*。
  *
- * 明确**不在**白名单里的（= 会被裁掉）：read / write / edit / apply_patch / read_image /
+ * 明确**不在**白名单里的（= 会被裁掉）：write / edit / apply_patch / read_image /
  * str_replace_editor / glob / grep / bash / pwsh / terminal_* / create_worktree /
  * office_* / working_directory / load_workspace_dependencies、session_*（历史会话检索）、
  * web_search / web_fetch，以及所有 `mcp__*`、`browser_*`、侧栏类运行期工具。
+ * 文件系统侧**只放 `read`**（读交付文件/任务书指定文件）：写（write / edit /
+ * apply_patch）、搜索（glob / grep）、执行（bash / pwsh / terminal_*）一律不在白名单里。
  *
  * 注意 **不要**把 "run_code" 写进来：`restrict()` 对 reserved 传输名是 loud 报错
  * （dsh-tools lib/index.js:463）；更重要的是它**不在放行集合里**——PTC runtime 支持
@@ -61,6 +66,9 @@ export const LEAD_SCHEDULER_TOOL_ALLOW: readonly string[] = [
   "get_goal",
   "update_goal",
   "present",
+  // 只读文件：仅 read（读子代理交付文件 `.cohub/deliverables/*.md` 或任务书明确指定的文件）。
+  // write / edit / glob / grep / bash 等写 / 搜索 / 执行工具仍不在白名单里。
+  "read",
   // 后台作业
   "job_list",
   "job_output",

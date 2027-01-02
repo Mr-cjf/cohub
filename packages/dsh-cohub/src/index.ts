@@ -1256,7 +1256,7 @@ export function apply(ctx: any, config: any) {
   }), "cohub.todoGate()");
   // ⑩b 主代理工具面兜底（lead-guard.ts）：preset 的硬隔离只覆盖「preset 自己挂的行」，
   //     若部署在 host 层挂了 tool-fs / tool-pwsh，或主代理收敛到带全套执行行的默认组合，
-  //     纯调度主代理就会**继承**到 read / write / edit / grep / glob / shell —— persona 那句
+  //     纯调度主代理就会**继承**到 write / edit / grep / glob / shell（只读 read 是放行的）—— persona 那句
   //     「禁止亲自操作文件」随之退化成劝告。这里在 agent 创建时对它自己的 scope 追加
   //     `tools.restrict({ allow: LEAD_SCHEDULER_TOOL_ALLOW })` 白名单（不是黑名单：运行期才注册的
   //     MCP / 侧栏 / 浏览器工具列不完），不在白名单里的工具直接不进 schema。
